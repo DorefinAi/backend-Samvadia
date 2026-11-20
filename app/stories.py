@@ -3,6 +3,7 @@
 A story waits until the item's files are on FTP, then enters the feed (state ready, published_at set),
 so Octopus never gets a story whose FTP folder is still empty.
 """
+import logging
 import uuid
 
 from sqlalchemy import func, select
@@ -13,6 +14,8 @@ from app.events import emit
 from app.jobs import now
 from app.models import FeedLog, Item, Location, Story, User
 from app.services.rss import description_for, guid_for, read_seconds, title_for
+
+log = logging.getLogger("stories")
 
 
 def _slug_city(slug: str | None) -> str:
@@ -62,6 +65,8 @@ def create_story(db: Session, item: Item, user: User, kind: str) -> Story:
 
 def publish(db: Session, story: Story) -> None:
     story.state, story.published_at = "ready", now()
+    log.info("slug %s: %s v%s in the RSS feed", story.slug, story.kind, story.version,
+             extra={"slug": story.slug, "item_id": str(story.item_id)})
     emit(db, "desk", "story.ready", {"item_id": str(story.item_id), "story_id": str(story.id),
                                      "guid": story.guid, "title": story.title})
 

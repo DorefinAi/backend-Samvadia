@@ -1,8 +1,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import logins
 from app.db import get_db
 from app.models import Reporter, User
 from app.security import (
@@ -15,8 +16,8 @@ router = APIRouter(tags=["auth"])
 
 
 class LoginIn(BaseModel):
-    username: str
-    password: str
+    username: str = Field(max_length=200)  # capped at the input: the sign-in log stores it as typed
+    password: str = Field(max_length=200)
 
 
 def me_out(caller: Caller) -> dict:
@@ -36,14 +37,20 @@ def me_out(caller: Caller) -> dict:
 def login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     key = f"{body.username.lower()}|{client_ip(request)}"
     if login_limiter.blocked(key):
+        if login_limiter.first_refusal(key):  # once per lockout window, not on every refused request
+            logins.record(db, request, body.username, "locked")
         raise HTTPException(429, "Too many failed attempts. Try again in 15 minutes.")
     user = db.scalar(select(User).where(User.username == body.username.strip().lower()))
     if user is None or not user.active or not verify_password(user.password_hash, body.password):
         login_limiter.fail(key)
+        # a switched-off account is "locked" whatever the password; the answer to the caller stays the same
+        result = "unknown_user" if user is None else ("locked" if not user.active else "bad_password")
+        logins.record(db, request, body.username, result, user)
         raise HTTPException(401, "Wrong username or password.")
     login_limiter.clear(key)
     session = start_session(db, user, response)
     db.commit()
+    logins.record(db, request, body.username, "success", user, session.id)
     reporter = db.scalar(select(Reporter).where(Reporter.user_id == user.id))
     return me_out(Caller(user, session, reporter, load_overrides(db, user.id)))
 

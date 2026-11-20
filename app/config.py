@@ -64,6 +64,10 @@ class Settings(BaseSettings):
     # and each process beats in ops_heartbeat. false turns both off (stderr logging is unchanged either way).
     ops_log_enabled: bool = True
     ops_log_level: str = "INFO"
+    # Sign-in log (GET /owner/ops/logins): the reporter portal's origin(s), comma-separated. A sign-in with an
+    # unknown username has no user kind, so it is put down as reporter-portal only when its Origin is listed here
+    # (assignment-desk otherwise). Known users are told apart by role whatever this says.
+    reporter_portal_origins: str = ""
 
     ms_tenant_id: str = ""
     ms_client_id: str = ""
@@ -97,6 +101,10 @@ class Settings(BaseSettings):
     @property
     def owner_api_enabled(self) -> bool:
         return len(self.owner_api_key.strip()) >= 32
+
+    @property
+    def reporter_portal_origin_list(self) -> list[str]:
+        return [o.strip().rstrip("/").lower() for o in self.reporter_portal_origins.split(",") if o.strip()]
 
     @property
     def octopus_ip_list(self) -> list[str]:

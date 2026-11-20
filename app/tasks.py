@@ -27,12 +27,13 @@ from app.db import engine
 from app.events import emit, item_changed
 from app.intake import WAITING_STATES, add_media, add_message, find_reporter, finalize, record_fetch, schedule_finalize
 from app.jobs import GiveUp, RetryLater, enqueue, now
-from app.models import KV, Event, FeedLog, Item, Job, Media, OpsHeartbeat, OpsLog
+from app.models import KV, Event, FeedLog, Item, Job, LoginEvent, Media, OpsHeartbeat, OpsLog
 from app.services import footage, ftp, mail, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
 from app.stories import release_waiting
 
 log = logging.getLogger("tasks")
+LOGIN_EVENT_KEEP_DAYS = 90
 
 
 def _item(db: Session, payload: dict) -> Item | None:
@@ -92,7 +93,8 @@ def ftp_upload(db: Session, payload: dict) -> None:
                     media.storage_deleted_at = now()
                     db.commit()
                 except Exception as e:  # the file is safe on FTP; purge_storage retries the delete
-                    log.warning("storage delete failed for %s: %s", media.id, e)
+                    log.warning("storage delete failed for %s: %s", media.id, e,
+                                extra={"slug": item.slug, "item_id": str(item.id)})
                     db.rollback()
         finally:
             remote.close()
@@ -103,6 +105,8 @@ def ftp_upload(db: Session, payload: dict) -> None:
     if pending:
         raise RetryLater(15, f"{pending} more file(s) arrived during the upload")
     item.intake_state = "on_ftp"
+    log.info("slug %s: files on FTP in %s", item.slug, item.ftp_folder,
+             extra={"slug": item.slug, "item_id": str(item.id)})
     release_waiting(db, item)  # approved stories enter the feed only once their files are on FTP
     item_changed(db, item)
 
@@ -142,6 +146,8 @@ def ftp_upload_failed(db: Session, payload: dict, error: str) -> None:
     if item:
         item.intake_state, item.intake_note = "ftp_failed", error[:500]
         item_changed(db, item)
+        log.error("slug %s: FTP upload failed: %s", item.slug, error[:300],
+                  extra={"slug": item.slug, "item_id": str(item.id)})
 
 
 def ftp_rename(db: Session, payload: dict) -> None:
@@ -455,7 +461,8 @@ def footage_scan(db: Session, payload: dict) -> None:
             try:
                 match = footage.compute(lister, item)
             except Exception as e:  # one odd folder must not stop the scan
-                log.warning("footage check for %s failed: %s: %s", item_id, type(e).__name__, e)
+                log.warning("footage check for %s failed: %s: %s", item_id, type(e).__name__, e,
+                            extra={"slug": item.slug, "item_id": str(item_id)})
                 db.rollback()
                 continue
             db.rollback()  # drop the unlocked copy; re-read under a lock
@@ -477,6 +484,8 @@ def cleanup(db: Session, payload: dict) -> None:
     # Ops log (dev-docs/ops-logs-contract.md): lines 14 days, processes not heard from in 7 days
     db.execute(delete(OpsLog).where(OpsLog.at < now() - timedelta(days=14)))
     db.execute(delete(OpsHeartbeat).where(OpsHeartbeat.beat_at < now() - timedelta(days=7)))
+    # Sign-ins (dev-docs/ops-status-contract.md section 5): 90 days
+    db.execute(delete(LoginEvent).where(LoginEvent.at < now() - timedelta(days=LOGIN_EVENT_KEEP_DAYS)))
 
 
 HANDLERS = {

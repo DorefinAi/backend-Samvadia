@@ -14,9 +14,9 @@ import hmac
 import re
 import uuid
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -26,7 +26,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import cast
 
-from app import opslog
+from app import opslog, opsstatus
 from app.config import get_settings
 from app.db import get_db
 from app.models import ROLES, Audit, OpsHeartbeat, OpsLog, Reporter, User, UserPermissionOverride, UserSession
@@ -40,6 +40,9 @@ MAX_BODY = 64 * 1024  # the largest real body (all overrides) is ~2 KB
 DIGITS = re.compile(r"[0-9]{1,19}")
 BIGINT_MAX = 2**63 - 1
 LOGS_LIMIT, LOGS_LIMIT_MAX = 500, 1000
+DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+SEARCH_MAX = 100
+SLUG_MAX = 96  # items.slug is varchar(96)
 
 
 def is_owner_path(path: str) -> bool:
@@ -361,3 +364,66 @@ def logs(request: Request, db: Session = Depends(get_db)):
             "next": str(rows[-1].id) if rows else None,
             "heartbeats": [_heartbeat(b) for b in beats],
             "dropped": opslog.dropped()}
+
+
+# --- ops status (dev-docs/ops-status-contract.md): read-only, no audit ----------------------------------------------
+
+def ops_day(raw: str | None) -> date:
+    """date=YYYY-MM-DD (an IST day); missing or empty means today in IST. Anything else is 400 invalid."""
+    if raw is None or raw == "":
+        return opsstatus.today()
+    try:
+        if DAY.fullmatch(raw):
+            return date.fromisoformat(raw)
+    except ValueError:
+        pass
+    raise OwnerError(400, "invalid", "date: must be a day as YYYY-MM-DD.")
+
+
+def ops_limit(raw: str | None) -> int:
+    if raw is None or raw == "":
+        return opsstatus.STORIES_LIMIT
+    if DIGITS.fullmatch(raw) and 1 <= int(raw) <= opsstatus.STORIES_LIMIT_MAX:
+        return int(raw)
+    raise OwnerError(400, "invalid", f"limit: must be an integer from 1 to {opsstatus.STORIES_LIMIT_MAX}.")
+
+
+def _no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+@router.get("/ops/summary")
+def ops_summary(request: Request, response: Response, db: Session = Depends(get_db)):
+    day = ops_day(request.query_params.get("date"))
+    _no_store(response)
+    return opsstatus.summary(db, day)
+
+
+@router.get("/ops/stories")
+def ops_stories(request: Request, response: Response, db: Session = Depends(get_db)):
+    """Search by slug or headline (case-insensitive substring) among the day's items, newest first."""
+    params = request.query_params
+    raw_day = params.get("date")
+    day = None if raw_day == "all" else ops_day(raw_day)  # date=all: every day still stored (contract v1.1)
+    limit = ops_limit(params.get("limit"))
+    q = (params.get("q") or "").strip()
+    if len(q) > SEARCH_MAX:
+        raise OwnerError(400, "invalid", f"q: at most {SEARCH_MAX} characters.")
+    _no_store(response)
+    return opsstatus.search(db, q or None, day, limit)
+
+
+@router.get("/ops/story/{slug}")
+def ops_story(slug: str, response: Response, db: Session = Depends(get_db)):
+    item = opsstatus.find_item(db, slug) if 0 < len(slug) <= SLUG_MAX else None
+    if item is None:
+        raise OwnerError(404, "not_found", "No story with this slug.")
+    _no_store(response)
+    return opsstatus.story_detail(db, item)
+
+
+@router.get("/ops/logins")
+def ops_logins(request: Request, response: Response, db: Session = Depends(get_db)):
+    day = ops_day(request.query_params.get("date"))
+    _no_store(response)
+    return opsstatus.logins(db, day)

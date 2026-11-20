@@ -172,6 +172,12 @@ class Item(Base):
               postgresql_where=text("footage_status IN ('waiting', 'found')")),
         Index("items_event_key_idx", "event_key", postgresql_where=text("event_key IS NOT NULL")),
         Index("items_duplicate_of_idx", "duplicate_of", postgresql_where=text("duplicate_of IS NOT NULL")),
+        # ops status (0009)
+        Index("ix_items_open_review", "review_state",
+              postgresql_where=text("review_state IN ('pending', 'held', 'sent_back')")),
+        Index("ix_items_in_intake", "intake_state",
+              postgresql_where=text("intake_state IN ('collecting', 'uploading')")),
+        Index("ix_items_whatsapp_last", "last_message_at", postgresql_where=text("source = 'whatsapp'")),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -251,7 +257,10 @@ class Message(Base):
 
 class Media(Base):
     __tablename__ = "media"
-    __table_args__ = (CheckConstraint(_in("state", MEDIA_STATES), name="media_state_check"),)
+    __table_args__ = (
+        CheckConstraint(_in("state", MEDIA_STATES), name="media_state_check"),
+        Index("ix_media_on_ftp_updated", "updated_at", postgresql_where=text("state = 'on_ftp'")),  # ops status (0009)
+    )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
     item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -381,6 +390,7 @@ class Job(Base):
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'running', 'done', 'failed')", name="jobs_status_check"),
         Index("jobs_pick_idx", "status", "queue", "run_after"),
+        Index("ix_jobs_status_updated", "status", "updated_at"),  # ops status (0009)
         Index("jobs_dedupe_key", "dedupe_key", unique=True, postgresql_where=text("status IN ('pending', 'running')")),
     )
 
@@ -505,6 +515,34 @@ class OpsHeartbeat(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     beat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     info: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+
+LOGIN_APPS = ("assignment-desk", "reporter-portal")
+LOGIN_RESULTS = ("success", "bad_password", "totp_failed", "locked", "unknown_user")
+
+
+class LoginEvent(Base):
+    """Every sign-in attempt, append-only (dev-docs/ops-status-contract.md section 5). Written by POST /auth/login
+    on its own session, never failing the login. Read by GET /owner/ops/logins. Kept 90 days (cleanup)."""
+    __tablename__ = "login_event"
+    __table_args__ = (
+        CheckConstraint(_in("app", LOGIN_APPS), name="login_event_app_check"),
+        CheckConstraint(_in("result", LOGIN_RESULTS), name="login_event_result_check"),
+        Index("ix_login_event_at", "at"),
+        Index("ix_login_event_session", "session_id", postgresql_where=text("session_id IS NOT NULL")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    app: Mapped[str] = mapped_column(Text, nullable=False)
+    username: Mapped[str] = mapped_column(Text, nullable=False)  # as typed (max 200)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    ip: Mapped[str | None] = mapped_column(Text)
+    user_agent: Mapped[str | None] = mapped_column(Text)  # max 200
+    result: Mapped[str] = mapped_column(Text, nullable=False)
+    # The session a successful sign-in started (no foreign key: sessions are deleted at logout); gives the IP of
+    # an active session
+    session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
 
 
 class KV(Base):

@@ -7,14 +7,15 @@ with the error kept on the row and the task's on_failure hook called.
 import logging
 import time
 import traceback
+import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.db import session_scope
-from app.models import Job
+from app.models import Item, Job, Media
 
 log = logging.getLogger("jobs")
 BACKOFF_SECONDS = [10, 60, 300]
@@ -74,6 +75,22 @@ def _finish(job_id: int, **values) -> None:
         db.execute(update(Job).where(Job.id == job_id).values(**values))
 
 
+def story_ids(payload: dict) -> dict:
+    """extra= for a job's log lines (ops_log slug / item_id): the story the payload names, directly (item_id) or
+    through one of its files (media_id). Only called when a job fails; never raises."""
+    item_id = payload.get("item_id") if isinstance(payload, dict) else None
+    try:
+        with session_scope() as db:
+            if not item_id and payload.get("media_id"):
+                item_id = db.scalar(select(Media.item_id).where(Media.id == uuid.UUID(str(payload["media_id"]))))
+            if not item_id:
+                return {}
+            slug = db.scalar(select(Item.slug).where(Item.id == uuid.UUID(str(item_id))))
+            return {"item_id": str(item_id), "slug": slug}
+    except Exception:
+        return {"item_id": str(item_id)} if item_id else {}
+
+
 def run_one(queues: list[str] | None = None) -> bool:
     """Run the next due job from these queues. Returns False when there was nothing to do."""
     from app.tasks import HANDLERS  # late import: tasks import this module
@@ -91,7 +108,8 @@ def run_one(queues: list[str] | None = None) -> bool:
                 run_after=now() + timedelta(seconds=e.seconds))
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
-        log.warning("job %s %s attempt %s failed: %s", job.id, job.type, job.attempts, error)
+        ids = story_ids(job.payload)
+        log.warning("job %s %s attempt %s failed: %s", job.id, job.type, job.attempts, error, extra=ids)
         if job.attempts < job.max_attempts and not isinstance(e, GiveUp):
             wait = BACKOFF_SECONDS[min(job.attempts - 1, len(BACKOFF_SECONDS) - 1)]
             _finish(job.id, status="pending", last_error=error, run_after=now() + timedelta(seconds=wait))
@@ -102,7 +120,7 @@ def run_one(queues: list[str] | None = None) -> bool:
                     with session_scope() as db:
                         on_failure(db, job.payload, error)
                 except Exception:
-                    log.exception("on_failure for job %s failed", job.id)
+                    log.exception("on_failure for job %s failed", job.id, extra=ids)
     return True
 
 

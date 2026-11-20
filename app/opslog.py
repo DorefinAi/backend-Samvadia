@@ -36,6 +36,7 @@ CAPTURE = 4 * MAX_MESSAGE  # what emit() keeps of a long message / traceback bef
 MAX_FIELDS = 20
 MAX_FIELD_VALUE = 500
 MAX_SHORT = 200  # logger, slug, item_id
+MAX_TMPL = 200  # fields.tmpl: the message template before its values were filled in
 STDERR_EVERY = 60.0
 EXIT_WAIT = 5.0
 # pg_advisory_xact_lock key taken by every ops_log insert: batches from the API and the workers commit one at a time,
@@ -152,11 +153,17 @@ def capture(record: logging.LogRecord) -> dict:
     elif record.exc_text:
         trace = record.exc_text
     extras = {k: v for k, v in record.__dict__.items() if k not in _STANDARD}
+    slug, item_id = _short(extras.pop("slug", None)), _short(extras.pop("item_id", None))
+    fields = capture_fields(extras)
+    if record.args and isinstance(record.msg, str):
+        # the unfilled template (contract v1.1), so repeats of one error group together
+        rest = [(k, v) for k, v in (fields or {}).items() if k != "tmpl"]
+        fields = dict([("tmpl", record.msg[:MAX_TMPL]), *rest][:MAX_FIELDS])
     return {"at": datetime.fromtimestamp(record.created, timezone.utc), "level": level_name(record.levelno),
             "logger": _short(record.name), "message": message[:CAPTURE],
             "trace": trace.rstrip()[-CAPTURE:] if trace else None,
-            "slug": _short(extras.pop("slug", None)), "item_id": _short(extras.pop("item_id", None)),
-            "fields": capture_fields(extras)}
+            "slug": slug, "item_id": item_id,
+            "fields": fields}
 
 
 def finish(raw: dict, system: str) -> dict:

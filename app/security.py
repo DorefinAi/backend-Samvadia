@@ -262,6 +262,8 @@ class LoginLimiter:
     def __init__(self, limit: int = 10, window: float = 900, max_keys: int = 10_000):
         self.limit, self.window, self.max_keys = limit, window, max_keys
         self.failures: dict[str, list[float]] = defaultdict(list)
+        # key -> the last failure of the lockout already refused once (first_refusal); a new lockout has a new one
+        self.refused: dict[str, float] = {}
 
     def blocked(self, key: str) -> bool:
         if key not in self.failures:
@@ -270,8 +272,19 @@ class LoginLimiter:
         self.failures[key] = [t for t in self.failures[key] if t > cutoff]
         if not self.failures[key]:
             del self.failures[key]
+            self.refused.pop(key, None)
             return False
         return len(self.failures[key]) >= self.limit
+
+    def first_refusal(self, key: str) -> bool:
+        """Call when blocked(key): True for the first refused request of this lockout window only."""
+        times = self.failures.get(key)
+        if not times:
+            return True
+        if self.refused.get(key) == times[-1]:
+            return False
+        self.refused[key] = times[-1]
+        return True
 
     def fail(self, key: str) -> None:
         self.failures[key].append(time.monotonic())
@@ -286,9 +299,12 @@ class LoginLimiter:
         if excess > 0:
             for k in sorted(self.failures, key=lambda k: self.failures[k][-1])[:excess]:
                 del self.failures[k]
+        for k in [k for k in self.refused if k not in self.failures]:
+            del self.refused[k]
 
     def clear(self, key: str) -> None:
         self.failures.pop(key, None)
+        self.refused.pop(key, None)
 
 
 login_limiter = LoginLimiter()

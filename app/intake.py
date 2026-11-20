@@ -159,7 +159,8 @@ def safe_annotate(db: Session, item: Item, **kwargs) -> bool:
             annotate(db, item, **kwargs)
         return True
     except Exception:
-        log.exception("could not read slug/district/kind for item %s; stored without them", item.id)
+        log.exception("could not read slug/district/kind for item %s; stored without them", item.id,
+                      extra={"slug": item.slug, "item_id": str(item.id)})
         return False
 
 
@@ -286,7 +287,9 @@ def finalize(db: Session, item: Item) -> None:
         except SlugError as e:
             item.intake_state, item.intake_note = "needs_desk", str(e)
             item_changed(db, item)
+            log.info("item %s needs the desk: %s", item.id, e, extra={"item_id": str(item.id)})
             return
     item.intake_state, item.intake_note = "uploading", None
+    log.info("slug %s: files going to FTP", item.slug, extra={"slug": item.slug, "item_id": str(item.id)})
     enqueue(db, "ftp_upload", {"item_id": str(item.id)}, dedupe_key=f"ftp_upload:{item.id}")
     item_changed(db, item)
