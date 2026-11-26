@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 SEED: list[tuple[str, str, str, str | None, tuple[str, ...]]] = [
     ("JPR", "Jaipur", "जयपुर", "Jaipur", ("JP", "JPR", "JAIPUR", "SANGANER")),
     ("JDH", "Jodhpur", "जोधपुर", "JODHPUR", ("JDP", "JDR", "JDH", "JODHPUR")),
-    ("KOT", "Kota", "कोटा", "Kota", ("KTA", "KOT", "KOTA", "KTR", "RAMGANJMANDI", "RAWATBHATA")),
+    ("KOT", "Kota", "कोटा", "Kota", ("KTA", "KOT", "KOTA", "RAMGANJMANDI", "RAWATBHATA")),
     ("UDR", "Udaipur", "उदयपुर", "Udaipur", ("UDR", "UDP", "UDI", "UDAIPUR")),
     ("AJM", "Ajmer", "अजमेर", "Ajmer", ("AJM", "AJMER", "PUSHKAR", "KISHANGARH")),
     ("BKN", "Bikaner", "बीकानेर", "BIKANER", ("BKN", "BIKANER", "FST")),

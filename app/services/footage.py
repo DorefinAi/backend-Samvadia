@@ -17,26 +17,31 @@ Matching, for an item with a district and a slug key, in the day folders of the 
 (and the day before and after each, because folders are named by upload day):
   1. a folder whose normalised name equals the slug key, or starts with it, or the other way round;
   2. loose files in the day folder whose names start with the slug;
-  3. only when nothing matched: a fuzzy match, and only when the date, the reporter and the type in the folder name
+  3. the one folder that says the same once labels (Visual_, KTR_, SCRIPT), the date style and the type spelling
+     are set aside (canon), dated the slug's day or the day after: 2411_..._AV_RAJIV finds 241126/2411_..._AVB_RAJIV;
+  4. only when nothing matched: a fuzzy match, and only when the date, the reporter and the type in the folder name
      all agree with the slug (loose guessing was wrong 2 times in 10 in the survey) and one candidate stands out.
 Directory listings are cached for FOOTAGE_LIST_CACHE_SECONDS, so a scan of many items costs a few listings.
 """
+import functools
 import logging
 import posixpath
 import re
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from typing import NamedTuple
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 from app.config import get_settings
 from app.services import ftp
 from app.services.districts import District
-from app.services.reporter_slug import match_key, parse
+from app.services.reporter_slug import LABELS, match_key, normalise_type, parse, slug_key, slug_part, tokens
 from app.services.slug import IST
 
 log = logging.getLogger("footage")
@@ -322,9 +327,10 @@ def _agree(a: str | None, b: str | None) -> bool:
 
 
 def find(lister: Lister, district: District, key: str, *, received: datetime, parsed: dict | None,
-         subject: str | None = None) -> Match | None:
+         subject: str | None = None, slug: str | None = None, rivals: Iterable[str] = ()) -> Match | None:
     """The best match for one slug key under the district's folder, or None. subject: the slug's subject words
-    (ParsedSlug.subject), needed only for the fuzzy step."""
+    (ParsedSlug.subject), needed only for the fuzzy step. slug: the slug as the reporter typed it, and rivals:
+    the slugs of the district's other stories of these days, for the normalised step."""
     if not district.ftp_folder or not key:
         return None
     parsed = parsed or {}
@@ -377,7 +383,113 @@ def find(lister: Lister, district: District, key: str, *, received: datetime, pa
             break
     if best_match:
         return best_match
+    if slug and (found := _normalised(lister, containers, slug, received_day, rivals)):
+        return found
     return _fuzzy(lister, containers, key, received_day, parsed, subject)
+
+
+class Canon(NamedTuple):
+    """A slug or folder name without the parts reporters write differently between the mail and the folder."""
+    day: date
+    strict: str  # AV/AVB spellings unified (AVVVBBB, AVVB -> avb) but AV and AVB kept apart
+    loose: str  # every AV/AVB spelling is av
+    kind: str | None  # the story type (AV, AVB, PKG...), None when the name has none
+
+
+_MIN_LONG_DATE = 4  # JPR3_25112026_...: a number this long after a leading code is the date
+
+
+def _is_day_number(tok: str) -> bool:
+    return tok.isdigit() and len(tok) <= 2
+
+
+def _drop_date(toks: list[str]) -> list[str]:
+    """toks without the date in front, in any style: 24112026, 241126, 2411, 24_nov, nov_24, 24_november_2026.
+    A month word goes only next to a day number, so 241126_MARCH_NIKALA keeps MARCH."""
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        is_month = t in _MONTHS or t in _FULL_MONTHS
+        if t.isdigit() or (is_month and ((i > 0 and _is_day_number(toks[i - 1]))
+                                         or (i + 1 < len(toks) and _is_day_number(toks[i + 1])))):
+            i += 1
+            continue
+        break
+    if i == 0 and len(toks) > 1 and toks[1].isdigit() and len(toks[1]) >= _MIN_LONG_DATE:
+        return [toks[0], *toks[2:]]  # JPR3_25112026_GAM_SANGANER: a code before the date
+    return toks[i:]
+
+
+@functools.lru_cache(maxsize=8192)
+def canon(text: str, received_day: date) -> Canon | None:
+    """The Canon of a slug or folder name: labels (Visual_, MUST_, KTR_, SCRIPT) and the date style set aside.
+    None when the name has no readable date."""
+    p = parse(text, None, received=received_day)
+    if p is None or p.date is None:
+        return None
+    toks = []
+    for t in tokens(slug_part(p.reporter_slug)):
+        k = slug_key(t)
+        if k and t.upper() not in LABELS:
+            toks.append(k)
+    strict, loose = [], []
+    for t in _drop_date(toks):
+        kind = normalise_type(t)
+        is_av = kind in ("AV", "AVB")
+        strict.append(kind.lower() if is_av else t)
+        loose.append("av" if is_av else t)
+    return Canon(p.date, "".join(strict), "".join(loose), p.type)
+
+
+def _same(a: str, b: str) -> bool:
+    """Equal, or one a long enough prefix of the other (a name the mail or the folder left out)."""
+    return a == b or _prefix(a, b)
+
+
+def _strict_fit(mine: Canon, theirs: Canon) -> bool:
+    # The same type, so HANGAMA_AV never takes HANGAMA_AVB_WAJAHAT even though "av" starts "avb"
+    return mine.kind == theirs.kind and _same(theirs.strict, mine.strict)
+
+
+def _normalised(lister: Lister, containers: list[tuple[str, str]], slug: str, received_day: date,
+                rivals: Iterable[str] = ()) -> Match | None:
+    """The one story folder whose name says the same as the slug once labels, date style and type spelling are
+    set aside. In order, and each level must have exactly one folder (two: None, the desk picks):
+      1. same type, folder dated the slug's day;  2. same type, dated the day after (uploaded next day);
+      3. AV/AVB spelled the other way, same day;  4. the same, the day after.
+    Levels 3-4 need the whole name equal. Levels 2-4 skip a folder that another item's slug (rivals: other stories
+    of the district in these days) fits with its own type and date: that folder is the other story's."""
+    mine = canon(slug, received_day)
+    if mine is None or len(mine.strict) < MIN_PREFIX:
+        return None
+    others = [c for r in rivals if r != slug and (c := canon(r, received_day)) is not None]
+    levels: list[set[str]] = [set(), set(), set(), set()]
+    for path, _kind in containers:
+        for e in lister.entries(path):
+            if not e.is_dir:
+                continue
+            theirs = canon(e.name, received_day)
+            if theirs is None:
+                continue
+            offset = (theirs.day - mine.day).days
+            if offset not in (0, 1):
+                continue
+            full = posixpath.join(path, e.name)
+            if _strict_fit(mine, theirs):
+                level = offset
+            elif theirs.loose == mine.loose:
+                level = 2 + offset
+            else:
+                continue
+            if level and any(_strict_fit(o, theirs) and 0 <= (theirs.day - o.day).days <= 1 for o in others):
+                continue  # another story's own folder (tomorrow's mandi rates, the AVB story next to this AV)
+            levels[level].add(full)
+    for level in levels:
+        if len(level) == 1:
+            return _folder_match(lister, next(iter(level)), "normalised")
+        if level:
+            return None  # two folders fit as well as each other: the desk decides
+    return None
 
 
 def _fuzzy(lister: Lister, containers, key: str, received_day: date, parsed: dict,
@@ -501,7 +613,23 @@ def compute(lister: Lister, item) -> Match | None:
     if district is None or not eligible(item):
         return None
     return find(lister, district, item.slug_key, received=item.received_at, parsed=item.parsed,
-                subject=(item.parsed or {}).get("subject"))
+                subject=(item.parsed or {}).get("subject"), slug=item.reporter_slug, rivals=_rivals(item))
+
+
+def _rivals(item) -> list[str]:
+    """The slugs of the other stories of the item's district received within two days of it: a folder one of
+    them fits exactly is that story's, so the normalised step must not hand it to this item."""
+    from app.models import Item
+
+    db = object_session(item)
+    if db is None or not item.district_code or item.received_at is None:
+        return []
+    window = timedelta(days=2)
+    return list(db.scalars(
+        select(Item.reporter_slug)
+        .where(Item.id != item.id, Item.kind == "story", Item.district_code == item.district_code,
+               Item.reporter_slug.is_not(None),
+               Item.received_at.between(item.received_at - window, item.received_at + window))))
 
 
 def apply(item, match: Match | None, now: datetime) -> bool:

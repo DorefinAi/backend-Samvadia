@@ -59,9 +59,13 @@ _TYPES = {"AV": "AV", "AVB": "AVB", "PKG": "PKG", "PKJ": "PKG", "PACKAGE": "PKG"
 # Also plain words ("CM BYTE", "LIVE telecast"): a type only when the slug has no other type, so
 # ..._AV_BYTE_RAMESH stays AV and ..._BYTE_RAMESH is BYTE.
 _WEAK_TYPES = {"BYTE", "LIVE", "TEXT", "BRIEF"}
-_TYPE_MODIFIERS = {"VOKTHRU", "WOKTHRU", "VOKTRU", "WALKTHRU", "BYTE", "BYTES", "VISUAL", "VISUALS", "FEED"}
-_NOT_CITIES = {"DAY", "PLAN", "BREAKING", "BIG", "NEWS", "SPEED", "FLASH", "PRESS", "NOTE", "RE", "FWD", "FTP",
-               "SCRIPT", "AV", "AVB", "PKG", "THE"}
+_TYPE_MODIFIERS = {"VOKTHRU", "WOKTHRU", "VOKTRU", "WALKTHRU", "BYTE", "BYTES", "VISUAL", "VISUALS", "FEED",
+                   "SCRIPT"}  # ..._AVVVBBB_SCRIPT_WAJAHAT: the name is WAJAHAT
+# Labels some desks put on a slug that are neither a place nor a name: Visual_241126_..., MUST_241126_...,
+# KTR_241126_JPR27... (KTR leads folder names in Jaipur, Jaipur Rural, Baran and Dausa; it is not Kota).
+LABELS = frozenset({"KTR", "MUST", "VISUAL", "VISUALS", "SCRIPT", "FTP"})
+_NOT_CITIES = {"DAY", "PLAN", "BREAKING", "BIG", "NEWS", "SPEED", "FLASH", "PRESS", "NOTE", "RE", "FWD", "AV",
+               "AVB", "PKG", "THE", *LABELS}
 _DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 _DEVANAGARI_RUN = re.compile(r"[ऀ-ॿ]+")
 
@@ -334,7 +338,7 @@ def _city_token(toks: list[str], aliases: frozenset[str], hindi: frozenset[str])
     """(city token as typed, tokens used): a known code/place in the first three words (a weak code such as
     BAL or DID only in the first position), else an unknown capitalised code like XYZ12 in the first position."""
     for i, tok in enumerate(toks[:3]):
-        if _type_at(toks, i):
+        if _type_at(toks, i) or tok.upper() in LABELS:  # 241126_KTR_JPR27...: KTR is a label, never Kota
             continue
         key = letters(tok)
         known = (key and key in aliases and (i == 0 or key not in WEAK_ALIASES)
@@ -401,9 +405,10 @@ def _parse_one(text: str, source: str, received: date | None, aliases, hindi) ->
         if typed is None or typed[0] in _WEAK_TYPES or typed[1] + typed[2] >= len(after):
             return None
     city, start = _city_token(after, aliases, hindi)
-    if lead and letters(lead[0]) in aliases:  # JPR3-22102026-...: the code came first
-        city = lead[0]
-        if after and letters(after[0]) == letters(lead[0]):
+    code = next((w for w in lead if w.upper() not in LABELS), None)  # KTR_BRN_10112026_...: BRN is the code
+    if code and letters(code) in aliases:  # JPR3-22102026-...: the code came first
+        city = code
+        if after and letters(after[0]) == letters(code):
             start = max(start, 1)  # ...and again after the date
     typed = _find_type(after, start)
     kind = name = None
