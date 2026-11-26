@@ -105,6 +105,29 @@ def upload_chunks(key: str, chunks: Iterable[bytes], content_type: str | None, t
     return LocalCopy(tmp_path, size, digest.hexdigest())
 
 
+def upload_file(key: str, path: str, content_type: str) -> None:
+    """Store a file that is already on disk (thumbnails and previews made by the worker)."""
+    if is_local():
+        target = local_path(key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+        return
+    with open(path, "rb") as f:
+        r = httpx.post(f"{_base()}/object/{_object_path(key)}",
+                       headers={**_headers(), "Content-Type": content_type, "x-upsert": "true"},
+                       content=f, timeout=600)
+    r.raise_for_status()
+
+
+def signed_download_url(key: str, seconds: int) -> str:
+    """A short-lived GET link to an object (Supabase only; local files are served by the API itself).
+    Supabase answers Range requests on it, so a browser can seek in a video."""
+    r = httpx.post(f"{_base()}/object/sign/{_object_path(key)}", headers=_headers(),
+                   json={"expiresIn": seconds}, timeout=30)
+    r.raise_for_status()
+    return _base() + r.json()["signedURL"]
+
+
 def _stream(key: str) -> Iterator[bytes]:
     if is_local():
         with open(local_path(key), "rb") as f:

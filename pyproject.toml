@@ -15,6 +15,8 @@ dependencies = [
   "paramiko>=3.4",
   "lxml>=5",
   "pgvector>=0.3",
+  # thumbnails and previews of photos (app/services/previews.py); videos go through ffmpeg (Dockerfile)
+  "pillow>=11",
 ]
 
 [project.optional-dependencies]

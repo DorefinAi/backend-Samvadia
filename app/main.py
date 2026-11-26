@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app import opslog
-from app.api import admin, auth, desk, events, feed, owner, reporter, webhooks
+from app.api import admin, auth, desk, events, feed, media, owner, reporter, webhooks
 from app.config import get_settings
 from app.db import SessionLocal
 
@@ -29,7 +29,7 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-CSRF", "Last-Event-ID"],
 )
 
-for module in (auth, reporter, desk, admin, webhooks, events, feed):
+for module in (auth, reporter, desk, media, admin, webhooks, events, feed):
     app.include_router(module.router)
 
 # Owner console API: mounted only when OWNER_API_KEY is set at start-up. The gate runs in front of FastAPI either way,

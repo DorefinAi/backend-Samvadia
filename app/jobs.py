@@ -22,7 +22,7 @@ BACKOFF_SECONDS = [10, 60, 300]
 # default: metadata and database work · media: downloads, FTP · gpu / cloud: AI steps (box first, API fallback)
 QUEUE_FOR = {
     "fetch_whatsapp_media": "media", "fetch_mail_attachment": "media", "ftp_upload": "media",
-    "ftp_rename": "media", "purge_storage": "media",
+    "ftp_rename": "media", "purge_storage": "media", "purge_previews": "media",
 }
 ALL_QUEUES = ["default", "media", "gpu", "cloud"]
 STALE_AFTER = timedelta(minutes=30)

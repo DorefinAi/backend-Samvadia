@@ -7,6 +7,7 @@ fetch_whatsapp_media   Meta -> Storage
 fetch_mail             Outlook inbox delta -> items, messages, attachment jobs
 fetch_mail_attachment  Graph -> Storage
 purge_storage          retry Storage deletes that failed after a good FTP upload
+purge_previews         delete thumbnails/previews past their keep time (services/previews.py)
 footage_scan           look for reporters' own footage on the newsroom FTP (read-only), see services/footage.py
 """
 import logging
@@ -28,7 +29,7 @@ from app.events import emit, item_changed
 from app.intake import WAITING_STATES, add_media, add_message, find_reporter, finalize, record_fetch, schedule_finalize
 from app.jobs import GiveUp, RetryLater, enqueue, now
 from app.models import KV, Event, FeedLog, Item, Job, LoginEvent, Media, OpsHeartbeat, OpsLog
-from app.services import footage, ftp, mail, storage, whatsapp
+from app.services import footage, ftp, mail, previews, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
 from app.stories import release_waiting
 
@@ -244,11 +245,17 @@ def _to_storage(db: Session, media: Media, chunks, content_type: str | None) -> 
     workdir = tempfile.mkdtemp(prefix="vai-")
     try:
         local = storage.upload_chunks(media.storage_key, _capped(chunks), content_type, os.path.join(workdir, "f"))
+        media.state, media.size_bytes, media.sha256, media.content_type, media.error = (
+            "in_storage", local.size, local.sha256, content_type, None)
+        emit(db, "desk", "media.in_storage", {"item_id": str(media.item_id), "media_id": str(media.id)})
+        # Committed before the previews: the file is safe in Storage and the desk sees it even if a preview fails.
+        # The local copy is the only one previews can read: ftp_upload deletes the Storage object once on FTP.
+        # Runs inline: with one worker (render.yaml), every other job waits while a video is transcoded (bounded
+        # by PREVIEW_VIDEO_TIMEOUT_SECONDS and PREVIEW_VIDEO_MAX_MB). A second worker for previews would lift that.
+        db.commit()
+        previews.attach(db, media, local.path)  # logs and swallows its own failures
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    media.state, media.size_bytes, media.sha256, media.content_type, media.error = (
-        "in_storage", local.size, local.sha256, content_type, None)
-    emit(db, "desk", "media.in_storage", {"item_id": str(media.item_id), "media_id": str(media.id)})
 
 
 def media_download_failed(db: Session, payload: dict, error: str) -> None:
@@ -441,6 +448,13 @@ def purge_storage(db: Session, payload: dict) -> None:
             m.storage_deleted_at = now()
 
 
+def purge_previews(db: Session, payload: dict) -> None:
+    """Thumbnails and previews past their keep time (THUMB_KEEP_DAYS, PREVIEW_KEEP_DAYS) leave Storage."""
+    deleted = previews.purge(db)
+    if deleted:
+        log.info("purged %s expired thumbnail/preview file(s)", deleted)
+
+
 # --- FTP footage ------------------------------------------------------------------------------------
 
 def footage_scan(db: Session, payload: dict) -> None:
@@ -496,6 +510,7 @@ HANDLERS = {
     "fetch_mail": (fetch_mail, None),
     "fetch_mail_attachment": (fetch_mail_attachment, media_download_failed),
     "purge_storage": (purge_storage, None),
+    "purge_previews": (purge_previews, None),
     "footage_scan": (footage_scan, None),
     "cleanup": (cleanup, None),
 }

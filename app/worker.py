@@ -36,7 +36,8 @@ def main() -> None:
     s = get_settings()
     periodic = [(60, reset_stale)]
     if not args.no_schedule:
-        periodic += [(600, _queue("purge_storage")), (3600, _queue("cleanup"))]
+        periodic += [(600, _queue("purge_storage")), (3600, _queue("cleanup")),
+                     (3600, _queue("purge_previews"))]  # thumbnails/previews past their keep time
         if s.footage_check_seconds > 0 and s.ftp_host:
             periodic.append((s.footage_check_seconds, _queue("footage_scan")))
         if s.mail_enabled:

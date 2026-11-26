@@ -1,6 +1,8 @@
 """JSON shapes the frontends read."""
 from app.models import Item, Location, Media, Message, Reporter, Story, User
 from app.services.footage import footage_out
+from app.services.previews import preview_live
+from app.services.quoting import strip_quoted
 from app.services.reporter_slug import parsed_out
 
 # What the reporter portal shows for an item (news-portal Report.status).
@@ -33,14 +35,22 @@ def user_out(u: User) -> dict:
 
 
 def media_out(m: Media) -> dict:
+    # thumb_url / preview_url are paths on this API (the desk prefixes its API_URL); null when there is none, or when
+    # the preview has passed its keep time. message_id groups files under the email/WhatsApp message they came with.
     return {"id": str(m.id), "kind": m.kind, "original_name": m.original_name, "file_name": m.file_name,
             "content_type": m.content_type, "size_bytes": m.size_bytes, "state": m.state, "ftp_path": m.ftp_path,
-            "error": m.error, "received_at": m.received_at.isoformat()}
+            "error": m.error, "received_at": m.received_at.isoformat(),
+            "message_id": str(m.message_id) if m.message_id else None,
+            "width": m.width, "height": m.height, "duration_seconds": m.duration_seconds,
+            "thumb_url": f"/media/{m.id}/thumb" if m.thumb_key else None,
+            "preview_url": f"/media/{m.id}/preview" if preview_live(m) else None}
 
 
 def message_out(m: Message) -> dict:
+    # text: the message as stored; body_text: only what this email added (quoted history cut), for the chat bubble
     return {"id": str(m.id), "source": m.source, "text": m.text, "sender_contact": m.sender_contact,
-            "subject": (m.raw or {}).get("subject"), "received_at": m.received_at.isoformat()}
+            "subject": (m.raw or {}).get("subject"), "received_at": m.received_at.isoformat(),
+            "body_text": strip_quoted(m.text) if m.source == "outlook" else m.text}
 
 
 def story_out(s: Story, collected_at=None) -> dict:

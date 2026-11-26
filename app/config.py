@@ -86,6 +86,17 @@ class Settings(BaseSettings):
     footage_list_cache_seconds: int = 60  # an FTP directory listing is reused for this long
     footage_batch: int = 200  # items per scan
 
+    # Thumbnails and previews for the desk's chat view (app/services/previews.py). Made from the temp copy when a
+    # WhatsApp/Outlook file lands in Storage, kept in Storage under previews/<media id>/ after the original has
+    # gone to FTP, and deleted by the purge_previews job once these many days have passed.
+    preview_keep_days: int = 7  # the larger image / 480p video
+    thumb_keep_days: int = 90
+    ffmpeg_path: str = "ffmpeg"
+    ffprobe_path: str = "ffprobe"
+    preview_thumb_timeout_seconds: int = 30  # ffprobe, one frame, one image
+    preview_video_timeout_seconds: int = 600  # the 480p transcode
+    preview_video_max_mb: int = 300  # bigger videos get a thumbnail but no playable preview
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

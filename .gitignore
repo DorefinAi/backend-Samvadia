@@ -6,3 +6,7 @@ __pycache__/
 *.egg-info/
 build/
 .local/
+
+# Local .env backups (real credentials)
+.env.*
+!.env.example

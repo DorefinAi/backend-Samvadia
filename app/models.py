@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime
 
 from sqlalchemy import (
-    BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, SmallInteger, String, Text,
+    BigInteger, Boolean, CheckConstraint, DateTime, Double, ForeignKey, Index, Integer, SmallInteger, String, Text,
     UniqueConstraint, func, text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
@@ -234,7 +234,8 @@ class Item(Base):
     reporter: Mapped["Reporter | None"] = relationship(lazy="selectin")  # not "joined": rows are locked FOR UPDATE
     district: Mapped["Location | None"] = relationship(lazy="selectin")
     media: Mapped[list["Media"]] = relationship(back_populates="item", order_by="Media.created_at")
-    messages: Mapped[list["Message"]] = relationship(order_by="Message.received_at")
+    # Oldest first (the desk chat reads them in this order); created_at breaks a tie of equal received_at
+    messages: Mapped[list["Message"]] = relationship(order_by="[Message.received_at, Message.created_at]")
 
 
 class Message(Base):
@@ -260,6 +261,9 @@ class Media(Base):
     __table_args__ = (
         CheckConstraint(_in("state", MEDIA_STATES), name="media_state_check"),
         Index("ix_media_on_ftp_updated", "updated_at", postgresql_where=text("state = 'on_ftp'")),  # ops status (0009)
+        # purge_previews (0010): only rows still holding a derived file, so both stay small
+        Index("ix_media_preview_expires", "preview_expires_at", postgresql_where=text("preview_key IS NOT NULL")),
+        Index("ix_media_thumb_created", "created_at", postgresql_where=text("thumb_key IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -278,6 +282,14 @@ class Media(Base):
     ftp_path: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
     storage_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Desk chat view (0010, app/services/previews.py): what the file is, and derived copies kept in Storage under
+    # previews/<id>/ after the original has gone to FTP. The thumbnail goes THUMB_KEEP_DAYS after created_at.
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)
+    duration_seconds: Mapped[float | None] = mapped_column(Double)
+    thumb_key: Mapped[str | None] = mapped_column(Text)
+    preview_key: Mapped[str | None] = mapped_column(Text)
+    preview_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()

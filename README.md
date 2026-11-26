@@ -9,6 +9,8 @@ worker (`python -m app.worker`).
 ```
 portal / email / WhatsApp
   -> item saved: text in Postgres, files in Supabase Storage (temporary)
+  -> email/WhatsApp files: thumbnail + 1600px/480p preview kept in Storage under previews/<media id>/
+     (Pillow, ffmpeg; GET /media/<id>/thumb|preview; purged after PREVIEW_KEEP_DAYS / THUMB_KEEP_DAYS)
   -> slug: the reporter's own slug made folder-safe, else built as DDMMYY_CITY_SUBJECT_TYPE_REPORTER
   -> worker creates FTP <FTP_BASE_DIR>/<slug>/ and uploads files under their original names
   -> size check, then the Storage copy is deleted
