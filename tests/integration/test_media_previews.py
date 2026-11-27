@@ -107,7 +107,7 @@ def test_photo_from_whatsapp_gets_thumb_and_preview(local_storage, monkeypatch, 
 
     r = desk.get(media["thumb_url"])
     assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
-    assert r.headers["cache-control"] == "private, max-age=86400, immutable"
+    assert r.headers["cache-control"] == "private, max-age=86400"  # not immutable: a retry rewrites the key
     assert Image.open(BytesIO(r.content)).size == (320, 160)
     r = desk.get(media["preview_url"])
     assert r.status_code == 200 and Image.open(BytesIO(r.content)).size == (1600, 800)

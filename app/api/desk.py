@@ -118,13 +118,14 @@ def list_items(
         stmt = stmt.where(or_(*(f.ilike(like) for f in fields)))
     if before:
         stmt = stmt.where(Item.received_at < before)
+    stmt = stmt.options(selectinload(Item.reviewer))
     if full:
-        stmt = stmt.options(selectinload(Item.media), selectinload(Item.messages))
+        stmt = stmt.options(selectinload(Item.media), selectinload(Item.messages), selectinload(Item.decisions))
     items = db.scalars(stmt.order_by(Item.received_at.desc()).limit(limit)).all()
 
     by_state = dict(db.execute(select(Item.review_state, func.count()).where(*base).group_by(Item.review_state)).all())
     by_kind = dict(db.execute(select(Item.kind, func.count()).where(*window).group_by(Item.kind)).all())
-    return {"items": [item_out(i, full=full) for i in items],
+    return {"items": [item_out(i, full=full, desk=True) for i in items],
             "next_before": items[-1].received_at.isoformat() if len(items) == limit else None,
             "counts": {**{s: by_state.get(s, 0) for s in REVIEW_STATES}, "all": sum(by_state.values())},
             "kind_counts": {k: by_kind.get(k, 0) for k in ITEM_KINDS}}
@@ -133,7 +134,7 @@ def list_items(
 @router.get("/items/{item_id}")
 def get_item(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", ("page.inbox",))),
              db: Session = Depends(get_db)):
-    return {"item": item_out(_item(db, item_id), full=True)}
+    return {"item": item_out(_item(db, item_id), full=True, desk=True)}
 
 
 class ItemPatch(BaseModel):
@@ -215,7 +216,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
                  before=before, after=_snapshot(item)))
     item_changed(db, item)
     db.commit()
-    return {"item": item_out(item, full=caller.can("page.inbox"))}
+    return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
 
 
 @router.post("/items/{item_id}/slug/reset")
@@ -236,7 +237,7 @@ def reset_slug(item_id: uuid.UUID, caller: Caller = Depends(require("desk.review
                  before=before, after=_snapshot(item)))
     item_changed(db, item)
     db.commit()
-    return {"item": item_out(item, full=caller.can("page.inbox"))}
+    return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
 
 
 # --- decisions --------------------------------------------------------------------------------
@@ -323,7 +324,10 @@ def _decide(db: Session, caller: Caller, item: Item, action: str, snapshot: dict
     item.version += 1
     item_changed(db, item)
     db.commit()
-    out = {"item": item_out(item, full=caller.can("page.inbox"))}
+    # Loaded before this decision, and the answer shows it; the decisions only go out with full
+    full = caller.can("page.inbox")
+    db.refresh(item, ["reviewer", "decisions"] if full else ["reviewer"])
+    out = {"item": item_out(item, full=full, desk=True)}
     if story:
         out["story"] = story_out(story)
     return out
@@ -455,7 +459,7 @@ def retry_ftp(item_id: uuid.UUID, caller: Caller = Depends(require("ftp.manage")
     enqueue(db, "ftp_upload", {"item_id": str(item.id)}, dedupe_key=f"ftp_upload:{item.id}")
     item_changed(db, item)
     db.commit()
-    return {"item": item_out(item)}
+    return {"item": item_out(item, desk=True)}
 
 
 @router.post("/media/{media_id}/retry")
@@ -715,11 +719,11 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
     # meanwhile, this result belongs to the old state; drop it, as footage_scan does.
     if "manual" in (checked[0], item.footage_status) and (item.footage_status, item.footage_path) != checked:
         db.rollback()
-        return {"item": item_out(db.get(Item, item_id), full=caller.can("page.inbox"))}
+        return {"item": item_out(db.get(Item, item_id), full=caller.can("page.inbox"), desk=True)}
     footage.apply(item, match, now())
     item_changed(db, item)
     db.commit()
-    return {"item": item_out(item, full=caller.can("page.inbox"))}
+    return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
 
 
 @router.put("/items/{item_id}/footage")
@@ -763,7 +767,7 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
                  before=before, after=_footage_snapshot(item)))
     item_changed(db, item)
     db.commit()
-    return {"item": item_out(item, full=caller.can("page.inbox"))}
+    return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
 
 
 def _safe_path(raw: str) -> str:

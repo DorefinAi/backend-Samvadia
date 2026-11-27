@@ -1,5 +1,5 @@
 """JSON shapes the frontends read."""
-from app.models import Item, Location, Media, Message, Reporter, Story, User
+from app.models import Decision, Item, Location, Media, Message, Reporter, Story, User
 from app.services.footage import footage_out
 from app.services.previews import preview_live
 from app.services.quoting import strip_quoted
@@ -61,7 +61,15 @@ def story_out(s: Story, collected_at=None) -> dict:
             "collected_at": collected_at.isoformat() if collected_at else None}
 
 
-def item_out(item: Item, *, full: bool = False) -> dict:
+def decision_out(d: Decision) -> dict:
+    """One desk decision for the chat thread: what was done, when, by whom, and why."""
+    return {"id": str(d.id), "action": d.action, "at": d.created_at.isoformat(), "by": d.user.name if d.user else None,
+            "reject_reason": d.reject_reason, "note": d.note,
+            "duplicate_of": str(d.duplicate_of) if d.duplicate_of else None}
+
+
+def item_out(item: Item, *, full: bool = False, desk: bool = False) -> dict:
+    """desk=True adds who decided last and when; with full, also every decision (desk_events) for the chat."""
     out = {
         "id": str(item.id), "source": item.source, "headline": item.headline, "slug": item.slug,
         "slug_subject": item.slug_subject, "story_type": item.story_type, "slug_edited": item.slug_edited,
@@ -83,4 +91,9 @@ def item_out(item: Item, *, full: bool = False) -> dict:
         out["body"] = item.body
         out["media"] = [media_out(m) for m in item.media]
         out["messages"] = [message_out(m) for m in item.messages]
+    if desk:  # desk names and internal notes: never for the reporter portal, nor a decision's snapshot
+        out["reviewed_by"] = item.reviewer.name if item.reviewer else None
+        out["reviewed_at"] = item.reviewed_at.isoformat() if item.reviewed_at else None
+        if full:
+            out["desk_events"] = [decision_out(d) for d in item.decisions]
     return out

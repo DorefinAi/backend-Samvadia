@@ -236,6 +236,13 @@ class Item(Base):
     media: Mapped[list["Media"]] = relationship(back_populates="item", order_by="Media.created_at")
     # Oldest first (the desk chat reads them in this order); created_at breaks a tie of equal received_at
     messages: Mapped[list["Message"]] = relationship(order_by="[Message.received_at, Message.created_at]")
+    # Who made the last decision, for "Rejected by ..." on the desk. Loaded on use (the desk list batches it with
+    # selectinload), so the portal, the workers and intake's locked refresh don't pay for a users query
+    reviewer: Mapped["User | None"] = relationship(foreign_keys=[reviewed_by], viewonly=True)
+    # The desk's decisions, oldest first: the chat thread shows them between the messages. Read only here:
+    # decisions are append-only rows written by app/api/desk.py
+    decisions: Mapped[list["Decision"]] = relationship(
+        primaryjoin="Item.id == Decision.item_id", order_by="[Decision.created_at, Decision.id]", viewonly=True)
 
 
 class Message(Base):
@@ -372,6 +379,8 @@ class Decision(Base):
     bulletin: Mapped[str | None] = mapped_column(Text)
     was_lead: Mapped[bool | None] = mapped_column(Boolean)
     created_at: Mapped[datetime] = _created()
+
+    user: Mapped["User"] = relationship(lazy="selectin", viewonly=True)
 
 
 Index("decisions_created_idx", Decision.created_at.desc())
