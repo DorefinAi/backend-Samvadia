@@ -166,3 +166,136 @@ def test_fresh_reads_the_ftp_again_instead_of_the_cache(monkeypatch, fresh, foun
     assert ask(False)["total"] == 0
     tree["/D/NOV/251126"] = ["251126_PATWARI/"]  # the reporter uploads
     assert ask(fresh)["total"] == found
+
+
+# --- the route: logins, the parallel limit, errors (review fixes 2) -----------------------------------------
+
+class CountingConnect:
+    """desk._connect stand-in: counts FTP logins."""
+
+    def __init__(self, tree, fail=None):
+        self.tree, self.fail, self.logins = tree, fail, 0
+
+    def __call__(self):
+        self.logins += 1
+        if self.fail:
+            raise self.fail
+        remote = FakeRemote(self.tree)
+        remote.close = lambda: None
+        return remote
+
+
+def _route(monkeypatch, connect, *, district="T", item_district="T", parsed=None, item=True, fresh=False,
+           received=datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc)):
+    story = SimpleNamespace(district_code=item_district, parsed=parsed, reporter_slug=None, slug=None,
+                            received_at=received)
+    db = SimpleNamespace(get=lambda model, key: story if item else None, commit=lambda: None)
+    monkeypatch.setattr(desk, "_connect", connect)
+    monkeypatch.setattr(desk.district_service, "load",
+                        lambda _db: [District("T", "Test", "", (), "D", {}), District("N", "No folder", "", (), None, {})])
+    return desk.search_footage(uuid.uuid4(), q="patwari", days=1, district=district, fresh=fresh, caller=None, db=db)
+
+
+def test_a_search_answered_from_the_cache_does_not_log_in(monkeypatch):
+    connect = CountingConnect(TREE)
+    first = _route(monkeypatch, connect)["total"]
+    assert first > 0 and connect.logins == 1
+    assert _route(monkeypatch, connect)["total"] == first  # every folder cached now
+    assert connect.logins == 1
+
+
+def test_fresh_logs_in_again(monkeypatch):
+    connect = CountingConnect(TREE)
+    _route(monkeypatch, connect)
+    _route(monkeypatch, connect, fresh=True)
+    assert connect.logins == 2
+
+
+def test_too_many_searches_at_once_is_a_503(monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.setattr(footage_search, "_searches", footage_search.threading.BoundedSemaphore(1))
+    monkeypatch.setattr(footage_search, "SEARCH_WAIT_SECONDS", 0.01)
+    footage_search._searches.acquire()  # one search already running
+    try:
+        with pytest.raises(HTTPException) as e:
+            _route(monkeypatch, CountingConnect(TREE))
+        assert e.value.status_code == 503
+    finally:
+        footage_search._searches.release()
+
+
+def test_the_slot_is_given_back_after_a_failure(monkeypatch):
+    from fastapi import HTTPException
+    monkeypatch.setattr(footage_search, "_searches", footage_search.threading.BoundedSemaphore(1))
+    monkeypatch.setattr(footage_search, "SEARCH_WAIT_SECONDS", 0.01)
+    for _ in range(3):  # a leaked place would make the second one a 503
+        with pytest.raises(HTTPException) as e:
+            _route(monkeypatch, CountingConnect(TREE, fail=OSError("refused")))
+        assert e.value.status_code == 502
+
+
+def test_a_failing_close_does_not_hide_the_answer(monkeypatch):
+    remote = FakeRemote(TREE)
+
+    def broken_close():
+        raise EOFError("QUIT failed")
+    remote.close = broken_close
+    assert _route(monkeypatch, lambda: remote)["total"] > 0
+
+
+@pytest.mark.parametrize("parsed", [["2026-11-20"], "2026-11-20", 5])
+def test_a_stored_slug_that_is_not_an_object_is_ignored(monkeypatch, parsed):
+    assert _route(monkeypatch, CountingConnect(TREE), parsed=parsed)["total"] > 0
+
+
+def test_ftp_unreachable_keeps_its_own_502(monkeypatch):
+    from fastapi import HTTPException
+
+    def unreachable():
+        raise HTTPException(502, "The FTP server cannot be reached: OSError.")
+    with pytest.raises(HTTPException) as e:
+        _route(monkeypatch, unreachable)
+    assert (e.value.status_code, e.value.detail) == (502, "The FTP server cannot be reached: OSError.")
+
+
+def test_a_failed_read_is_a_502_and_is_logged(monkeypatch, caplog):
+    from fastapi import HTTPException
+
+    class Broken(FakeRemote):
+        def scan(self, path):
+            raise EOFError("connection dropped")
+    remote = Broken(TREE)
+    remote.close = lambda: None
+    with pytest.raises(HTTPException) as e:
+        _route(monkeypatch, lambda: remote)
+    assert e.value.status_code == 502 and "EOFError" in e.value.detail
+    assert any("footage search failed" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("kwargs, status", [
+    ({"item": False}, 404),
+    ({"district": None, "item_district": None}, 422),  # the story has no district and none was chosen
+    ({"district": "N"}, 422),  # a district with no FTP folder
+    ({"district": "ZZ"}, 422),  # an unknown district
+])
+def test_route_refusals(monkeypatch, kwargs, status):
+    from fastapi import HTTPException
+    connect = CountingConnect(TREE)
+    with pytest.raises(HTTPException) as e:
+        _route(monkeypatch, connect, **kwargs)
+    assert e.value.status_code == status
+    assert connect.logins == 0  # refused before any FTP login
+
+
+@pytest.mark.parametrize("value", [20261120, ["2026-11-20"], {"d": 1}, ""])
+def test_a_slug_date_that_is_not_text_is_ignored(value):
+    assert footage_search.search_dates(DAY, value, 0) == {DAY}
+
+
+def test_received_day_is_the_ist_day():
+    late = datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc)  # 01:30 on the 26th in India
+    assert footage_search.received_day_of(late) == date(2026, 11, 26)
+
+
+def test_a_two_letter_hindi_remainder_matches_nothing():
+    assert not footage_search._holds("baba", True, "aav", False)  # "aav" without its a's is "v": too short

@@ -8,17 +8,27 @@ in Latin letters; when the word or the name is Hindi, "a" is also ignored and w 
 their own way (जलभराव transliterates to jalabhrav, they type jalbharav; पटवारी to patvari, they type patwari).
 With no words, everything in those folders is returned, names sharing the most words with the story's slug first.
 """
+import logging
 import posixpath
 import re
-from datetime import date, timedelta
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 
-from app.services import footage
+from app.services import footage, ftp
 from app.services.districts import District
 from app.services.ftp import Entry
 from app.services.slug import IST
 from app.services.translit import has_devanagari, transliterate
 
+log = logging.getLogger("footage")
 MAX_RESULTS = 50
+# Searches at once in one API process. The newsroom FTP account is shared with the footage scanner and the uploader,
+# and a desk typing fast sends a search per pause: more than this wait, then get a 503.
+MAX_PARALLEL_SEARCHES = 2
+SEARCH_WAIT_SECONDS = 20
+_searches = threading.BoundedSemaphore(MAX_PARALLEL_SEARCHES)
 MIN_HINT_CHARS = 3  # shorter slug words (AV, 15) are in too many names to rank by
 MIN_BARE_CHARS = 3  # a Hindi word without its "a"s needs this many letters, or it matches nearly anything
 
@@ -49,7 +59,7 @@ def _loose(text: str) -> str:
 def search_dates(received_day: date, slug_date: str | None, days: int) -> set[date]:
     """The received day and the slug's day, each with `days` days before and after."""
     centres = [received_day]
-    if slug_date:
+    if isinstance(slug_date, str) and slug_date:  # parsed JSON: not trusted to be a string
         try:
             centres.append(date.fromisoformat(slug_date))
         except ValueError:
@@ -87,5 +97,47 @@ def search(lister: footage.Lister, district: District, *, dates: set[date], quer
     return [(path, e) for _, _, path, e in ranked[:limit]], len(ranked)
 
 
-def received_day_of(received_at) -> date:
+def received_day_of(received_at: datetime) -> date:
     return received_at.astimezone(IST).date()
+
+
+class LazyRemote:
+    """An FTP remote that logs in on the first folder it has to read: a search answered from cached listings
+    never logs in to the newsroom FTP at all."""
+
+    def __init__(self, connect: Callable[[], ftp.Remote]):
+        self._connect = connect
+        self._remote: ftp.Remote | None = None
+
+    @property
+    def connected(self) -> bool:
+        return self._remote is not None
+
+    def scan(self, path: str) -> list[Entry]:
+        if self._remote is None:
+            self._remote = self._connect()
+        return self._remote.scan(path)
+
+    def close(self) -> None:
+        """Never raises: a failed QUIT must not hide the search's own answer or error."""
+        remote, self._remote = self._remote, None
+        if remote is not None:
+            try:
+                remote.close()
+            except Exception:
+                log.warning("closing the FTP connection after a footage search failed", exc_info=True)
+
+
+class Busy(Exception):
+    """MAX_PARALLEL_SEARCHES are running and none finished within SEARCH_WAIT_SECONDS."""
+
+
+@contextmanager
+def slot(wait: float | None = None) -> Iterator[None]:
+    """Hold one of the MAX_PARALLEL_SEARCHES places, waiting up to SEARCH_WAIT_SECONDS; Busy if none frees up."""
+    if not _searches.acquire(timeout=SEARCH_WAIT_SECONDS if wait is None else wait):
+        raise Busy()
+    try:
+        yield
+    finally:
+        _searches.release()

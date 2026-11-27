@@ -1,5 +1,6 @@
 """Assignment desk: inbox, edit, reporter picker, approve / reject / reopen, retries, districts,
 FTP footage (recheck, set by hand, read-only browse)."""
+import logging
 import re
 import uuid
 from datetime import datetime, timezone
@@ -27,6 +28,8 @@ from app.services import footage, footage_search, ftp
 from app.services.slug import SlugError, slug_error
 from app.services.whatsapp import digits
 from app.stories import collected_at_subquery, create_story, latest_story
+
+log = logging.getLogger("desk")
 
 router = APIRouter(prefix="/desk", tags=["assignment desk"])
 
@@ -786,15 +789,24 @@ def search_footage(item_id: uuid.UUID, q: str = Query("", max_length=200), days:
     chosen = next((d for d in district_service.load(db) if d.code.upper() == code), None)
     if chosen is None or not chosen.ftp_folder:
         raise HTTPException(422, f"No FTP folder for district {code}.")
-    dates = footage_search.search_dates(footage_search.received_day_of(item.received_at),
-                                        (item.parsed or {}).get("date"), days)
+    parsed = item.parsed if isinstance(item.parsed, dict) else {}  # JSONB: not trusted to be an object
+    dates = footage_search.search_dates(footage_search.received_day_of(item.received_at), parsed.get("date"), days)
     hint = item.reporter_slug or item.slug or ""
     db.commit()  # nothing held while the FTP answers
-    remote = _connect()
+    remote = footage_search.LazyRemote(_connect)  # logs in only if a folder is not in the listing cache
     try:
-        lister = footage.Lister(remote, ttl=0 if fresh else None)
-        results, total = footage_search.search(lister, chosen, dates=dates, query=q, hint=hint)
+        with footage_search.slot():
+            try:
+                lister = footage.Lister(remote, ttl=0 if fresh else None)
+                results, total = footage_search.search(lister, chosen, dates=dates, query=q, hint=hint)
+            finally:
+                remote.close()  # while holding the place, so no extra login starts during QUIT
+    except footage_search.Busy:
+        raise HTTPException(503, "Too many footage searches at once. Try again in a moment.")
+    except HTTPException:
+        raise  # _connect's 502: the FTP server cannot be reached
     except Exception as e:
+        log.exception("footage search failed: item %s, district %s", item_id, chosen.code)
         raise HTTPException(502, f"Reading the FTP server failed: {type(e).__name__}.")
     finally:
         remote.close()
