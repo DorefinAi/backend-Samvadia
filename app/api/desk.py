@@ -23,7 +23,7 @@ from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
 from app.serialize import district_out, item_out, reporter_out, story_out
 from app.services import districts as district_service
 from app.services import edits
-from app.services import footage, ftp
+from app.services import footage, footage_search, ftp
 from app.services.slug import SlugError, slug_error
 from app.services.whatsapp import digits
 from app.stories import collected_at_subquery, create_story, latest_story
@@ -768,6 +768,39 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+
+
+@router.get("/items/{item_id}/footage/search")
+def search_footage(item_id: uuid.UUID, q: str = Query("", max_length=200), days: int = Query(1, ge=0, le=7),
+                   district: str | None = Query(None, max_length=16), fresh: bool = False,
+                   caller: Caller = Depends(require("desk.review", ("page.inbox",))), db: Session = Depends(get_db)):
+    """Search one district's folders around the story's dates for footage. Read-only: nothing is saved
+    (PUT .../footage saves the pick). district: another district's code; default the story's own.
+    fresh: read the folders again instead of using cached listings (the desk's Try again)."""
+    item = db.get(Item, item_id)
+    if item is None:
+        raise HTTPException(404, "Story not found.")
+    code = (district or item.district_code or "").upper()
+    if not code:
+        raise HTTPException(422, "This story has no district. Choose one to search.")
+    chosen = next((d for d in district_service.load(db) if d.code.upper() == code), None)
+    if chosen is None or not chosen.ftp_folder:
+        raise HTTPException(422, f"No FTP folder for district {code}.")
+    dates = footage_search.search_dates(footage_search.received_day_of(item.received_at),
+                                        (item.parsed or {}).get("date"), days)
+    hint = item.reporter_slug or item.slug or ""
+    db.commit()  # nothing held while the FTP answers
+    remote = _connect()
+    try:
+        lister = footage.Lister(remote, ttl=0 if fresh else None)
+        results, total = footage_search.search(lister, chosen, dates=dates, query=q, hint=hint)
+    except Exception as e:
+        raise HTTPException(502, f"Reading the FTP server failed: {type(e).__name__}.")
+    finally:
+        remote.close()
+    return {"district": chosen.code, "days": days, "total": total,
+            "results": [{"name": e.name, "path": path, "dir": e.is_dir, "size": e.size, "modified": _iso(e.modified)}
+                        for path, e in results]}
 
 
 def _safe_path(raw: str) -> str:
