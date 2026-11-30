@@ -602,6 +602,18 @@ class FootagePreview(Base):
     created_at: Mapped[datetime] = _created()
 
 
+class ItemRead(Base):
+    """Per-person read state of a desk story, like WhatsApp's: when this user last opened it, or that they marked it
+    unread. No row: never opened (app/services/reads.py has the unread rule and the baseline cutoff)."""
+    __tablename__ = "item_reads"
+    __table_args__ = (Index("ix_item_reads_item", "item_id"),)  # ON DELETE CASCADE from items
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), primary_key=True)
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    marked_unread: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+
+
 class KV(Base):
     """Small bits of state, e.g. the Outlook delta link."""
     __tablename__ = "kv"

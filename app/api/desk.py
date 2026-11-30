@@ -24,7 +24,7 @@ from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
 from app.serialize import district_out, item_out, reporter_out, story_out
 from app.services import districts as district_service
 from app.services import edits
-from app.services import footage, footage_previews, footage_search, ftp
+from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services.slug import SlugError, slug_error
 from app.services.whatsapp import digits
 from app.stories import collected_at_subquery, create_story, latest_story
@@ -129,7 +129,9 @@ def list_items(
     by_state = dict(db.execute(select(Item.review_state, func.count()).where(*base).group_by(Item.review_state)).all())
     by_kind = dict(db.execute(select(Item.kind, func.count()).where(*window).group_by(Item.kind)).all())
     rows = footage_previews.rows_for(db, items) if full else None  # one query for the page's footage previews
-    return {"items": [item_out(i, full=full, desk=True, footage_rows=rows) for i in items],
+    unread = reads.unread_counts(db, caller.user.id, [i.id for i in items])  # one query, the caller's own
+    return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows), "unread_count": unread.get(i.id, 0)}
+                      for i in items],
             "next_before": items[-1].received_at.isoformat() if len(items) == limit else None,
             "counts": {**{s: by_state.get(s, 0) for s in REVIEW_STATES}, "all": sum(by_state.values())},
             "kind_counts": {k: by_kind.get(k, 0) for k in ITEM_KINDS}}
@@ -138,7 +140,32 @@ def list_items(
 @router.get("/items/{item_id}")
 def get_item(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", ("page.inbox",))),
              db: Session = Depends(get_db)):
-    return {"item": item_out(_item(db, item_id), full=True, desk=True)}
+    item = _item(db, item_id)
+    unread = reads.unread_counts(db, caller.user.id, [item.id]).get(item.id, 0)
+    return {"item": {**item_out(item, full=True, desk=True), "unread_count": unread}}
+
+
+# --- per-person read / unread (app/services/reads.py) ---------------------------------------------------
+
+def _read_state(item_id: uuid.UUID, caller: Caller, db: Session, mark) -> dict:
+    item = _item(db, item_id)
+    mark(db, caller.user.id, item.id)
+    db.commit()
+    return {"unread_count": reads.unread_counts(db, caller.user.id, [item.id]).get(item.id, 0)}
+
+
+@router.post("/items/{item_id}/read")
+def mark_read(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", ("page.inbox",))),
+              db: Session = Depends(get_db)):
+    """The caller has opened the story: every message so far is read, for them only. Idempotent."""
+    return _read_state(item_id, caller, db, reads.mark_read)
+
+
+@router.post("/items/{item_id}/unread")
+def mark_unread(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", ("page.inbox",))),
+                db: Session = Depends(get_db)):
+    """The caller marks the story unread (at least 1), for them only, until they read it again. Idempotent."""
+    return _read_state(item_id, caller, db, reads.mark_unread)
 
 
 class ItemPatch(BaseModel):

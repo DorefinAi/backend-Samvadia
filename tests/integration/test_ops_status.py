@@ -640,7 +640,7 @@ def test_feed_and_ftp_log_lines_have_slug(rows, desk_user, caplog):
 
 def test_migration_0009_round_trip(stack):
     """0009 only adds login_event: down to 0008 drops just that table (and the later migrations' own tables:
-    0011 footage_previews), and back up restores them."""
+    0011 footage_previews, 0012 item_reads), and back up restores them."""
     from alembic import command
     from alembic.config import Config
     from sqlalchemy import inspect
@@ -654,7 +654,8 @@ def test_migration_0009_round_trip(stack):
     assert "login_event" in before
     try:
         command.downgrade(cfg, "0008")
-        assert set(inspect(app.db.engine).get_table_names()) == before - {"login_event", "footage_previews"}
+        assert set(inspect(app.db.engine).get_table_names()) == before - {"login_event", "footage_previews",
+                                                                           "item_reads"}
         command.upgrade(cfg, "head")
         assert set(inspect(app.db.engine).get_table_names()) == before
     finally:  # alembic.ini's logging config switches loggers off; later tests read them (even if this one failed)
