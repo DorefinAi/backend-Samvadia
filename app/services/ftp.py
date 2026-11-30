@@ -10,12 +10,13 @@ Read-only outside FTP_WRITE_ROOT: the newsroom FTP holds every district's footag
 makedirs for a path that is not FTP_WRITE_ROOT or below it, and put, rename and delete for a path that is not
 strictly below it (the root itself is never moved or removed), whatever called it (FtpWriteRefused).
 A rename never replaces an existing target (FileExistsError) unless the caller says so (upload_verified's
-.part -> final step). Listing works everywhere.
+.part -> final step). Listing and reading (retrieve: RETR / SFTP read) work everywhere.
 """
 import base64
 import ftplib
 import posixpath
 import stat
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
@@ -25,6 +26,32 @@ from app.config import Settings, get_settings
 
 class FtpWriteRefused(PermissionError):
     """A write, rename or delete outside FTP_WRITE_ROOT."""
+
+
+class TooBig(IOError):
+    """retrieve() stopped: the file is bigger than the caller's max_bytes. The connection is unusable afterwards
+    (the transfer was cut mid-way): close it."""
+
+
+class DownloadTimeout(Exception):
+    """retrieve() stopped: the whole transfer took longer than the caller's timeout (the socket's own timeout only
+    covers one stalled read). Not an OSError on purpose: a file this slow is the file's problem, not a blip. The
+    connection is unusable afterwards: close it."""
+
+
+def _limited_writer(f, max_bytes: int | None, timeout: float | None = None):
+    written = 0
+    deadline = time.monotonic() + timeout if timeout else None
+
+    def write(chunk: bytes) -> None:
+        nonlocal written
+        written += len(chunk)
+        if max_bytes is not None and written > max_bytes:
+            raise TooBig(f"over {max_bytes} bytes")
+        if deadline is not None and time.monotonic() > deadline:
+            raise DownloadTimeout(f"took longer than {timeout:.0f} s")
+        f.write(chunk)
+    return write
 
 
 @dataclass
@@ -93,6 +120,8 @@ class Remote(Protocol):
     def size(self, path: str) -> int | None: ...  # None: the server cannot tell us
     def rename(self, src: str, dst: str, replace: bool = False) -> None: ...  # FileExistsError unless replace
     def delete(self, path: str) -> None: ...
+    def retrieve(self, path: str, local_path: str, max_bytes: int | None = None,  # read only; bytes copied
+                 timeout: float | None = None) -> int: ...
     def close(self) -> None: ...
 
 
@@ -188,6 +217,13 @@ class FtpRemote:
         check_writable(path, strict=True)
         self.ftp.delete(path)
 
+    def retrieve(self, path: str, local_path: str, max_bytes: int | None = None, timeout: float | None = None) -> int:
+        """Copy a remote file to local_path (RETR: read only, allowed anywhere). TooBig past max_bytes,
+        DownloadTimeout past timeout seconds for the whole transfer."""
+        with open(local_path, "wb") as f:
+            self.ftp.retrbinary(f"RETR {path}", _limited_writer(f, max_bytes, timeout), blocksize=1024 * 1024)
+            return f.tell()
+
     def close(self) -> None:
         try:
             self.ftp.quit()
@@ -260,6 +296,16 @@ class SftpRemote:
     def delete(self, path: str) -> None:
         check_writable(path, strict=True)
         self.sftp.remove(path)
+
+    def retrieve(self, path: str, local_path: str, max_bytes: int | None = None, timeout: float | None = None) -> int:
+        """Copy a remote file to local_path (read only, allowed anywhere). TooBig past max_bytes, DownloadTimeout
+        past timeout seconds for the whole transfer."""
+        with self.sftp.open(path, "rb") as src, open(local_path, "wb") as f:
+            src.prefetch()
+            write = _limited_writer(f, max_bytes, timeout)
+            while chunk := src.read(1024 * 1024):
+                write(chunk)
+            return f.tell()
 
     def close(self) -> None:
         self.sftp.close()

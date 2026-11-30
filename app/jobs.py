@@ -4,6 +4,7 @@ Why not a library: this is ~100 lines, needs no extra service, and works through
 Supabase's session pooler. Retries: 10 s, 60 s, 5 min, then the job is `failed`
 with the error kept on the row and the task's on_failure hook called.
 """
+import contextvars
 import logging
 import time
 import traceback
@@ -19,13 +20,18 @@ from app.models import Item, Job, Media
 
 log = logging.getLogger("jobs")
 BACKOFF_SECONDS = [10, 60, 300]
-# default: metadata and database work · media: downloads, FTP · gpu / cloud: AI steps (box first, API fallback)
+# default: metadata and database work · media: downloads, FTP · previews: thumbnails and 480p clips of FTP footage
+# (minutes of ffmpeg each, kept apart so they never delay an intake download or FTP upload)
+# gpu / cloud: AI steps (box first, API fallback)
 QUEUE_FOR = {
     "fetch_whatsapp_media": "media", "fetch_mail_attachment": "media", "ftp_upload": "media",
     "ftp_rename": "media", "purge_storage": "media", "purge_previews": "media",
+    "footage_previews": "previews",
 }
-ALL_QUEUES = ["default", "media", "gpu", "cloud"]
+ALL_QUEUES = ["default", "media", "previews", "gpu", "cloud"]
 STALE_AFTER = timedelta(minutes=30)
+# The job this thread is running (run_one sets it), for heartbeat() and current_job_started()
+_current: contextvars.ContextVar[tuple[int, datetime] | None] = contextvars.ContextVar("current_job", default=None)
 
 
 class RetryLater(Exception):
@@ -75,6 +81,21 @@ def _finish(job_id: int, **values) -> None:
         db.execute(update(Job).where(Job.id == job_id).values(**values))
 
 
+def heartbeat() -> None:
+    """A long job says it is alive: locked_at moves to now, so reset_stale (STALE_AFTER) never hands a job that is
+    still running to another worker. Its own short transaction; a no-op outside a job."""
+    job = _current.get()
+    if job is not None:
+        with session_scope() as db:
+            db.execute(update(Job).where(Job.id == job[0], Job.status == "running").values(locked_at=now()))
+
+
+def current_job_started() -> datetime | None:
+    """When the running job was first queued (jobs.created_at): how long a retrying job has been trying."""
+    job = _current.get()
+    return job[1] if job else None
+
+
 def story_ids(payload: dict) -> dict:
     """extra= for a job's log lines (ops_log slug / item_id): the story the payload names, directly (item_id) or
     through one of its files (media_id). Only called when a job fails; never raises."""
@@ -99,6 +120,7 @@ def run_one(queues: list[str] | None = None) -> bool:
     if job is None:
         return False
     handler, on_failure = HANDLERS[job.type]
+    token = _current.set((job.id, job.created_at))
     try:
         with session_scope() as db:
             handler(db, job.payload)
@@ -121,6 +143,8 @@ def run_one(queues: list[str] | None = None) -> bool:
                         on_failure(db, job.payload, error)
                 except Exception:
                     log.exception("on_failure for job %s failed", job.id, extra=ids)
+    finally:
+        _current.reset(token)
     return True
 
 

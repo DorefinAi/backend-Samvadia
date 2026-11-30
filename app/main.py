@@ -31,6 +31,7 @@ app.add_middleware(
 
 for module in (auth, reporter, desk, media, admin, webhooks, events, feed):
     app.include_router(module.router)
+app.include_router(media.footage_router)  # GET /items/{id}/footage/{key}/thumb|preview
 
 # Owner console API: mounted only when OWNER_API_KEY is set at start-up. The gate runs in front of FastAPI either way,
 # so a key removed later still turns every /owner path into 404 before anything is parsed.

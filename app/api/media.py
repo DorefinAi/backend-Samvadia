@@ -3,6 +3,11 @@
     GET /media/{id}/thumb     image/jpeg, ~320px
     GET /media/{id}/preview   image/jpeg (~1600px) or video/mp4 (480p); Range requests answered (206) for seeking
 
+The reporter's own footage on the newsroom FTP (app/services/footage_previews.py), the same two files:
+
+    GET /items/{item_id}/footage/{key}/thumb
+    GET /items/{item_id}/footage/{key}/preview     only a key that is one of that item's current footage files
+
 Session cookie, same check as GET /desk/items/{id}, so a plain <img>/<video> tag works. 404 when the file was never
 made or has passed its keep time. Local storage is served from disk (Starlette's FileResponse answers Range itself);
 Supabase is a 302 to a short-lived signed link, and Supabase answers the Range requests.
@@ -16,12 +21,13 @@ from fastapi.responses import FileResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import Media
+from app.models import FootagePreview, Item, Media
 from app.security import Caller, require
-from app.services import storage
+from app.services import footage_previews, storage
 from app.services.previews import preview_content_type, preview_live
 
 router = APIRouter(prefix="/media", tags=["media previews"])
+footage_router = APIRouter(prefix="/items", tags=["media previews"])
 log = logging.getLogger("media")
 
 THUMB_CACHE = "private, max-age=86400"  # not immutable: a retried download rewrites the file under the same key
@@ -76,3 +82,33 @@ def preview(media_id: uuid.UUID, caller: Caller = Depends(_desk_view), db: Sessi
     if not preview_live(media):
         raise HTTPException(404, "No preview for this file, or it has expired.")
     return _serve(media.preview_key, preview_content_type(media.preview_key), PREVIEW_CACHE, PREVIEW_LINK_SECONDS)
+
+
+# --- FTP footage ------------------------------------------------------------------------------------
+
+def _footage_row(db: Session, item_id: uuid.UUID, key: str) -> FootagePreview:
+    """The preview row of one of the item's current footage files; 404 for a key the item does not hold now."""
+    item = db.get(Item, item_id)
+    if item is None or not footage_previews.owns(item, key):
+        raise HTTPException(404, "File not found.")
+    row = db.get(FootagePreview, key)
+    if row is None:
+        raise HTTPException(404, "No thumbnail for this file yet.")
+    return row
+
+
+@footage_router.get("/{item_id}/footage/{key}/thumb")
+def footage_thumb(item_id: uuid.UUID, key: str, caller: Caller = Depends(_desk_view), db: Session = Depends(get_db)):
+    row = _footage_row(db, item_id, key)
+    if not row.thumb_key:
+        raise HTTPException(404, "No thumbnail for this file.")
+    return _serve(row.thumb_key, "image/jpeg", THUMB_CACHE, THUMB_LINK_SECONDS)
+
+
+@footage_router.get("/{item_id}/footage/{key}/preview")
+def footage_preview(item_id: uuid.UUID, key: str, caller: Caller = Depends(_desk_view),
+                    db: Session = Depends(get_db)):
+    row = _footage_row(db, item_id, key)
+    if not footage_previews.preview_live(row):
+        raise HTTPException(404, "No preview for this file, or it has expired.")
+    return _serve(row.preview_key, preview_content_type(row.preview_key), PREVIEW_CACHE, PREVIEW_LINK_SECONDS)

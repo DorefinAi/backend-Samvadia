@@ -588,13 +588,21 @@ def start(item, now: datetime | None = None) -> None:
         item.footage_wait_until = None
 
 
-def footage_out(item) -> dict:
+def footage_out(item, previews: dict | None = None) -> dict:
+    """previews: the item's footage_previews rows by key (footage_previews.rows_for, one query per page). Given, each
+    file gains key, kind, width, height, duration_seconds, thumb_url, preview_url, preview_state, and the footage
+    gains previews {done, total}; the desk's full item only (list rows and audit snapshots leave it out)."""
     def iso(dt):
         return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if dt else None
 
-    return {"status": item.footage_status, "path": item.footage_path, "files": list(item.footage_files or []),
-            "bytes": int(item.footage_bytes or 0), "checked_at": iso(item.footage_checked_at),
-            "wait_until": iso(item.footage_wait_until)}
+    out = {"status": item.footage_status, "path": item.footage_path, "files": list(item.footage_files or []),
+           "bytes": int(item.footage_bytes or 0), "checked_at": iso(item.footage_checked_at),
+           "wait_until": iso(item.footage_wait_until)}
+    if previews is not None:
+        from app.services import footage_previews  # late: footage_previews reads files the way this module writes
+
+        footage_previews.annotate(out, item, previews)
+    return out
 
 
 def _district_of(item) -> District | None:

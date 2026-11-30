@@ -87,9 +87,13 @@ The feed follows the mapping proven against 1st India's Octopus (`phase-1/vartma
 ## Shadow mode and queues
 
 - **Blind flag.** A random 10% of items get `blind = true` (`BLIND_RATE`). When the AI panel exists, the desk UI must hide it and must not prefill the AI draft for these items. Their decisions are the clean labels for training.
-- **Named queues.** Jobs go to `default` (database work) or `media` (downloads, FTP). `gpu` and `cloud` are reserved for the AI steps. A worker takes the queues it is given:
+- **Named queues.** Jobs go to `default` (database work), `media` (downloads, FTP) or `previews` (thumbnails and 480p clips of a story's FTP footage: minutes of ffmpeg each). `gpu` and `cloud` are reserved for the AI steps. A worker runs **one job at a time**, so a queue is only kept apart by giving it its own worker process. On Render there are two:
   ```bash
-  python -m app.worker --queues default,media     # Render worker
+  python -m app.worker --queues default,media                 # vartmaan-worker: intake, FTP, all periodic jobs
+  python -m app.worker --queues previews --no-schedule        # vartmaan-previews: footage previews only
+  ```
+  Exactly one worker schedules the periodic jobs (mail polling, footage scan, purges, clean-up, `reset_stale`); `--no-schedule` workers only take jobs. A long footage-preview job refreshes `jobs.locked_at` between steps, so `reset_stale` never hands it to another worker while it runs. Locally, `python -m app.worker` with no flags (and `testing/local-dev/stack.py`) runs every queue and the periodic jobs in one process.
+  ```bash
   python -m app.worker --queues gpu --no-schedule # later, on the GPU box
   ```
   On SIGTERM (every Render deploy), the worker finishes the job in hand, then exits.

@@ -109,3 +109,42 @@ services:
         sync: false
       - key: OCTOPUS_ALLOWED_IPS
         sync: false
+
+  # Footage previews only (thumbnails and 480p clips of a story's FTP footage, app/services/footage_previews.py):
+  # its own process, because a worker runs one job at a time and a transcode takes minutes. Takes jobs only
+  # (--no-schedule): vartmaan-worker keeps the periodic jobs and reset_stale. Reads the newsroom FTP (RETR only)
+  # and writes to Storage, so it gets the database, Storage and FTP settings and nothing else (no WhatsApp,
+  # Outlook or feed secrets). ffmpeg is in the image (Dockerfile).
+  - type: worker
+    name: vartmaan-previews
+    runtime: docker
+    region: singapore
+    plan: starter
+    dockerCommand: python -m app.worker --queues previews --no-schedule
+    envVars:
+      - key: ORG_ID
+        value: 00000000-0000-0000-0000-000000000001
+      - key: STORAGE_BUCKET
+        value: intake
+      - key: PREVIEW_THREADS
+        value: "1"
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_KEY
+        sync: false
+      - key: FTP_PROTOCOL
+        sync: false
+      - key: FTP_HOST
+        sync: false
+      - key: FTP_PORT
+        sync: false
+      - key: FTP_USER
+        sync: false
+      - key: FTP_PASSWORD
+        sync: false
+      - key: FTP_BASE_DIR
+        sync: false
+      - key: SFTP_HOST_KEY
+        sync: false

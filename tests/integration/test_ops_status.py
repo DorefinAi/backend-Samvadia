@@ -140,7 +140,7 @@ def test_summary_shape_when_empty(owner):
                             "approved": 0, "rejected": 0, "inFeed": 0, "collected": 0, "medianMinutesToFeed": None,
                             "posts": 0, "recalled": 0}
     assert body["stuck"] == [] and body["failures"] == [] and body["processes"] == []
-    assert [q["name"] for q in body["queues"]] == ["default", "media", "gpu", "cloud"]
+    assert [q["name"] for q in body["queues"]] == ["default", "media", "gpu", "cloud", "previews"]
     checks = {c["id"]: c for c in body["checks"]}
     assert set(checks) == {"db", "ftp", "outlook", "whatsapp", "octopus"}
     assert checks["db"]["ok"] is True
@@ -639,7 +639,8 @@ def test_feed_and_ftp_log_lines_have_slug(rows, desk_user, caplog):
 
 
 def test_migration_0009_round_trip(stack):
-    """0009 only adds login_event: down to 0008 drops just that table, and back up restores it."""
+    """0009 only adds login_event: down to 0008 drops just that table (and the later migrations' own tables:
+    0011 footage_previews), and back up restores them."""
     from alembic import command
     from alembic.config import Config
     from sqlalchemy import inspect
@@ -651,13 +652,15 @@ def test_migration_0009_round_trip(stack):
     cfg.set_main_option("script_location", str(ROOT / "alembic"))
     before = set(inspect(app.db.engine).get_table_names())
     assert "login_event" in before
-    command.downgrade(cfg, "0008")
-    assert set(inspect(app.db.engine).get_table_names()) == before - {"login_event"}
-    command.upgrade(cfg, "head")
-    assert set(inspect(app.db.engine).get_table_names()) == before
-    for logger in logging.root.manager.loggerDict.values():
-        if isinstance(logger, logging.Logger):
-            logger.disabled = False
+    try:
+        command.downgrade(cfg, "0008")
+        assert set(inspect(app.db.engine).get_table_names()) == before - {"login_event", "footage_previews"}
+        command.upgrade(cfg, "head")
+        assert set(inspect(app.db.engine).get_table_names()) == before
+    finally:  # alembic.ini's logging config switches loggers off; later tests read them (even if this one failed)
+        for logger in logging.root.manager.loggerDict.values():
+            if isinstance(logger, logging.Logger):
+                logger.disabled = False
 
 
 def test_log_template_in_fields():

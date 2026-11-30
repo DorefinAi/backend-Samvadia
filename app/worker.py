@@ -1,12 +1,18 @@
 """Background worker (Render Background Worker, same code as the API).
 
-    python -m app.worker                        all queues
-    python -m app.worker --queues default,media
-    python -m app.worker --queues gpu           later, on the GPU box
+    python -m app.worker                                     all queues, with the periodic jobs (local)
+    python -m app.worker --queues default,media              Render vartmaan-worker (intake, FTP, periodic jobs)
+    python -m app.worker --queues previews --no-schedule     Render vartmaan-previews (footage previews only)
+    python -m app.worker --queues gpu --no-schedule          later, on the GPU box
+
+The loop runs one job at a time, so a queue is only kept apart from another by giving it its own worker process:
+footage previews (minutes of ffmpeg) run in vartmaan-previews so they never hold up an intake download or FTP upload.
+Exactly one worker schedules the periodic jobs, reset_stale among them; --no-schedule workers only take jobs.
 """
 import argparse
 import logging
 import signal
+from collections.abc import Callable
 
 from app import opslog
 from app.config import get_settings
@@ -22,10 +28,26 @@ def _queue(type_: str):
     return add
 
 
+def schedule(no_schedule: bool) -> list[tuple[float, Callable[[], None]]]:
+    """The periodic jobs of the one scheduling worker; none for a --no-schedule worker (not even reset_stale)."""
+    if no_schedule:
+        return []
+    s = get_settings()
+    periodic: list[tuple[float, Callable[[], None]]] = [
+        (60, reset_stale), (600, _queue("purge_storage")), (3600, _queue("cleanup")),
+        (3600, _queue("purge_previews"))]  # thumbnails/previews (media and footage) past their keep time
+    if s.footage_check_seconds > 0 and s.ftp_host:
+        periodic.append((s.footage_check_seconds, _queue("footage_scan")))
+    if s.mail_enabled:
+        periodic.append((s.mail_poll_seconds, _queue("fetch_mail")))
+    return periodic
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m app.worker")
-    parser.add_argument("--queues", default=",".join(ALL_QUEUES), help="comma-separated: default,media,gpu,cloud")
-    parser.add_argument("--no-schedule", action="store_true", help="do not queue the periodic jobs (extra workers)")
+    parser.add_argument("--queues", default=",".join(ALL_QUEUES), help="comma-separated: default,media,previews,gpu,cloud")
+    parser.add_argument("--no-schedule", action="store_true",
+                        help="take jobs only: no periodic jobs and no reset_stale (extra workers)")
     args = parser.parse_args()
     queues = [q.strip() for q in args.queues.split(",") if q.strip()]
 
@@ -34,17 +56,10 @@ def main() -> None:
     opslog.install("samvadia-worker", process, {"queues": queues})
     signal.signal(signal.SIGTERM, lambda *_: setattr(Stop, "requested", True))
     s = get_settings()
-    periodic = [(60, reset_stale)]
-    if not args.no_schedule:
-        periodic += [(600, _queue("purge_storage")), (3600, _queue("cleanup")),
-                     (3600, _queue("purge_previews"))]  # thumbnails/previews past their keep time
-        if s.footage_check_seconds > 0 and s.ftp_host:
-            periodic.append((s.footage_check_seconds, _queue("footage_scan")))
-        if s.mail_enabled:
-            periodic.append((s.mail_poll_seconds, _queue("fetch_mail")))
+    periodic = schedule(args.no_schedule)
     log = logging.getLogger("worker")
-    log.info("worker started; queues %s; mail polling %s", queues,
-             "on" if s.mail_enabled and not args.no_schedule else "off")
+    log.info("worker started; queues %s; periodic jobs %s; mail polling %s", queues,
+             "off" if args.no_schedule else "on", "on" if s.mail_enabled and not args.no_schedule else "off")
     work_forever(periodic, queues)
     log.info("worker stopped cleanly")
 

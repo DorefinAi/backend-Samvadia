@@ -1,5 +1,8 @@
 """JSON shapes the frontends read."""
+from sqlalchemy.orm import object_session
+
 from app.models import Decision, Item, Location, Media, Message, Reporter, Story, User
+from app.services import footage_previews
 from app.services.footage import footage_out
 from app.services.previews import preview_live
 from app.services.quoting import strip_quoted
@@ -68,8 +71,17 @@ def decision_out(d: Decision) -> dict:
             "duplicate_of": str(d.duplicate_of) if d.duplicate_of else None}
 
 
-def item_out(item: Item, *, full: bool = False, desk: bool = False) -> dict:
-    """desk=True adds who decided last and when; with full, also every decision (desk_events) for the chat."""
+def _footage_rows(item: Item, rows: dict | None) -> dict:
+    if rows is not None:
+        return rows
+    db = object_session(item)
+    return footage_previews.rows_for(db, [item]) if db is not None else {}
+
+
+def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows: dict | None = None) -> dict:
+    """desk=True adds who decided last and when; with full, also every decision (desk_events) for the chat and the
+    FTP footage's thumbnails/previews. footage_rows: footage_previews.rows_for() of a whole page, fetched once by a
+    list caller; a single item fetches its own."""
     out = {
         "id": str(item.id), "source": item.source, "headline": item.headline, "slug": item.slug,
         "slug_subject": item.slug_subject, "story_type": item.story_type, "slug_edited": item.slug_edited,
@@ -84,7 +96,7 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False) -> dict:
         "status": "submitted" if item.intake_state == "collecting" else REPORT_STATUS[item.review_state],
         "reporter_slug": item.reporter_slug, "slug_key": item.slug_key if item.reporter_slug else None,
         "parsed": parsed_out(item.parsed), "district": district_out(item.district), "kind": item.kind,
-        "footage": footage_out(item),
+        "footage": footage_out(item, _footage_rows(item, footage_rows) if full and desk else None),
         "duplicate_of": str(item.duplicate_of) if item.duplicate_of else None, "event_key": item.event_key,
     }
     if full:

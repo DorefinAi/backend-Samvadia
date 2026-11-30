@@ -24,7 +24,7 @@ from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
 from app.serialize import district_out, item_out, reporter_out, story_out
 from app.services import districts as district_service
 from app.services import edits
-from app.services import footage, footage_search, ftp
+from app.services import footage, footage_previews, footage_search, ftp
 from app.services.slug import SlugError, slug_error
 from app.services.whatsapp import digits
 from app.stories import collected_at_subquery, create_story, latest_story
@@ -128,7 +128,8 @@ def list_items(
 
     by_state = dict(db.execute(select(Item.review_state, func.count()).where(*base).group_by(Item.review_state)).all())
     by_kind = dict(db.execute(select(Item.kind, func.count()).where(*window).group_by(Item.kind)).all())
-    return {"items": [item_out(i, full=full, desk=True) for i in items],
+    rows = footage_previews.rows_for(db, items) if full else None  # one query for the page's footage previews
+    return {"items": [item_out(i, full=full, desk=True, footage_rows=rows) for i in items],
             "next_before": items[-1].received_at.isoformat() if len(items) == limit else None,
             "counts": {**{s: by_state.get(s, 0) for s in REVIEW_STATES}, "all": sum(by_state.values())},
             "kind_counts": {k: by_kind.get(k, 0) for k in ITEM_KINDS}}
@@ -724,6 +725,7 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
         db.rollback()
         return {"item": item_out(db.get(Item, item_id), full=caller.can("page.inbox"), desk=True)}
     footage.apply(item, match, now())
+    footage_previews.queue(db, item, refresh=True)  # new files, and failed or expired ones made again
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
@@ -765,6 +767,7 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
             raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
         item.footage_status, item.footage_path = "manual", match.path
         item.footage_files, item.footage_bytes, item.footage_checked_at = match.files, match.bytes, now()
+        footage_previews.queue(db, item, refresh=True)
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.footage", target_type="item", target_id=str(item.id),
                  before=before, after=_footage_snapshot(item)))

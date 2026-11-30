@@ -52,7 +52,8 @@ SOURCE_LABELS = {"whatsapp": "Received on WhatsApp", "outlook": "Received by ema
 JOB_LABELS = {"ftp_upload": "FTP upload", "ftp_rename": "FTP folder rename",
               "fetch_whatsapp_media": "WhatsApp file download", "fetch_mail_attachment": "Email attachment download",
               "fetch_mail": "Outlook mailbox poll", "finalize_item": "Slug and intake",
-              "purge_storage": "Storage clean-up", "footage_scan": "FTP footage scan", "cleanup": "Clean-up"}
+              "purge_storage": "Storage clean-up", "footage_scan": "FTP footage scan", "cleanup": "Clean-up",
+              "purge_previews": "Preview clean-up", "footage_previews": "FTP footage previews"}
 STAGE_JOBS = {"intake": ("fetch_whatsapp_media", "fetch_mail_attachment", "fetch_mail", "finalize_item"),
               "ftp": ("ftp_upload", "ftp_rename")}
 

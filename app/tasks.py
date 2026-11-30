@@ -7,8 +7,9 @@ fetch_whatsapp_media   Meta -> Storage
 fetch_mail             Outlook inbox delta -> items, messages, attachment jobs
 fetch_mail_attachment  Graph -> Storage
 purge_storage          retry Storage deletes that failed after a good FTP upload
-purge_previews         delete thumbnails/previews past their keep time (services/previews.py)
+purge_previews         delete thumbnails/previews past their keep time (services/previews.py, footage_previews.py)
 footage_scan           look for reporters' own footage on the newsroom FTP (read-only), see services/footage.py
+footage_previews       thumbnails and 480p clips of one item's FTP footage (RETR only), see footage_previews.py
 """
 import logging
 import os
@@ -29,7 +30,7 @@ from app.events import emit, item_changed
 from app.intake import WAITING_STATES, add_media, add_message, find_reporter, finalize, record_fetch, schedule_finalize
 from app.jobs import GiveUp, RetryLater, enqueue, now
 from app.models import KV, Event, FeedLog, Item, Job, LoginEvent, Media, OpsHeartbeat, OpsLog
-from app.services import footage, ftp, mail, previews, storage, whatsapp
+from app.services import footage, footage_previews, ftp, mail, previews, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
 from app.stories import release_waiting
 
@@ -451,6 +452,7 @@ def purge_storage(db: Session, payload: dict) -> None:
 def purge_previews(db: Session, payload: dict) -> None:
     """Thumbnails and previews past their keep time (THUMB_KEEP_DAYS, PREVIEW_KEEP_DAYS) leave Storage."""
     deleted = previews.purge(db)
+    deleted += footage_previews.purge(db)
     if deleted:
         log.info("purged %s expired thumbnail/preview file(s)", deleted)
 
@@ -486,9 +488,20 @@ def footage_scan(db: Session, payload: dict) -> None:
                 continue
             if footage.apply(item, match, now()):
                 item_changed(db, item)
+            footage_previews.queue(db, item)  # new or changed files only; an unchanged list queues nothing
             db.commit()
     finally:
         remote.close()
+
+
+def make_footage_previews(db: Session, payload: dict) -> None:
+    """Thumbnails and 480p clips of one item's FTP footage, one file at a time (queue "previews")."""
+    footage_previews.run(db, payload["item_id"])
+
+
+def footage_previews_failed(db: Session, payload: dict, error: str) -> None:
+    """The job gave up (last attempt, or the FTP stayed down): its files still pending are marked failed."""
+    footage_previews.failed(db, payload["item_id"], error)
 
 
 def cleanup(db: Session, payload: dict) -> None:
@@ -512,5 +525,6 @@ HANDLERS = {
     "purge_storage": (purge_storage, None),
     "purge_previews": (purge_previews, None),
     "footage_scan": (footage_scan, None),
+    "footage_previews": (make_footage_previews, footage_previews_failed),
     "cleanup": (cleanup, None),
 }

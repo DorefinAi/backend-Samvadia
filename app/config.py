@@ -96,6 +96,16 @@ class Settings(BaseSettings):
     preview_thumb_timeout_seconds: int = 30  # ffprobe, one frame, one image
     preview_video_timeout_seconds: int = 600  # the 480p transcode
     preview_video_max_mb: int = 300  # bigger videos get a thumbnail but no playable preview
+    # ffmpeg threads for decoding and encoding (-threads before and after -i). 1 keeps a 1080p transcode near
+    # 200 MB of RAM, which the 512 MB Render starter worker can afford; raise it on a bigger box for speed.
+    preview_threads: int = 1
+    # FTP footage previews (app/services/footage_previews.py), on the worker's "previews" queue: the reporter's own
+    # files are read from the newsroom FTP (RETR only) into a temp file, one at a time.
+    footage_preview_max_files: int = 40  # image/video files per item; the rest get no thumbnail
+    footage_download_max_mb: int = 1024  # a bigger video is not downloaded at all (state skipped)
+    footage_preview_job_seconds: int = 600  # one job run stops after this and continues as a new run
+    footage_download_timeout_seconds: int = 900  # one file's whole download (the socket timeout is per read)
+    footage_preview_retry_hours: float = 6  # FTP unreachable: retry every 5 min this long, then mark failed
 
     @property
     def cors_origin_list(self) -> list[str]:

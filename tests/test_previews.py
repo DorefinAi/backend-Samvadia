@@ -235,3 +235,87 @@ def test_attach_skips_documents(tmp_path, monkeypatch):
     db = FakeDB()
     previews.attach(db, _media("application/pdf", "a.pdf"), str(_photo(tmp_path)))
     assert db.commits == 0
+
+
+# --- playlists: never followed ----------------------------------------------------------------------
+
+def _refuse_further_steps(monkeypatch):
+    def never(*a, **k):
+        raise AssertionError("a playlist must not get a frame or a preview")
+    monkeypatch.setattr(previews, "_video_frame", never)
+    monkeypatch.setattr(previews, "_video_preview", never)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("text", [
+    "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n{target}\n#EXT-X-ENDLIST\n",  # HLS named .mp4
+    "ffconcat version 1.0\nfile '{target}'\n",  # concat named .mp4
+    "\ufeff  #EXTM3U\n{target}\n",  # a BOM and blanks in front
+])
+def test_a_playlist_named_mp4_stops_the_video_work(tmp_path, work, monkeypatch, text):
+    target = _clip(tmp_path / "secret.mp4", seconds=1)  # what the playlist points at: must never be read
+    src = tmp_path / "rally.mp4"
+    src.write_text(text.format(target=target.as_posix()), encoding="utf-8")
+    _refuse_further_steps(monkeypatch)
+    out = previews.make(str(src), str(work), "video")
+    assert out.thumb_path is None and out.preview_path is None and out.width is None
+    assert any("playlist" in e for e in out.errors), out.errors
+
+
+@needs_ffmpeg
+def test_ffprobe_refusing_a_demuxer_is_a_playlist_refusal(tmp_path, work, monkeypatch):
+    """Past the header check, -format_whitelist still refuses a format that is not a video (an SDP file, which would
+    open RTP streams), and that refusal stops the work too."""
+    src = tmp_path / "x.mp4"
+    sdp = ["v=0", "o=- 0 0 IN IP4 127.0.0.1", "s=x", "c=IN IP4 127.0.0.1", "t=0 0", "m=video 5004 RTP/AVP 96", ""]
+    src.write_text(chr(10).join(sdp))
+    assert not previews._looks_like_playlist(str(src))
+    with pytest.raises(previews.PlaylistRefused):
+        previews.probe(str(src))
+    _refuse_further_steps(monkeypatch)
+    out = previews.make(str(src), str(work), "video")
+    assert out.thumb_path is None and "not a video" in out.errors[0]
+
+
+def test_playlist_refusal_skips_frame_and_preview_without_ffmpeg(tmp_path, work, monkeypatch):
+    def playlist(src):
+        raise previews.PlaylistRefused("refused a playlist file (hls)")
+    monkeypatch.setattr(previews, "probe", playlist)
+    _refuse_further_steps(monkeypatch)
+    src = tmp_path / "v.mp4"
+    src.write_bytes(b"\x00" * 100)
+    out = previews.make(str(src), str(work), "video")
+    assert out.errors == ["ffprobe: refused a playlist file (hls)"] and out.thumb_path is None
+
+
+@needs_ffmpeg
+def test_a_broken_video_still_tries_the_frame(tmp_path, work, monkeypatch):
+    """A non-playlist ffprobe failure does not stop the work: the frame step still runs (and fails on its own)."""
+    calls = []
+    real = previews._video_frame
+    monkeypatch.setattr(previews, "_video_frame", lambda *a: calls.append(1) or real(*a))
+    src = tmp_path / "broken.mp4"
+    src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 500)
+    out = previews.make(str(src), str(work), "video")
+    assert calls and out.thumb_path is None
+    assert any(e.startswith("ffprobe:") for e in out.errors)
+
+
+def test_store_failure_is_recorded(tmp_path, monkeypatch):
+    def refused(*a, **k):
+        raise RuntimeError("bucket full")
+    monkeypatch.setattr(previews.storage, "upload_file", refused)
+    thumb = tmp_path / "thumb.jpg"
+    Image.new("RGB", (10, 10)).save(thumb, "JPEG")
+    out = previews.Derived(thumb_path=str(thumb))
+    assert previews.store("footage/abc", out) == (None, None)
+    assert out.errors == ["store: RuntimeError: bucket full"]
+
+
+def test_ffmpeg_gets_the_demuxer_whitelist_and_threads(monkeypatch):
+    monkeypatch.setattr(get_settings(), "preview_threads", 3)
+    args = previews._ffmpeg_args("ffmpeg")
+    assert args[args.index("-format_whitelist") + 1] == previews.DEMUXERS
+    assert "hls" not in previews.DEMUXERS.split(",") and "concat" not in previews.DEMUXERS.split(",")
+    assert "image2" not in previews.DEMUXERS.split(",")
+    assert args[args.index("-threads") + 1] == "3"

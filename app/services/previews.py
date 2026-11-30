@@ -9,8 +9,12 @@ nothing left to read. The derived files stay in Storage under previews/<media id
     preview.mp4    videos: 480p H.264/AAC, +faststart   same; skipped over PREVIEW_VIDEO_MAX_MB
 
 Images go through Pillow (EXIF orientation applied); videos through ffmpeg/ffprobe, run as argument lists (no
-shell) with timeouts, no stdin and a lower CPU priority. Audio gets its length only; documents get nothing.
-Nothing here may hold up a file on its way to FTP: attach() logs and swallows every failure.
+shell) with timeouts, no stdin, a lower CPU priority and PREVIEW_THREADS threads (decode and encode). Audio gets its
+length only; documents get nothing. Nothing here may hold up a file on its way to FTP: attach() logs and swallows
+every failure.
+
+The reporter's own footage on the newsroom FTP gets the same files through the same make() and store(), under
+previews/footage/<file key>/ (app/services/footage_previews.py).
 """
 import logging
 import mimetypes
@@ -18,7 +22,7 @@ import os
 import shutil
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -49,16 +53,18 @@ class Derived:
     duration_seconds: float | None = None
     thumb_path: str | None = None
     preview_path: str | None = None
+    errors: list[str] = field(default_factory=list)  # why a step failed (also logged), for a caller that records it
 
 
 # --- keys and expiry --------------------------------------------------------------------------------
 
-def thumb_key(media_id: uuid.UUID | str) -> str:
-    return f"previews/{media_id}/thumb.jpg"
+def thumb_key(owner: uuid.UUID | str) -> str:
+    """owner: a media id, or footage/<file key> for FTP footage."""
+    return f"previews/{owner}/thumb.jpg"
 
 
-def preview_key(media_id: uuid.UUID | str, ext: str) -> str:
-    return f"previews/{media_id}/preview.{ext}"
+def preview_key(owner: uuid.UUID | str, ext: str) -> str:
+    return f"previews/{owner}/preview.{ext}"
 
 
 def _now() -> datetime:
@@ -109,13 +115,43 @@ def _run(args: list[str], timeout: float) -> subprocess.CompletedProcess:
 
 
 _PLAYLIST_FORMATS = ("hls", "applehttp", "concat", "dash", "m3u", "m3u8", "ffconcat")
+# The only demuxers ffprobe/ffmpeg may use on a sender's file (-format_whitelist): phone, camera and WhatsApp
+# formats. No playlist (hls, concat, dash) and no image2 (its file patterns can read other files), whatever the
+# file is named; together with -protocol_whitelist file this is the defence in depth behind PlaylistRefused.
+DEMUXERS = ("mov,mp4,m4a,3gp,3g2,mj2,mpegts,matroska,webm,avi,flv,asf,mpeg,mpegvideo,mxf,dv,h264,hevc,m4v,"
+            "ogg,mp3,aac,wav,amr,flac")
+
+
+_BLANKS = bytes([0xEF, 0xBB, 0xBF, 0x20, 0x09, 0x0D, 0x0A])  # a UTF-8 BOM and whitespace
+_PLAYLIST_HEADERS = (b"#EXTM3U", b"#EXT-X-", b"ffconcat", b"<?xml", b"<MPD")  # HLS, concat, DASH: text files
+
+
+class PlaylistRefused(ValueError):
+    """The file is a playlist (it points at other files), named like a video or not: no frame and no preview are
+    made from it."""
+
+
+def _looks_like_playlist(src: str) -> bool:
+    """A text playlist (HLS, concat, DASH) whatever its name: its first bytes say so. ffprobe is never run on it."""
+    with open(src, "rb") as f:
+        head = f.read(64).lstrip(_BLANKS)
+    return head.startswith(_PLAYLIST_HEADERS) or head.lower().startswith(b"file ")
+
+
 MAX_IMAGE_PIXELS = 50_000_000  # a 50 MP photo is the largest a phone makes; bigger is a decompression bomb
 
 
 def _ffmpeg_args(ffmpeg: str) -> list[str]:
     # -protocol_whitelist file: the input is a sender's file, so ffmpeg may open only that file, never a playlist's
-    # http/https/other references (it applies to the -i that follows)
-    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file"]
+    # http/https/other references (it applies to the -i that follows). -threads here sets the decoder's threads
+    # (also for the -i that follows); _threads() again after -i sets the encoder's.
+    return [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file",
+            "-format_whitelist", DEMUXERS, *_threads()]
+
+
+def _threads() -> list[str]:
+    """PREVIEW_THREADS (default 1): each extra thread costs RAM, and the Render worker has 512 MB."""
+    return ["-threads", str(max(1, get_settings().preview_threads))]
 
 
 # --- images -----------------------------------------------------------------------------------------
@@ -160,15 +196,23 @@ def probe(src: str) -> tuple[int | None, int | None, float | None]:
     """(width, height, duration) as the viewer sees it: a phone video stored sideways reports its turned size."""
     import json
 
+    if _looks_like_playlist(src):
+        raise PlaylistRefused("refused a playlist file (its first line names other files)")
     ffprobe = _tool(get_settings().ffprobe_path)
     if ffprobe is None:
         return None, None, None
-    done = _run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-print_format", "json", "-show_format",
-                 "-show_streams", src], get_settings().preview_thumb_timeout_seconds)
+    try:
+        done = _run([ffprobe, "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", DEMUXERS,
+                     "-print_format", "json", "-show_format", "-show_streams", src],
+                    get_settings().preview_thumb_timeout_seconds)
+    except subprocess.CalledProcessError as e:
+        if b"not on whitelist" in (e.stderr or b""):  # a concat/hls/dash demuxer, caught by -format_whitelist
+            raise PlaylistRefused(f"refused a file in a format that is not a video ({describe(e)})") from e
+        raise
     info = json.loads(done.stdout or b"{}")
     fmt = str((info.get("format") or {}).get("format_name") or "")
     if any(p in fmt.split(",") for p in _PLAYLIST_FORMATS):
-        raise ValueError(f"refused a playlist file ({fmt})")  # a playlist points at other files: never open it
+        raise PlaylistRefused(f"refused a playlist file ({fmt})")  # a playlist points at other files: never open it
     duration = _float((info.get("format") or {}).get("duration"))
     video = next((s for s in info.get("streams") or [] if s.get("codec_type") == "video"
                   and not (s.get("disposition") or {}).get("attached_pic")), None)
@@ -225,7 +269,7 @@ def _video_preview(src: str, out: str) -> bool:
              f":h='if(gte(iw,ih),min({short},trunc(ih/2)*2),-2)'")
     _run([*_ffmpeg_args(ffmpeg), "-i", src, "-map", "0:v:0", "-map", "0:a:0?", "-vf", scale,
           "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-profile:v", "main", "-pix_fmt", "yuv420p",
-          "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", "-threads", "2", out],
+          "-c:a", "aac", "-b:a", "96k", "-ac", "2", "-movflags", "+faststart", *_threads(), out],
          get_settings().preview_video_timeout_seconds)
     return os.path.isfile(out) and os.path.getsize(out) > 0
 
@@ -243,13 +287,19 @@ def make(src: str, workdir: str, kind: str, size_bytes: int | None = None) -> De
             out.thumb_path, out.preview_path = thumb, preview + ".jpg"
         except Exception as e:
             log.warning("image thumbnail failed: %s: %s", type(e).__name__, e)
+            out.errors.append(f"image: {type(e).__name__}: {e}")
         return out
     if kind not in ("video", "audio"):
         return out
     try:
         out.width, out.height, out.duration_seconds = probe(src)
-    except Exception as e:
-        log.warning("ffprobe failed: %s", _describe(e))
+    except PlaylistRefused as e:  # it points at other files: nothing more is read from it
+        log.warning("ffprobe: %s", e)
+        out.errors.append(f"ffprobe: {e}")
+        return out
+    except Exception as e:  # not readable as a video: the frame and preview steps still try (and log) on their own
+        log.warning("ffprobe failed: %s", describe(e))
+        out.errors.append(f"ffprobe: {describe(e)}")
     if kind == "audio":
         return out
     frame = os.path.join(workdir, "frame.jpg")
@@ -258,7 +308,8 @@ def make(src: str, workdir: str, kind: str, size_bytes: int | None = None) -> De
             _image(frame, thumb, None)
             out.thumb_path = thumb
     except Exception as e:
-        log.warning("video thumbnail failed: %s", _describe(e))
+        log.warning("video thumbnail failed: %s", describe(e))
+        out.errors.append(f"thumbnail: {describe(e)}")
     size = size_bytes if size_bytes is not None else os.path.getsize(src)
     if size > get_settings().preview_video_max_mb * 1024 * 1024:
         log.info("video of %s MB: thumbnail only, no preview (PREVIEW_VIDEO_MAX_MB)", size // (1024 * 1024))
@@ -267,11 +318,12 @@ def make(src: str, workdir: str, kind: str, size_bytes: int | None = None) -> De
         if _video_preview(src, preview + ".mp4"):
             out.preview_path = preview + ".mp4"
     except Exception as e:
-        log.warning("video preview failed: %s", _describe(e))
+        log.warning("video preview failed: %s", describe(e))
+        out.errors.append(f"preview: {describe(e)}")
     return out
 
 
-def _describe(e: Exception) -> str:
+def describe(e: Exception) -> str:
     if isinstance(e, subprocess.CalledProcessError):
         tail = (e.stderr or b"").decode("utf-8", "replace").strip()[-300:]
         return f"exit {e.returncode}: {tail}"
@@ -280,17 +332,29 @@ def _describe(e: Exception) -> str:
     return f"{type(e).__name__}: {e}"
 
 
-def _store(key: str, path: str | None) -> str | None:
-    """Upload one derived file; its key, or None when there is none or the upload failed (logged), so a thumbnail
-    already stored is still recorded when the preview upload fails."""
+def _store(key: str, path: str | None, errors: list[str] | None = None) -> str | None:
+    """Upload one derived file; its key, or None when there is none or the upload failed (logged, and added to
+    errors), so a thumbnail already stored is still recorded when the preview upload fails."""
     if not path:
         return None
     try:
         storage.upload_file(key, path, preview_content_type(key))
         return key
     except Exception as e:
-        log.warning("storing %s failed: %s", key, _describe(e))
+        log.warning("storing %s failed: %s", key, describe(e))
+        if errors is not None:
+            errors.append(f"store: {describe(e)}")
         return None
+
+
+def store(owner: uuid.UUID | str, out: Derived) -> tuple[str | None, str | None]:
+    """Upload what make() produced under previews/<owner>/: (thumb key, preview key), None for each not made or not
+    stored (logged, and the reason added to out.errors)."""
+    thumb = _store(thumb_key(owner), out.thumb_path, out.errors)
+    preview = None
+    if out.preview_path:
+        preview = _store(preview_key(owner, out.preview_path.rsplit(".", 1)[-1]), out.preview_path, out.errors)
+    return thumb, preview
 
 
 def attach(db: Session, media: Media, src: str) -> None:
@@ -305,10 +369,7 @@ def attach(db: Session, media: Media, src: str) -> None:
             return
         os.makedirs(workdir, exist_ok=True)
         out = make(src, workdir, kind, media.size_bytes)
-        thumb = _store(thumb_key(media.id), out.thumb_path)
-        preview = None
-        if out.preview_path:
-            preview = _store(preview_key(media.id, out.preview_path.rsplit(".", 1)[-1]), out.preview_path)
+        thumb, preview = store(media.id, out)
         uploaded = [k for k in (thumb, preview) if k]
         media.width, media.height, media.duration_seconds = out.width, out.height, out.duration_seconds
         # Nothing new made: keep what an earlier attempt stored, so purge() still finds those files
@@ -321,7 +382,7 @@ def attach(db: Session, media: Media, src: str) -> None:
             emit(db, "desk", "media.preview", {"item_id": str(media.item_id), "media_id": str(media.id)})
         db.commit()
     except Exception as e:
-        log.warning("previews for media %s failed: %s", media.id, _describe(e), extra={"item_id": str(media.item_id)})
+        log.warning("previews for media %s failed: %s", media.id, describe(e), extra={"item_id": str(media.item_id)})
         try:
             db.rollback()
         except Exception:
@@ -331,7 +392,7 @@ def attach(db: Session, media: Media, src: str) -> None:
             try:
                 storage.delete(uploaded)
             except Exception as e:
-                log.warning("orphaned preview files %s left in Storage: %s", uploaded, _describe(e))
+                log.warning("orphaned preview files %s left in Storage: %s", uploaded, describe(e))
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

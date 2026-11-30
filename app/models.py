@@ -45,12 +45,16 @@ APPROVE_REASONS = ("must_carry", "exclusive", "good_visual", "audience", "ready_
 # waiting: approved, files not yet on FTP · ready: in the feed (an UPDATE is a new ready row, the old one stays)
 STORY_STATES = ("waiting", "ready")
 STORY_KINDS = ("original", "update", "kill")
-QUEUES = ("default", "media", "gpu", "cloud")
+# previews: thumbnails and 480p clips of FTP footage (long transcodes kept off the intake/FTP queues)
+QUEUES = ("default", "media", "gpu", "cloud", "previews")
 # story: news for the desk · press_release · day_plan · not_a_story: bounces, bulletins, newsletters
 ITEM_KINDS = ("story", "press_release", "day_plan", "not_a_story")
 # not_checked: nothing to match on (no district or no reporter slug, or not a story) · waiting: looked for on the
 # newsroom FTP until footage_wait_until · found · not_found: still nothing at footage_wait_until · manual: the desk
 FOOTAGE_STATES = ("not_checked", "waiting", "found", "not_found", "manual")
+# footage_previews: what one FTP footage file is, and its thumbnail / 480p preview (app/services/footage_previews.py)
+FOOTAGE_FILE_KINDS = ("image", "video", "other")
+FOOTAGE_PREVIEW_STATES = ("pending", "done", "failed", "skipped")
 EMBEDDING_DIM = 1024  # BGE-M3
 
 
@@ -564,6 +568,38 @@ class LoginEvent(Base):
     # The session a successful sign-in started (no foreign key: sessions are deleted at logout); gives the IP of
     # an active session
     session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+
+
+class FootagePreview(Base):
+    """Thumbnail and preview of one file of a reporter's own footage on the newsroom FTP, keyed by the file's identity
+    (full FTP path, size, modified time), so items that point at the same folder share the work and a re-check
+    never redoes a file that did not change. Derived files live in Storage under previews/footage/<key>/; purged
+    like the media previews (preview_expires_at, THUMB_KEEP_DAYS after made_at). Not linked to items: an item's
+    footage_files say which keys are its own (app/services/footage_previews.py)."""
+    __tablename__ = "footage_previews"
+    __table_args__ = (
+        CheckConstraint(_in("kind", FOOTAGE_FILE_KINDS), name="footage_previews_kind_check"),
+        CheckConstraint(_in("state", FOOTAGE_PREVIEW_STATES), name="footage_previews_state_check"),
+        # purge_previews: only rows still holding a derived file
+        Index("ix_footage_previews_expires", "preview_expires_at", postgresql_where=text("preview_key IS NOT NULL")),
+        Index("ix_footage_previews_thumb_made", "made_at", postgresql_where=text("thumb_key IS NOT NULL")),
+    )
+
+    key: Mapped[str] = mapped_column(String(20), primary_key=True)  # sha1("<path>|<size>|<modified>")[:20]
+    path: Mapped[str] = mapped_column(Text, nullable=False)
+    size: Mapped[int | None] = mapped_column(BigInteger)
+    modified: Mapped[str | None] = mapped_column(Text)  # as in items.footage_files (ISO, UTC, "Z")
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)
+    duration_seconds: Mapped[float | None] = mapped_column(Double)
+    thumb_key: Mapped[str | None] = mapped_column(Text)
+    preview_key: Mapped[str | None] = mapped_column(Text)
+    preview_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    state: Mapped[str] = mapped_column(String(8), nullable=False, server_default="pending", default="pending")
+    error: Mapped[str | None] = mapped_column(Text)
+    made_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # the last attempt, done or not
+    created_at: Mapped[datetime] = _created()
 
 
 class KV(Base):
