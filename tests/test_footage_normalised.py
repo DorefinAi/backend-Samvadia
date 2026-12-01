@@ -177,7 +177,7 @@ def test_ktr_is_not_in_the_seed():
 
 @pytest.mark.parametrize("aliases", [SEED_ALIASES, SEED_ALIASES | {"KTR"}], ids=["seed", "db-still-has-ktr"])
 @pytest.mark.parametrize("slug, city", [
-    ("KTR_241126_JPR27GONER_Ab_POLICE_RAVIKANT", None),
+    ("KTR_241126_JPR27GONER_Ab_POLICE_RAVIKANT", "JPR27"),  # the glued code, never KTR
     ("KTR_BRN_10112026_JAIN DWAJ CHADAYA_AV_HANSH", "BRN"),
     ("241126_KTR_JPR_GONER_POLICE_AV_RAVIKANT", "JPR"),
 ])

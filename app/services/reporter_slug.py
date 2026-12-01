@@ -12,6 +12,10 @@ Real styles (30 days of mail, 7 days of FTP folders):
     2110026_jayal_BETHAK_av_ngr3_mahendra          DDMM0YY (and DD0MM0YY, 0DD0MM0YY: padded with zeros)
     JPR3-22102026-JPR3-POORNIMA-SANGANER-AVB-DINESH   up to two words before the date
     161025_dausa_election_exxlusive_laxmikant_wt   the type last, the name right before it
+    SLUG:241126_JSL_RAILWAY_DRM_VISIT_AV_SURYAVEER  a SLUG: label in front
+    फीड भेज दी हैं 251126_ jhalawar_namakn _ avb _arif  Hindi words before a full date
+    Nov_2026/25_Nov/251126ngr 11मूंडवा ...          a folder path: the last part, when it starts with a full date
+    KTR_241126_JPR27GONER_Ab_POLICE_RAVIKANT       a code glued to the place (city JPR27)
 
 parse() returns None when the text is not a slug (breaking flashes, press notes, plain headlines).
 A date that cannot be read for certain is None; it is never guessed. Pure functions, no database.
@@ -31,8 +35,12 @@ FOLDER_MIN = 12  # shorter than this ("271026_AV") is too thin to name a folder
 
 _A = re.ASCII
 # Prefixes in front of the slug: replies/forwards, the "script" label in Hindi or English, "FTP".
-_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|wg)\s*:\s*|स्क्रिप्ट\s*[:：]?\s*-?\s*|script\s*[:_\-]+\s*|ftp\s+(?=\d))",
-                     re.I)
+_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|aw|wg)\s*:\s*|स्क्रिप्ट\s*[:：]?\s*-?\s*|script\s*[:_\-]+\s*|ftp\s+(?=\d)"
+                     r"|slug\s*[:：\-=]+\s*)", re.I)  # SLUG:241126_JSL_..., SLUG: 261126_...
+# Hindi words typed before a full date: "फीड भेज दी हैं 251126_ jhalawar_namakn _ avb _arif"
+_HINDI_LEAD = re.compile(r"^(?:[ऀ-ॣॱ-ॿ]+[\s,:\-]+){1,6}(?=\d)")  # words, not Devanagari digits
+# A district code glued to the place: JPR27GONER -> JPR27
+_GLUED_CODE = re.compile(r"([A-Za-z]{2,5}\d{1,3})[A-Za-z]{3,}", re.ASCII)
 _SEP = re.compile(r"[\s_\-,;:|/.+()\[\]]+")
 _MONTH_NAMES = {
     "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4, "may": 5,
@@ -41,7 +49,7 @@ _MONTH_NAMES = {
 }
 _MONTH_RE = "|".join(sorted(_MONTH_NAMES, key=len, reverse=True))
 
-_DOTTED = re.compile(r"(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})(?!\d)", _A)
+_DOTTED = re.compile(r"(\d{1,2}) ?\.(\d{1,2})\.(\d{4}|\d{2})(?!\d)", _A)  # also "25 .11.2026"
 _SEPARATED = re.compile(r"(\d{1,2})([-/_])(\d{1,2})\2(\d{4}|\d{2})(?!\d)", _A)
 _COMMAS = re.compile(r"(\d{1,2})\s*,{1,3}\s*(\d{1,2})\s*,{1,3}\s*(\d{4}|\d{2})(?!\d)", _A)
 _DAY_MONTH = re.compile(rf"(\d{{1,2}})[\s_\-]*({_MONTH_RE})(?![a-z])", re.I | _A)
@@ -54,7 +62,7 @@ _LOOSE = ("DDMM", "DD Mon")
 # LIVE, TEXT, BRIEF). Intake keeps the ones in slug.STORY_TYPES as the item's story type.
 _TYPES = {"AV": "AV", "AVB": "AVB", "PKG": "PKG", "PKJ": "PKG", "PACKAGE": "PKG", "SPL": "SPL", "SPECIAL": "SPL",
           "EXCLUSIVE": "SPL", "EXL": "SPL", "WT": "WT", "WALKTHROUGH": "WT", "121": "121", "PTC": "PTC",
-          "GFX": "GFX", "VOXPOP": "VOXPOP",
+          "GFX": "GFX", "VOXPOP": "VOXPOP", "WOXPOP": "VOXPOP",
           "BYTE": "BYTE", "BYTES": "BYTE", "LIVE": "LIVE", "TEXT": "TEXT", "BRIEF": "BRIEF", "BRIEFS": "BRIEF"}
 # Also plain words ("CM BYTE", "LIVE telecast"): a type only when the slug has no other type, so
 # ..._AV_BYTE_RAMESH stays AV and ..._BYTE_RAMESH is BYTE.
@@ -348,6 +356,12 @@ def _city_token(toks: list[str], aliases: frozenset[str], hindi: frozenset[str])
             if i + 1 < len(toks) and re.fullmatch(r"\d{1,2}", toks[i + 1], _A) and not any(c.isdigit() for c in tok):
                 return f"{tok} {toks[i + 1]}", i + 2
             return tok, i + 1
+    # KTR_241126_JPR27GONER_...: the code and the place typed as one word. Only the first word that is no label.
+    first = next(((i, t) for i, t in enumerate(toks[:3]) if t.upper() not in LABELS), None)
+    if first and (glued := _GLUED_CODE.fullmatch(first[1])):
+        key = letters(glued[1])
+        if key in aliases and key not in WEAK_ALIASES:
+            return glued[1], first[0] + 1
     if toks:
         first = toks[0]
         if (re.fullmatch(r"[A-Z]{2,6}\d{0,3}", first, _A) and letters(first) not in _NOT_CITIES
@@ -358,6 +372,13 @@ def _city_token(toks: list[str], aliases: frozenset[str], hindi: frozenset[str])
 
 def _parse_one(text: str, source: str, received: date | None, aliases, hindi) -> ParsedSlug | None:
     raw = strip_prefix(text)
+    # "फीड भेज दी हैं 251126_ jhalawar_...": the Hindi words go only when a full date follows and the rest is built
+    # like a slug (separators), so a Hindi press note ("प्रेस नोट 25.11.2026 SP Jaipur की बैठक") stays no slug
+    if lead_match := _HINDI_LEAD.match(raw):
+        rest_raw = raw[lead_match.end():]
+        found = _read_date(ascii_digits(rest_raw), received)
+        if found is not None and found[1] in _STRONG and len(re.findall(r"[_\-]", rest_raw[found[2]:])) >= 2:
+            raw = rest_raw
     if not raw:
         return None
     norm = ascii_digits(raw)  # same length as raw: positions carry over
@@ -424,6 +445,17 @@ def _parse_one(text: str, source: str, received: date | None, aliases, hindi) ->
                       city_token=city, type=kind, reporter_name=name, subject=" ".join(subject_words))
 
 
+def _path_tail(line: str) -> tuple[str, ...]:
+    """A folder path pasted as the subject ("Nov_2026/25_Nov/251126_JSL_HADSA_AV_X"): its last part, tried first,
+    but only when it starts with a full date; a headline with a slash ("24x7/2611 AV jaipur") gives nothing."""
+    head, sep, tail = line.rstrip("/ ").rpartition("/")
+    tail = tail.strip()
+    if not (sep and head.strip() and tail):
+        return ()
+    found = _read_date(ascii_digits(tail), None)
+    return (tail,) if found is not None and found[1] in _STRONG else ()
+
+
 def parse(subject: str | None, body_first_line: str | None = None, *, received: date | None = None,
           aliases: frozenset[str] = SEED_ALIASES, hindi: frozenset[str] = SEED_HINDI) -> ParsedSlug | None:
     """The subject first, then the first body line. `received` (India date) gives DDMM and "22 oct" their year;
@@ -432,10 +464,11 @@ def parse(subject: str | None, body_first_line: str | None = None, *, received: 
         if not text or not text.strip():
             continue
         line = text.strip().splitlines()[0][:300]
-        try:
-            found = _parse_one(line, source, received, aliases, hindi)
-        except Exception:  # a parser bug must never stop a message from being stored
-            found = None
-        if found:
-            return found
+        for candidate in (*_path_tail(line), line):
+            try:
+                found = _parse_one(candidate, source, received, aliases, hindi)
+            except Exception:  # a parser bug must never stop a message from being stored
+                found = None
+            if found:
+                return found
     return None
