@@ -45,7 +45,10 @@ class Settings(BaseSettings):
     whatsapp_app_secret: str = ""
     whatsapp_token: str = ""
     graph_api_version: str = "v21.0"
-    whatsapp_merge_seconds: int = 90
+    # Messages from one number join the same story while each comes within this many seconds of the last one
+    # (and their photos, videos and voice notes are saved into it); after this much quiet the story closes and the
+    # next message starts a new story in the same chat.
+    whatsapp_merge_seconds: int = 240
 
     # Octopus RSS feed: GET /feed/{FEED_SECRET}/feed.xml. Empty secret = feed off.
     feed_secret: str = ""
