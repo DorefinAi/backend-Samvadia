@@ -76,11 +76,11 @@ def _text(parent, tag: str, text: str, **attrs):
     return el
 
 
-def build_feed(stories: list[dict], *, self_url: str, link_base: str) -> bytes:
+def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str = "Vartmaan AI News Wire") -> bytes:
     """stories: newest first, each {title, description, district, guid, slug, published_at}."""
     rss = etree.Element("rss", version="2.0", nsmap={"atom": ATOM})
     channel = etree.SubElement(rss, "channel")
-    _text(channel, "title", "Vartmaan AI News Wire")
+    _text(channel, "title", title)
     _text(channel, "link", link_base.rsplit("/", 1)[0] or link_base)
     etree.SubElement(channel, f"{{{ATOM}}}link", href=self_url, rel="self", type="application/rss+xml")
     _text(channel, "description", "Vartmaan AI Automated Newsroom Ingestion Feed")

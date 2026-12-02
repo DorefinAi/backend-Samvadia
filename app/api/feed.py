@@ -6,7 +6,7 @@ Every request, served or refused, is written to feed_log.
 """
 import hashlib
 import secrets
-from datetime import timezone
+from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 
 from fastapi import APIRouter, Request, Response
@@ -17,6 +17,7 @@ from app.db import session_scope
 from app.models import FeedLog, Story
 from app.security import client_ip
 from app.services.rss import build_feed
+from app.services.slug import IST
 
 router = APIRouter(tags=["octopus feed"])
 
@@ -38,12 +39,15 @@ def feed(feed_secret: str, request: Request):
         return Response(status_code=404)
 
     with session_scope() as db:
-        rows = db.scalars(select(Story).where(Story.state == "ready")
-                          .order_by(Story.published_at.desc()).limit(s.feed_limit)).all()
+        query = select(Story).where(Story.state == "ready")
+        since = feed_since()
+        if since is not None:  # a new feed address: only what went live after the move
+            query = query.where(Story.published_at >= since)
+        rows = db.scalars(query.order_by(Story.published_at.desc()).limit(s.feed_limit)).all()
         stories = [{"title": r.title, "description": r.description, "district": r.district, "guid": r.guid,
                     "slug": r.slug, "published_at": r.published_at} for r in rows]
 
-    body = build_feed(stories, self_url=str(request.url), link_base=s.feed_link_base)
+    body = build_feed(stories, self_url=str(request.url), link_base=s.feed_link_base, title=s.feed_title)
     etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
     headers = {"ETag": etag, "Cache-Control": "no-cache"}
     if stories:
@@ -54,6 +58,15 @@ def feed(feed_secret: str, request: Request):
         return Response(status_code=304, headers=headers)
     _log(ip, 200, len(stories), agent)
     return Response(content=body, media_type="application/rss+xml; charset=utf-8", headers=headers)
+
+
+def feed_since() -> datetime | None:
+    """FEED_SINCE as an aware datetime; None when empty. A value without an offset is read as IST."""
+    raw = get_settings().feed_since.strip()
+    if not raw:
+        return None
+    at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    return at if at.tzinfo else at.replace(tzinfo=IST)
 
 
 def _not_modified(request: Request, etag: str, stories: list[dict]) -> bool:

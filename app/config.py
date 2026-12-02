@@ -1,7 +1,9 @@
 """Every setting in one place, read from environment variables (or a local .env)."""
+from datetime import datetime
 from functools import lru_cache
 from uuid import UUID
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -58,8 +60,13 @@ class Settings(BaseSettings):
     # Octopus RSS feed: GET /feed/{FEED_SECRET}/feed.xml. Empty secret = feed off.
     feed_secret: str = ""
     octopus_allowed_ips: str = ""  # comma-separated; empty = no IP check (set it in production)
-    feed_link_base: str = "https://dorefinai.com/wire"
+    # Each item's <link>: FEED_LINK_BASE/<slug> (Octopus ignores it; it only has to be ours and stable)
+    feed_link_base: str = "https://samvadia.vartamaanai.com/wire"
     feed_limit: int = 200
+    # Only stories that entered the feed at or after this time (ISO 8601 with offset) are listed. Set it when the
+    # feed moves to a new address, so Octopus never imports the older stories a second time. Empty = all.
+    feed_since: str = ""
+    feed_title: str = "Vartamaan AI News Wire"
     # Which X-Forwarded-For entry is the real client: 0 = the last one (added by Render's proxy).
     trusted_proxy_hops: int = 0
 
@@ -134,6 +141,18 @@ class Settings(BaseSettings):
     @property
     def reporter_portal_origin_list(self) -> list[str]:
         return [o.strip().rstrip("/").lower() for o in self.reporter_portal_origins.split(",") if o.strip()]
+
+    @field_validator("feed_since")
+    @classmethod
+    def _feed_since_is_a_time(cls, value: str) -> str:
+        """A typo here must stop the start, not answer 500 to every Octopus poll (review, 2 Dec 2026)."""
+        value = (value or "").strip()
+        if value:
+            try:
+                datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                raise ValueError(f"FEED_SINCE {value!r} is not a time; use e.g. 2026-12-03T10:00:00+05:30") from None
+        return value
 
     @property
     def desk_action_list(self) -> list[str]:
