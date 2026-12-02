@@ -181,6 +181,64 @@ def backfill_items(args) -> None:
     print(", ".join(f"{k}: {v}" for k, v in counts.items()) + (" (dry run: nothing saved)" if args.dry_run else ""))
 
 
+def learn_slug_words(args) -> None:
+    """Learn the slug subject word list (app/services/slug_words.json) from the stories whose reporters typed a
+    slug, and print how well it does on the latest --test-days of them, which it is not learned from. Reads the
+    database only; writes the word list file (unless --dry-run)."""
+    import json
+    from datetime import timedelta
+    from pathlib import Path
+
+    from app.models import Item
+    from app.services import districts as district_service
+    from app.services import slug_subject
+    from app.services.slug import IST
+
+    if args.test_days < 0:
+        sys.exit("--test-days must be 0 or more")
+    with session_scope() as db:
+        skip = slug_subject.district_words(district_service.load(db))
+        rows = db.execute(select(Item.body, Item.parsed, Item.reporter_slug, Item.received_at)
+                          .where(Item.reporter_slug.is_not(None), Item.source != "portal")
+                          .order_by(Item.received_at)).all()
+        db.rollback()
+    stories = [(body or "", (parsed or {}).get("subject") or "", (parsed or {}).get("reporter_name"), slug, at)
+               for body, parsed, slug, at in rows]
+    if not stories:
+        print("no stories with a typed slug: nothing learned")
+        return
+    last = stories[-1][4].astimezone(IST).date()
+    cut = last - timedelta(days=args.test_days - 1)
+    old = [s[:4] for s in stories if s[4].astimezone(IST).date() < cut]
+    new = [s[:4] for s in stories if s[4].astimezone(IST).date() >= cut]
+    if args.test_days and old and new:
+        held, _ = slug_subject.learn(old)
+        empty = slug_subject.Lexicon()
+        for name, words in (("word list", held), ("no word list", empty)):
+            r = slug_subject.evaluate(new, words, skip)
+            print(f"{name:>13}: {r['one_word']}/{r['stories']} ({r['one_word'] / max(r['stories'], 1):.0%}) share a word "
+                  f"with the reporter's slug, {r['two_words']} ({r['two_words'] / max(r['stories'], 1):.0%}) two "
+                  f"[learned before {cut}, tested on {cut} to {last}]")
+    words, used = slug_subject.learn([s[:4] for s in stories])
+    data = words.to_json(used)
+    print(f"learned from {used} stories: {len(data['words'])} words, {len(words.spelling)} spellings")
+    if args.dry_run:
+        print("dry run: slug_words.json not written")
+        return
+    out = Path(args.out) if args.out else slug_subject.word_list_path()
+    if "site-packages" in out.resolve().parts and not args.out:
+        print(f"refusing to write the installed copy {out}: run from the backend folder, or pass --out "
+              f"(and point {slug_subject.LEXICON_ENV} at it)")
+        sys.exit(2)
+    tmp = out.with_suffix(".tmp")  # write then rename: a running app never reads half a file
+    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True), encoding="utf-8")
+    try:
+        tmp.replace(out)
+    except PermissionError:  # Windows: the app was reading the file at that instant
+        sys.exit(f"could not replace {out} (in use right now): run the command again; the new list is in {tmp}")
+    print(f"written: {out} (running apps read it again on their next slug)")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(required=True)
@@ -196,6 +254,11 @@ def main() -> None:
     p = sub.add_parser("backfill-items", help="reporter slug, district, kind for items from before build 1")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=backfill_items)
+    p = sub.add_parser("learn-slug-words", help="learn the slug subject word list from reporters' own slugs")
+    p.add_argument("--test-days", type=int, default=1, help="score on the latest N days, learned without them (0: skip)")
+    p.add_argument("--dry-run", action="store_true", help="score and count only, write nothing")
+    p.add_argument("--out", help="write here instead of the word list the app reads (SLUG_WORDS_FILE or the shipped one)")
+    p.set_defaults(fn=learn_slug_words)
     p = sub.add_parser("reporter-login")
     p.add_argument("--phone", required=True)
     p.add_argument("--username", required=True)

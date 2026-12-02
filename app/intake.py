@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -23,9 +24,10 @@ from app.jobs import RetryLater, enqueue
 from app.models import Audit, FetchRun, Item, Location, Media, Message, Reporter, ReporterEmail
 from app.services import districts as district_service
 from app.services import duplicates, footage
+from app.services import slug_subject
 from app.services.filenames import kind_of
 from app.services.reporter_slug import folder_slug, parse
-from app.services.slug import IST, STORY_TYPES, SlugError, build_slug
+from app.services.slug import IST, STORY_TYPES, SlugError, build_slug, subject_words
 from app.services.triage import classify
 from app.services.whatsapp import digits
 
@@ -259,6 +261,36 @@ def same_slug_ci(db: Session, item: Item, base: str) -> str:
                      .order_by(Item.created_at).limit(1)) or base
 
 
+def _picked_subject(db: Session, item: Item, reporter: Reporter) -> str | None:
+    """The slug's subject words picked from the story text (app/services/slug_subject.py): the words reporters
+    would use, not the first words of the message. None when nothing usable is found; the caller falls back."""
+    text = item.body or ""
+    if item.headline and item.headline.strip() not in text:
+        text = f"{item.headline}\n{text}"
+    try:  # a picker bug must not stop the upload: the old rule still builds a slug
+        skip = _district_words(db) | slug_subject.name_words(reporter.name)
+        words = slug_subject.pick(text, skip=skip, max_words=get_settings().slug_subject_max_words,
+                                  received=item.received_at.astimezone(IST).date()).words
+    except Exception:
+        log.exception("slug subject pick failed for item %s", item.id, extra={"item_id": str(item.id)})
+        return None
+    subject = " ".join(words)
+    # only words the slug builder keeps: else it would park the story instead of falling back to the headline
+    return subject if subject_words(subject) else None
+
+
+def _district_words(db: Session) -> frozenset[str]:
+    """District names the subject must not repeat. Read in a savepoint: a failed read is undone on its own and the
+    built-in list is used, so the story's own transaction (and its close step) carries on."""
+    try:
+        with db.begin_nested():
+            districts = district_service.load(db)
+    except SQLAlchemyError:
+        log.warning("districts unreadable for the slug subject; using the built-in list", exc_info=True)
+        districts = district_service.seed_districts()
+    return slug_subject.district_words(districts)
+
+
 def slug_for(db: Session, item: Item) -> str:
     """The folder-safe form of the slug the reporter typed (ASCII, no reporter needed); only without one, the
     house slug built from the reporter, city, subject and type."""
@@ -270,7 +302,7 @@ def slug_for(db: Session, item: Item) -> str:
     reporter = item.reporter
     if reporter is None:
         raise SlugError("Unknown sender: pick a reporter to build the slug.")
-    subject = item.slug_subject or item.headline or item.body
+    subject = item.slug_subject or _picked_subject(db, item, reporter) or item.headline or item.body
     slug = build_slug(item.received_at, item.city_code or reporter.city_code, subject, item.story_type or get_settings().default_story_type,
                       reporter.slug_code, get_settings().slug_subject_max_words)
     return same_slug_ci(db, item, slug)

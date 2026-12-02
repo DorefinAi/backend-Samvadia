@@ -1,0 +1,199 @@
+"""slug_subject: the SUBJECT words of a house slug, picked from story text the way reporters pick them."""
+import json
+import random
+
+import pytest
+
+from app.services import slug_subject as ss
+from app.services.districts import seed_districts
+from app.services.slug import build_slug, slug_error
+
+SKIP = ss.district_words(seed_districts())
+# A small word list in the shape `learn-slug-words` writes: (seen, slugged, spelling) per stem
+WORDS = ss.Lexicon.from_json({"words": {
+    "BAITHAK": [40, 20, "BAITHAK"], "CHOR": [26, 11, "CHORI"], "HANGAM": [9, 7, "HANGAMA"], "PULIS": [233, 1, ""],
+    "BATAY": [225, 0, ""], "ADHIKAR": [175, 2, ""], "MANDIR": [30, 4, ""]}})
+
+WHATSAPP = """नमस्ते सर
+रिपोर्टर- संजय प्रजापत
+लोकेशन- चूरू
+मोबाइल 9414282888
+एंकर- चूरू। सर्राफा बाजार में दिनदहाड़े चोरी, पुलिस ने बताया अधिकारी मौके पर पहुंचे।
+वीओ- बाजार में दुकानदारों ने हंगामा किया और चोरी के विरोध में दुकानें बंद रखीं।"""
+
+
+def test_paperwork_labels_dateline_and_phones_are_dropped():
+    lines = ss.clean_lines(WHATSAPP)
+    assert lines[0].startswith("सर्राफा बाजार")  # label line, greeting, "एंकर-" and "चूरू।" gone
+    assert not any("रिपोर्टर" in l or "लोकेशन" in l or "9414" in l or "नमस्ते" in l for l in lines)
+
+
+def test_the_slug_line_itself_is_paperwork():
+    assert ss.clean_lines("021226_JPR_REVENUE_MEETING_AV_RITURAJ\nराजस्व प्रकरणों के त्वरित निस्तारण पर जोर दिया गया") \
+        == ["राजस्व प्रकरणों के त्वरित निस्तारण पर जोर दिया गया"]
+
+
+def test_picks_topic_words_not_greeting_place_police_or_reporter():
+    got = ss.pick(WHATSAPP, skip=SKIP | ss.name_words("Sanjay Prajapat"), words=WORDS)
+    assert "CHORI" in got.words  # the house spelling of चोरी
+    assert not {"NAMASTE", "CHURU", "PULIS", "BATAYA", "SANJAY", "ENKAR"} & set(got.words)
+    assert 1 <= len(got.words) <= 3 and len("_".join(got.words)) <= 30
+
+
+def test_words_come_back_in_text_order():
+    # हंगामा scores above बैठक but comes after it: the best two, put back in text order
+    got = ss.pick("मंदिर के पास बैठक के बाद व्यापारियों का हंगामा हुआ", words=WORDS, max_words=2)
+    assert WORDS.score("HANGAM") > WORDS.score("BAITHAK")
+    assert got.words == ["BAITHAK", "HANGAMA"]
+
+
+def test_a_word_reporters_never_slug_is_skipped_even_when_first():
+    assert "PULIS" not in ss.pick("पुलिस ने बताया कि गांव में आग लगी और मकान जला", words=WORDS).words
+
+
+def test_the_opening_sentence_counts_most():
+    # the same word list score in both sentences: the opening one wins
+    words = ss.Lexicon.from_json({"words": {"KALASH": [10, 5, ""], "BHAJAN": [10, 5, ""]}})
+    text = "गांव में कलश यात्रा निकाली गई। मंदिर में भजन संध्या का आयोजन हुआ।"
+    assert ss.pick(text, words=words, max_words=1).words == ["KALASH"]
+
+
+def test_numbers_and_ordinals_are_not_subject_words():
+    words = ss.pick("27वें पोलो सीजन का आगाज 2026 में होगा जोधपुर", words=ss.Lexicon()).words
+    assert not any(w[0].isdigit() for w in words)
+
+
+@pytest.mark.parametrize("text", ["", None, "नमस्ते सर", "एंकर-", "9414282888", "Visuals in whatsapp"])
+def test_nothing_usable_gives_no_words(text):
+    assert ss.pick(text, words=WORDS).words == []
+
+
+def test_the_pick_builds_a_valid_house_slug():
+    from datetime import datetime, timezone
+    words = ss.pick(WHATSAPP, skip=SKIP, words=WORDS).words
+    slug = build_slug(datetime(2026, 12, 2, 6, tzinfo=timezone.utc), "CHU", " ".join(words), "AV", "SANJAY")
+    assert slug_error(slug) is None and slug.startswith("021226_CHU_")
+
+
+def test_llm_hint_carries_the_opening_the_ranked_words_and_the_pick():
+    hint = ss.pick(WHATSAPP, skip=SKIP, words=WORDS).llm_hint()
+    assert hint["opening"][0].startswith("सर्राफा बाजार")
+    assert hint["rule_pick"] and hint["candidates"][0]["score"] >= hint["candidates"][-1]["score"]
+    assert {"word", "written", "score", "sentence", "reporters_use_it"} <= set(hint["candidates"][0])
+    json.dumps(hint, ensure_ascii=False)  # plain data, ready for a prompt
+
+
+@pytest.mark.parametrize("a, b", [("BAITHAK", "BETHAK"), ("BHAIRAW", "BHAIRAV"), ("MAHILAAARAKSHAN", "AARAKSHAN"),
+                                  ("GIRFTAR", "GIRAPHTAR"), ("CHORI", "CHORI")])
+def test_same_word_across_spellings(a, b):
+    assert ss.same_word(a, b)
+
+
+@pytest.mark.parametrize("a, b", [("CHORI", "HADSA"), ("AAG", "AAJ"), ("MELA", "MAHILA")])
+def test_different_words(a, b):
+    assert not ss.same_word(a, b)
+
+
+def test_learn_counts_and_takes_the_reporters_spelling():
+    story = ("{slug}\nएंकर- गांव में दिनदहाड़े चोरी की वारदात, पुलिस ने बताया जांच जारी है।", "CHORI VARDAT", "RAM",
+             "{slug}")
+    stories = [(t.format(slug=f"0{d}1226_JPR_CHORI_VARDAT_AV_RAM"), s, r, k.format(slug=f"0{d}1226_JPR_CHORI_VARDAT_AV_RAM"))
+               for d in range(1, 4) for t, s, r, k in [story]]
+    words, used = ss.learn(stories)
+    assert used == 3
+    assert words.slugged[ss.stem("CHORI")] == 3 and words.spelling[ss.stem("CHORI")] == "CHORI"
+    assert ss.stem("PULIS") in words.seen and ss.stem("PULIS") not in words.slugged
+    assert ss.evaluate(stories, words)["one_word"] == 3
+
+
+def test_word_list_round_trips_and_ships_with_the_app(monkeypatch):
+    monkeypatch.delenv(ss.LEXICON_ENV, raising=False)  # the shipped list, whatever this machine sets
+    words, _ = ss.learn([("गांव में चोरी की वारदात हुई और जांच जारी है", "CHORI", None, None)] * 2)
+    again = ss.Lexicon.from_json(json.loads(json.dumps(words.to_json(2))))
+    assert again.score(ss.stem("CHORI")) == words.score(ss.stem("CHORI"))
+    shipped = ss.lexicon()
+    assert len(shipped.seen) > 1000 and shipped.never(ss.stem("PULIS"))
+
+
+def test_a_broken_word_list_falls_back_to_none(tmp_path, monkeypatch):
+    bad = tmp_path / "slug_words.json"
+    bad.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv(ss.LEXICON_ENV, str(bad))
+    assert ss.lexicon().seen == {} and ss.pick(WHATSAPP).words  # still picks, unweighted
+    monkeypatch.setenv(ss.LEXICON_ENV, str(tmp_path / "missing.json"))
+    assert ss.lexicon().seen == {}
+
+
+def test_never_raises(monkeypatch):
+    monkeypatch.delenv(ss.LEXICON_ENV, raising=False)
+    rng = random.Random(11)
+    alphabet = "एंकर-:।. \nचोरीपुलिसबैठक0123456789ABCslug_/\"'()नमस्ते"
+    for _ in range(1500):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 120)))
+        ss.pick(text, skip=SKIP).llm_hint()
+
+
+def test_label_words_do_not_swallow_real_opening_lines():
+    """Review 2 Dec 2026: नोट matched नोटबंदी, जिला matched जिला कलेक्टर, खबर cut खबरों; real openers were lost."""
+    from app.services.slug_subject import clean_lines
+
+    kept = ["स्थानीय पुलिस ने आज सुबह शहर में बड़ी कार्रवाई की", "जिला कलेक्टर ने आज बैठक में अधिकारियों को निर्देश दिए",
+            "तहसीलदार ने आज मौके पर पहुंचकर जांच शुरू की", "नोटबंदी के बाद व्यापारियों की हालत खराब रही है"]
+    for line in kept:
+        assert clean_lines(line) == [line]
+    assert clean_lines("खबरों के अनुसार शहर में आग लगी आज सुबह") == ["खबरों के अनुसार शहर में आग लगी आज सुबह"]
+    for paperwork in ["नोट: विजुअल्स मेल पर भेजे हैं कृपया देख लें", "जिला: जयपुर ग्रामीण क्षेत्र का मामला है यह",
+                      "रिपोर्टर नरेश शर्मा जयपुर से भेजी खबर"]:
+        assert clean_lines(paperwork) == []
+
+
+@pytest.mark.parametrize("paperwork", ["नोटः विजुअल्स व्हाट्सएप पर भेजे हैं कृपया देखें", "मोबाइल 9414282888 पर संपर्क करें आप",
+                                       "मो. नं. 9414282888 संजय प्रजापत चूरू जिला"])
+def test_field_labels_with_visarga_or_a_number_are_paperwork(paperwork):
+    assert ss.clean_lines(paperwork) == []
+
+
+def test_a_word_that_opens_a_sentence_is_kept_without_a_separator():
+    assert ss.clean_lines("खबर में अरावली की नई परिभाषा पर सुनवाई टली") == ["खबर में अरावली की नई परिभाषा पर सुनवाई टली"]
+    assert ss.clean_lines("खबर: अरावली की नई परिभाषा पर सुनवाई टली") == ["अरावली की नई परिभाषा पर सुनवाई टली"]
+
+
+def test_a_new_word_list_is_read_without_a_restart(tmp_path, monkeypatch):
+    import os
+    path = tmp_path / "words.json"
+    monkeypatch.setenv(ss.LEXICON_ENV, str(path))
+    path.write_text(json.dumps({"words": {"CHOR": [5, 4, "CHORI"]}}), encoding="utf-8")
+    assert ss.lexicon().spelling == {"CHOR": "CHORI"}
+    path.write_text(json.dumps({"words": {"HADS": [5, 4, "HADSA"]}}), encoding="utf-8")
+    os.utime(path, ns=(1, 10**18))  # a later modification time, as a rewrite would give
+    assert ss.lexicon().spelling == {"HADS": "HADSA"}
+
+
+def test_phone_numbers_go_but_dates_and_times_stay():
+    lines = ss.clean_lines("आज 02-12-2026 को 10:30 - 11:00 बजे बैठक होगी, संपर्क 9414282888 या +91 94142 82888")
+    assert lines and "02-12-2026" in lines[0] and "10:30 - 11:00" in lines[0]
+    assert "9414282888" not in lines[0] and "82888" not in lines[0]
+
+
+@pytest.mark.parametrize("line", ["10:30 बजे कलेक्ट्रेट में बैठक होगी आज सुबह", "भीषण आग। दो मकान जलकर खाक हो गए आज",
+                                  "संवाददाता सम्मेलन में मंत्री ने बजट पर बात की",
+                                  "दिनांक 2 दिसंबर को शहर में भीषण सड़क हादसा हुआ",
+                                  "Mob lynching case in the city court today"])
+def test_story_openers_that_look_like_labels_or_datelines_are_kept(line):
+    """Review 3 Dec 2026: a time, a two-word headline sentence and label-like openers were dropped or cut."""
+    assert ss.clean_lines(line) == [line]
+
+
+@pytest.mark.parametrize("line, kept", [("ब्यावर। शहर में भैरव अष्टमी मनाई गई आज", "शहर में भैरव अष्टमी मनाई गई आज"),
+                                        ("जयपुर ग्रामीण। शहर में भैरव अष्टमी मनाई गई", "शहर में भैरव अष्टमी मनाई गई")])
+def test_a_dateline_goes(line, kept):
+    assert ss.clean_lines(line) == [kept]
+
+
+@pytest.mark.parametrize("line", ["दिनांक 02.12.2026", "दिनांक-02-12-2026 को बैठक होगी", "रिपोर्टर: संजय प्रजापत चूरू"])
+def test_labelled_fields_are_paperwork(line):
+    assert ss.clean_lines(line) == []
+
+
+def test_english_filler_the_slug_builder_drops_is_never_picked():
+    assert not {"ARE", "AT", "BY", "AN", "ON", "IS"} & set(ss.pick("we are at the court by noon on this issue").words)
