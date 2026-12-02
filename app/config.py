@@ -93,6 +93,23 @@ class Settings(BaseSettings):
     # Empty: the time of the first fetch is stored (kv mail_fetch_since) and used, so the first sync never
     # imports the old inbox.
     mail_fetch_since: str = ""
+    # Outlook folders read besides the Inbox (Graph well-known names or folder ids, comma-separated): mail a rule or
+    # the spam filter moved away is news too. Empty = Inbox only.
+    mail_extra_folders: str = "junkemail"
+    # Images pasted into the email body this big or bigger are kept as files (smaller ones are logos and icons)
+    mail_inline_min_kb: int = 40
+    # Every MAIL_RECONCILE_SECONDS the mailbox's last MAIL_RECONCILE_HOURS are listed and any email not stored is
+    # fetched again, so nothing the sync skipped stays missing (0 = off)
+    mail_reconcile_seconds: int = 3600
+    mail_reconcile_hours: int = 26
+
+    # Nothing missed (app/services/missed.py): a WhatsApp message or email that cannot be stored is kept in
+    # intake_failures and tried again every few minutes; after INTAKE_RETRY_HOURS it becomes a warning story on the
+    # desk with what could be read, so nothing disappears without the desk seeing it.
+    intake_retry_hours: float = 2
+    # No WhatsApp message for this many hours (between 07:00 and 23:00 IST) is logged as an error: the tunnel or the
+    # Meta webhook may be down, and Meta cannot resend old messages. 0 = off.
+    whatsapp_silence_alert_hours: float = 3
 
     # FTP footage matcher: a story is looked for on the newsroom FTP until received + FOOTAGE_WAIT_HOURS.
     footage_wait_hours: float = 4

@@ -630,6 +630,32 @@ class DuplicateMatch(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+class IntakeFailure(Base):
+    """A WhatsApp message or email that could not be stored (app/services/missed.py): kept with its raw content and
+    retried; after INTAKE_RETRY_HOURS it becomes a warning story on the desk. Nothing is dropped silently."""
+    __tablename__ = "intake_failures"
+    __table_args__ = (UniqueConstraint("source", "external_id"),
+                      CheckConstraint("source IN ('whatsapp', 'outlook')", name="intake_failures_source_check"),
+                      CheckConstraint("resolved_how IN ('stored', 'warning_story')",
+                                      name="intake_failures_resolved_how_check"),
+                      Index("ix_intake_failures_open", "last_tried_at", postgresql_where=text("resolved_at IS NULL")))
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    external_id: Mapped[str] = mapped_column(Text, nullable=False)
+    sender_contact: Mapped[str | None] = mapped_column(Text)
+    sender_name: Mapped[str | None] = mapped_column(Text)
+    received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    raw: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict)
+    error: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("1"), default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    last_tried_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    resolved_how: Mapped[str | None] = mapped_column(Text)
+    item_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
+
+
 class KV(Base):
     """Small bits of state, e.g. the Outlook delta link."""
     __tablename__ = "kv"

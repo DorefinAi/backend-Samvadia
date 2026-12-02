@@ -174,18 +174,43 @@ def graph_time(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class SyncExpired(Exception):
+    """Graph no longer knows the delta link (410 Gone, syncStateNotFound / resyncRequired, e.g. after a long outage):
+    the sync has to start again (app/tasks.py does, from the last email stored)."""
+
+
+def _sync_expired(r: httpx.Response) -> bool:
+    if r.status_code == 410:
+        return True
+    if r.status_code in (400, 404):
+        try:
+            code = str(((r.json() or {}).get("error") or {}).get("code") or "").lower()
+        except ValueError:
+            return False
+        return "syncstate" in code or "resync" in code
+    return False
+
+
 def inbox_delta(delta_link: str | None, since: datetime | None = None) -> tuple[list[dict], str]:
     """New inbox messages since the last call. Returns (messages, next delta link).
     The first call (no delta link) asks Graph only for mail received at or after `since`, so the first sync
     never walks the whole old inbox; the caller also drops anything older (app/tasks.py)."""
+    return folder_delta("inbox", delta_link, since=since)
+
+
+def folder_delta(folder: str, delta_link: str | None, since: datetime | None = None) -> tuple[list[dict], str]:
+    """inbox_delta for any folder (Graph well-known name such as junkemail, or a folder id). Raises SyncExpired when
+    Graph has forgotten delta_link."""
     s = get_settings()
-    url = delta_link or f"{GRAPH}/users/{s.ms_mailbox}/mailFolders/inbox/messages/delta?$select={MESSAGE_FIELDS}"
+    url = delta_link or f"{GRAPH}/users/{s.ms_mailbox}/mailFolders/{folder}/messages/delta?$select={MESSAGE_FIELDS}"
     if not delta_link and since is not None:
         url += f"&$filter=receivedDateTime+ge+{graph_time(since)}"
     messages: list[dict] = []
     with httpx.Client(timeout=60) as client:
         while True:
             r = client.get(url, headers=_headers())
+            if delta_link and _sync_expired(r):
+                raise SyncExpired(f"{folder}: Graph answered {r.status_code} to the stored delta link")
             r.raise_for_status()
             body = r.json()
             messages += [m for m in body.get("value", []) if "@removed" not in m]
@@ -193,6 +218,23 @@ def inbox_delta(delta_link: str | None, since: datetime | None = None) -> tuple[
                 url = body["@odata.nextLink"]
                 continue
             return messages, body["@odata.deltaLink"]
+
+
+def message_ids(folder: str, start: datetime, end: datetime) -> dict[str, str]:
+    """{message id: receivedDateTime} of every email in the folder received in [start, end): the mailbox check
+    compares this with what is stored."""
+    s = get_settings()
+    url = (f"{GRAPH}/users/{s.ms_mailbox}/mailFolders/{folder}/messages?$select=id,receivedDateTime&$top=200"
+           f"&$filter=receivedDateTime+ge+{graph_time(start)}+and+receivedDateTime+lt+{graph_time(end)}")
+    out: dict[str, str] = {}
+    with httpx.Client(timeout=60) as client:
+        while url:
+            r = client.get(url, headers=_headers())
+            r.raise_for_status()
+            body = r.json()
+            out.update({m["id"]: m.get("receivedDateTime") or "" for m in body.get("value", []) if m.get("id")})
+            url = body.get("@odata.nextLink")
+    return out
 
 
 def get_message(message_id: str) -> dict:

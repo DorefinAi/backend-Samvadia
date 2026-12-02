@@ -38,31 +38,84 @@ class IncomingMessage:
     raw: dict = field(default_factory=dict)
 
 
+# Not news, and nothing to read: a reaction is an emoji on an earlier message, a sticker a decoration
+SKIPPED_TYPES = ("reaction", "sticker")
+
+
 def parse_webhook(payload: dict) -> list[IncomingMessage]:
-    """Flatten Meta's entry/changes/value structure into messages. Status updates are ignored."""
+    """Flatten Meta's entry/changes/value structure into messages. Status updates are ignored. Every message type
+    becomes a message (owner, 2 Dec 2026: nothing missed): text and media as they are, a location or a contact card
+    as readable text, anything else as a note naming its type, so the desk sees that something came. Only reactions
+    and stickers are left out."""
     out: list[IncomingMessage] = []
     for entry in payload.get("entry", []):
         for change in entry.get("changes", []):
             value = change.get("value", {})
             names = {c.get("wa_id"): (c.get("profile") or {}).get("name") for c in value.get("contacts", [])}
             for m in value.get("messages", []):
-                kind = m.get("type")
-                received = datetime.fromtimestamp(int(m.get("timestamp", 0)), tz=timezone.utc)
-                msg = IncomingMessage(id=m["id"], wa_id=m.get("from", ""), sender_name=names.get(m.get("from")),
-                                      received_at=received, text="", raw=m)
-                if kind == "text":
-                    msg.text = (m.get("text") or {}).get("body", "")
-                elif kind in MEDIA_TYPES:
-                    media = m.get(kind) or {}
-                    msg.media_id = media.get("id")
-                    msg.media_type = kind
-                    msg.mime_type = media.get("mime_type")
-                    msg.filename = media.get("filename")  # only documents carry a name
-                    msg.text = media.get("caption", "")
-                else:
-                    continue  # stickers, reactions, locations: not news
-                out.append(msg)
+                msg = message_from_raw(m, names.get(m.get("from")))
+                if msg is not None:
+                    out.append(msg)
     return out
+
+
+def _received(m: dict) -> datetime:
+    try:
+        return datetime.fromtimestamp(int(m.get("timestamp")), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return datetime.now(timezone.utc)  # a missing or odd timestamp must not lose the message
+
+
+def message_from_raw(m: dict, sender_name: str | None = None) -> IncomingMessage | None:
+    """One message of a webhook (also used to retry a stored failure). None for reactions and stickers."""
+    kind = m.get("type") or "unknown"
+    if kind in SKIPPED_TYPES:
+        return None
+    msg_id = m.get("id") or f"wamid.missing-{m.get('from', '')}-{m.get('timestamp', '')}"
+    msg = IncomingMessage(id=msg_id, wa_id=m.get("from", ""), sender_name=sender_name, received_at=_received(m),
+                          text="", raw=m)
+    body = m.get(kind) if isinstance(m.get(kind), dict) else {}
+    if kind == "text":
+        msg.text = body.get("body", "")
+    elif kind in MEDIA_TYPES:
+        msg.media_id = body.get("id")
+        msg.media_type = kind
+        msg.mime_type = body.get("mime_type")
+        msg.filename = body.get("filename")  # only documents carry a name
+        msg.text = body.get("caption", "")
+    elif kind == "location":
+        msg.text = location_text(body)
+    elif kind == "contacts":
+        msg.text = contacts_text(m.get("contacts") or [])
+    elif kind == "interactive":
+        reply = body.get("button_reply") or body.get("list_reply") or {}
+        msg.text = " - ".join(x for x in (reply.get("title"), reply.get("description")) if x)
+    elif kind == "button":
+        msg.text = body.get("text", "")
+    else:  # unsupported (view once, polls...), system, order, anything new: say so instead of dropping it
+        errors = "; ".join(e.get("title") or e.get("message") or "" for e in m.get("errors") or [] if isinstance(e, dict))
+        msg.text = f"[WhatsApp {kind} message: its content did not come through{': ' + errors if errors else ''}]"
+    return msg
+
+
+def location_text(loc: dict) -> str:
+    lat, lng = loc.get("latitude"), loc.get("longitude")
+    place = ", ".join(x for x in (loc.get("name"), loc.get("address")) if x)
+    where = f" ({lat}, {lng}) https://maps.google.com/?q={lat},{lng}" if lat is not None and lng is not None else ""
+    return f"Location: {place or 'pin'}{where}"
+
+
+def contacts_text(contacts: list) -> str:
+    """'Contact: Ramesh Kumar +91 98290 12345, +91 141 2223333' per card: the numbers a reporter shares are news."""
+    lines = []
+    for c in contacts:
+        if not isinstance(c, dict):
+            continue
+        name = (c.get("name") or {}).get("formatted_name") or (c.get("org") or {}).get("company") or "?"
+        phones = [p.get("phone") or p.get("wa_id") for p in c.get("phones") or [] if isinstance(p, dict)]
+        emails = [e.get("email") for e in c.get("emails") or [] if isinstance(e, dict)]
+        lines.append(f"Contact: {name} " + ", ".join(x for x in phones + emails if x))
+    return "\n".join(lines).strip() or "Contact card (empty)"
 
 
 def _auth() -> dict:

@@ -29,8 +29,8 @@ from app.db import engine
 from app.events import emit, item_changed
 from app.intake import WAITING_STATES, add_media, add_message, find_reporter, finalize, record_fetch, schedule_finalize
 from app.jobs import GiveUp, RetryLater, enqueue, now
-from app.models import KV, Event, FeedLog, Item, Job, LoginEvent, Media, OpsHeartbeat, OpsLog
-from app.services import footage, footage_previews, ftp, mail, previews, storage, whatsapp
+from app.models import KV, Event, FeedLog, Item, Job, LoginEvent, Media, Message, OpsHeartbeat, OpsLog
+from app.services import footage, footage_previews, ftp, mail, missed, previews, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
 from app.stories import release_waiting
 
@@ -308,13 +308,25 @@ def _received(m: dict) -> datetime | None:
 def fetch_mail(db: Session, payload: dict) -> None:
     """The delta cursor always moves on. A message that fails goes on a retry list and is fetched
     again by id on the next poll, so one bad email never holds up the rest of the inbox. After
-    MAIL_MAX_ATTEMPTS it is logged in kv.mail_dead and dropped.
+    MAIL_MAX_ATTEMPTS it is logged in kv.mail_dead and becomes a warning story on the desk (app/services/missed.py).
+    Reads the Inbox and MAIL_EXTRA_FOLDERS; a forgotten delta link restarts that folder's sync (_pull_folder).
     Only mail received at or after mail_fetch_since() is taken; older mail is skipped without a trace."""
     since = mail_fetch_since(db)
-    state = db.get(KV, "mail_delta")
     retry_row = db.get(KV, "mail_retry")
-    retry: dict[str, dict] = dict(retry_row.value) if retry_row else {}
-    messages, delta_link = mail.inbox_delta(state.value["link"] if state else None, since=since)
+    retry = _retry_list(retry_row)
+    messages: list[dict] = []
+    links: dict[str, str] = {}
+    for folder in mail_folders():
+        try:
+            got, links[folder] = _pull_folder(db, folder, since)
+        except Exception as e:
+            if folder == "inbox":
+                raise
+            log.warning("mail folder %s not read this time: %s: %s", folder, type(e).__name__, e)
+            continue
+        messages += got
+    seen: set[str] = set()  # an email moved between folders between two polls comes twice
+    messages = [m for m in messages if not (m["id"] in seen or seen.add(m["id"]))]
     in_delta = {m["id"] for m in messages}
     for message_id, entry in list(retry.items()):  # the cut-off applies to retries too: no fetch, no ingest
         received = _parse_time(entry.get("received"))
@@ -349,14 +361,58 @@ def fetch_mail(db: Session, payload: dict) -> None:
         except Exception as e:
             db.rollback()  # undoes only this message
             log.warning("mail %s failed: %s: %s", m.get("id"), type(e).__name__, e)
-            _mail_failed(db, retry, m["id"], e, received=_received(m))
+            _mail_failed(db, retry, m["id"], e, received=_received(m), about=m)
             continue
         retry.pop(m["id"], None)
         if title:
             new_titles.append(title)
-    db.merge(KV(key="mail_delta", value={"link": delta_link}))
+    for folder, link in links.items():
+        db.merge(KV(key=_delta_key(folder), value={"link": link}))
     db.merge(KV(key="mail_retry", value=retry))
     record_fetch(db, "outlook", new_titles, always=bool(payload.get("manual")))
+
+
+def _retry_list(row: KV | None) -> dict[str, dict]:
+    """A copy of kv.mail_retry, entries too: changing the loaded JSON in place would leave the row looking unchanged,
+    so db.merge() would not save it (attempts never counted up and a bad email was retried for 24 h)."""
+    return {k: dict(v) for k, v in (row.value if row else {}).items()}
+
+
+def mail_folders() -> list[str]:
+    """The Inbox and MAIL_EXTRA_FOLDERS (Junk by default): mail a rule or the spam filter moved is read too."""
+    extra = [f.strip() for f in get_settings().mail_extra_folders.split(",") if f.strip()]
+    return ["inbox", *[f for f in extra if f.lower() != "inbox"]]
+
+
+def _delta_key(folder: str) -> str:
+    return "mail_delta" if folder == "inbox" else f"mail_delta:{folder}"
+
+
+def _pull_folder(db: Session, folder: str, since: datetime) -> tuple[list[dict], str]:
+    """New mail in one folder. When Graph has forgotten the stored delta link (a long outage), the sync starts again
+    from two hours before the last email stored, so nothing in the gap is skipped; emails already stored are skipped
+    by add_message."""
+    state = db.get(KV, _delta_key(folder))
+    link = state.value["link"] if state else None
+
+    def pull(delta_link, start):
+        if folder == "inbox":
+            return mail.inbox_delta(delta_link, since=start)
+        return mail.folder_delta(folder, delta_link, since=start)
+
+    try:
+        return pull(link, since)
+    except mail.SyncExpired as e:
+        last = db.scalar(select(func.max(Message.received_at)).where(Message.source == "outlook"))
+        restart = max(since, last - timedelta(hours=2)) if last else since
+        log.error("mail sync of %s had to start again (%s); reading from %s", folder, e, restart.isoformat())
+        return pull(None, restart)
+
+
+def _inline_photo(a: dict) -> bool:
+    """A photo pasted into the email body (kept), not a logo or icon (left out)."""
+    return ((a.get("contentType") or "").lower().startswith("image/")
+            and (a.get("size") or 0) >= get_settings().mail_inline_min_kb * 1024)
 
 
 def _ingest_mail(db: Session, m: dict) -> str | None:
@@ -381,8 +437,8 @@ def _ingest_mail(db: Session, m: dict) -> str | None:
     if attachments:
         for a in attachments:
             kind = a.get("@odata.type", "")
-            if a.get("isInline"):
-                continue  # signature logos and pasted images
+            if a.get("isInline") and not _inline_photo(a):
+                continue  # signature logos and icons; a pasted photo (MAIL_INLINE_MIN_KB or bigger) is kept
             if kind.endswith("referenceAttachment"):  # OneDrive/SharePoint link, not a file
                 add_media(db, item, source="outlook", state="link_only", message=message,
                           original_name=a.get("name"), received_at=received)
@@ -403,10 +459,14 @@ def _ingest_mail(db: Session, m: dict) -> str | None:
 
 
 def _mail_failed(db: Session, retry: dict[str, dict], message_id: str, error: Exception,
-                 received: datetime | None = None) -> None:
+                 received: datetime | None = None, about: dict | None = None) -> None:
     entry = retry.get(message_id) or {"attempts": 0, "first_failed_at": now().isoformat()}
     if received is not None:
         entry["received"] = received.isoformat()  # so a later cut-off drops it without fetching it again
+    if about:  # what the desk is told if it is given up
+        sender = ((about.get("from") or {}).get("emailAddress") or {})
+        entry["subject"] = (about.get("subject") or "")[:200]
+        entry["from"], entry["name"] = (sender.get("address") or "").lower(), sender.get("name")
     if not mail.is_transient(error):
         entry["attempts"] += 1
     entry["error"] = f"{type(error).__name__}: {error}"[:300]
@@ -415,7 +475,16 @@ def _mail_failed(db: Session, retry: dict[str, dict], message_id: str, error: Ex
         retry[message_id] = entry
         return
     retry.pop(message_id, None)
-    log.error("mail %s dropped after %s attempts: %s", message_id, entry["attempts"], entry["error"])
+    log.error("mail %s could not be stored after %s attempts: %s", message_id, entry["attempts"], entry["error"])
+    try:  # the desk sees it as a warning story instead of it vanishing (owner, 2 Dec 2026)
+        with db.begin_nested():
+            missed.warning_story(db, source="outlook", external_id=message_id, sender_contact=entry.get("from"),
+                                 sender_name=entry.get("name"), received_at=_parse_time(entry.get("received")),
+                                 title=entry.get("subject") or entry.get("from") or "an email",
+                                 text=f"Subject: {entry.get('subject') or '-'}\nFrom: {entry.get('from') or '-'}",
+                                 error=entry["error"])
+    except Exception:
+        log.exception("warning story for mail %s failed; it stays in kv mail_dead", message_id)
     dead = db.get(KV, "mail_dead")
     entries = list(dead.value.get("messages", [])) if dead else []
     entries.append({"id": message_id, **entry, "dropped_at": now().isoformat()})
@@ -515,6 +584,53 @@ def cleanup(db: Session, payload: dict) -> None:
     db.execute(delete(LoginEvent).where(LoginEvent.at < now() - timedelta(days=LOGIN_EVENT_KEEP_DAYS)))
 
 
+def mail_reconcile(db: Session, payload: dict) -> None:
+    """The hourly mailbox check: every email the mailbox holds from the last MAIL_RECONCILE_HOURS (not before
+    MAIL_FETCH_SINCE) that is not stored goes on the retry list, so the next fetch_mail reads it by id. Catches what
+    the delta sync skipped for any reason. Emails already turned into a warning story are left alone."""
+    s = get_settings()
+    end = now() - timedelta(minutes=10)  # the newest ones are the regular poll's
+    start = max(mail_fetch_since(db), end - timedelta(hours=s.mail_reconcile_hours))
+    if start >= end:
+        return
+    found: dict[str, str] = {}
+    for folder in mail_folders():
+        try:
+            found.update(mail.message_ids(folder, start, end))
+        except Exception as e:
+            if folder == "inbox":
+                raise
+            log.warning("mailbox check skipped folder %s: %s: %s", folder, type(e).__name__, e)
+    ids = list(found)
+    stored = set(db.scalars(select(Message.external_id).where(Message.source == "outlook",
+                                                              Message.external_id.in_(ids)))) if ids else set()
+    warned = set(db.scalars(select(Item.conversation_key).where(
+        Item.conversation_key.in_([f"unread:outlook:{i}"[:300] for i in ids])))) if ids else set()
+    retry_row = db.get(KV, "mail_retry")
+    retry = _retry_list(retry_row)
+    missing = [i for i in ids if i not in stored and i not in retry and f"unread:outlook:{i}"[:300] not in warned]
+    for i in missing:
+        retry[i] = {"attempts": 0, "first_failed_at": now().isoformat(), "received": found[i],
+                    "error": "not stored: found by the hourly mailbox check"}
+    db.merge(KV(key="mail_retry", value=retry))
+    db.merge(KV(key="mail_reconcile", value={"at": now().isoformat(), "checked": len(ids), "missing": len(missing)}))
+    if missing:
+        log.error("mailbox check: %s of %s email(s) since %s were not stored; queued to fetch again", len(missing),
+                  len(ids), start.isoformat())
+
+
+def retry_intake_failures(db: Session, payload: dict) -> None:
+    """Every few minutes: WhatsApp messages that failed to store are stored again (a warning story after
+    INTAKE_RETRY_HOURS), and a long WhatsApp silence in the daytime is logged as an error."""
+    from app.api.webhooks import store_one
+
+    done = missed.retry_whatsapp(db, store_one)
+    if done["stored"] or done["warned"]:
+        log.info("kept WhatsApp messages: %s stored now, %s turned into warning stories", done["stored"], done["warned"])
+    if get_settings().whatsapp_app_secret:
+        missed.silence_check(db)
+
+
 def duplicate_check(db: Session, payload: dict) -> None:
     from app.services import duplicates
 
@@ -534,4 +650,6 @@ HANDLERS = {
     "footage_previews": (make_footage_previews, footage_previews_failed),
     "cleanup": (cleanup, None),
     "duplicate_check": (duplicate_check, None),
+    "mail_reconcile": (mail_reconcile, None),
+    "retry_intake_failures": (retry_intake_failures, None),
 }

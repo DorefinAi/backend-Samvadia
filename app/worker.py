@@ -40,6 +40,9 @@ def schedule(no_schedule: bool) -> list[tuple[float, Callable[[], None]]]:
         periodic.append((s.footage_check_seconds, _queue("footage_scan")))
     if s.mail_enabled:
         periodic.append((s.mail_poll_seconds, _queue("fetch_mail")))
+        if s.mail_reconcile_seconds > 0:  # nothing missed: the mailbox against what is stored
+            periodic.append((s.mail_reconcile_seconds, _queue("mail_reconcile")))
+    periodic.append((300, _queue("retry_intake_failures")))  # kept WhatsApp failures, WhatsApp silence alert
     return periodic
 
 
