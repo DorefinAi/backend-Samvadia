@@ -22,7 +22,7 @@ from app.events import emit, item_changed
 from app.jobs import RetryLater, enqueue
 from app.models import Audit, FetchRun, Item, Location, Media, Message, Reporter, ReporterEmail
 from app.services import districts as district_service
-from app.services import footage
+from app.services import duplicates, footage
 from app.services.filenames import kind_of
 from app.services.reporter_slug import folder_slug, parse
 from app.services.slug import IST, STORY_TYPES, SlugError, build_slug
@@ -277,10 +277,12 @@ def slug_for(db: Session, item: Item) -> str:
 
 
 def finalize(db: Session, item: Item) -> None:
-    """Build the slug and queue the FTP upload, or park the item for the desk."""
+    """Build the slug and queue the FTP upload, or park the item for the desk. Either way the story is closed, so
+    the duplicate check runs on it (app/services/duplicates.py)."""
     waiting = db.scalar(select(func.count()).select_from(Media).where(Media.item_id == item.id, Media.state.in_(WAITING_STATES)))
     if waiting:
         raise RetryLater(15, f"{waiting} file(s) still arriving")
+    duplicates.queue(db, item)
     if not item.slug:
         try:
             item.slug = slug_for(db, item)

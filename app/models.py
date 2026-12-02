@@ -614,6 +614,22 @@ class ItemRead(Base):
     marked_unread: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
 
 
+class DuplicateMatch(Base):
+    """A pair of stories the duplicate check found alike (app/services/duplicates.py): item_id was checked, other_id
+    is the story it looks like. score 0..1; level likely | possible; reasons: what matched. The desk decides."""
+    __tablename__ = "duplicate_matches"
+    __table_args__ = (Index("ix_duplicate_matches_other", "other_id"),
+                      CheckConstraint("level IN ('likely', 'possible')", name="duplicate_matches_level_check"),
+                      CheckConstraint("item_id <> other_id", name="duplicate_matches_check"))
+
+    item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), primary_key=True)
+    other_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), primary_key=True)
+    score: Mapped[float] = mapped_column(Double, nullable=False)
+    level: Mapped[str] = mapped_column(Text, nullable=False)
+    reasons: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class KV(Base):
     """Small bits of state, e.g. the Outlook delta link."""
     __tablename__ = "kv"

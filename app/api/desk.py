@@ -23,7 +23,7 @@ from app.models import (
 from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
 from app.serialize import district_out, item_out, reporter_out, story_out
 from app.services import districts as district_service
-from app.services import edits
+from app.services import duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services.slug import SlugError, slug_error
 from app.services.whatsapp import digits
@@ -130,7 +130,9 @@ def list_items(
     by_kind = dict(db.execute(select(Item.kind, func.count()).where(*window).group_by(Item.kind)).all())
     rows = footage_previews.rows_for(db, items) if full else None  # one query for the page's footage previews
     unread = reads.unread_counts(db, caller.user.id, [i.id for i in items])  # one query, the caller's own
-    return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows), "unread_count": unread.get(i.id, 0)}
+    dupes = duplicates.matches_for(db, [i.id for i in items])  # one query: possible duplicates, best first
+    return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows), "unread_count": unread.get(i.id, 0),
+                       "duplicates": dupes.get(i.id, [])}
                       for i in items],
             "next_before": items[-1].received_at.isoformat() if len(items) == limit else None,
             "counts": {**{s: by_state.get(s, 0) for s in REVIEW_STATES}, "all": sum(by_state.values())},
@@ -142,7 +144,8 @@ def get_item(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", (
              db: Session = Depends(get_db)):
     item = _item(db, item_id)
     unread = reads.unread_counts(db, caller.user.id, [item.id]).get(item.id, 0)
-    return {"item": {**item_out(item, full=True, desk=True), "unread_count": unread}}
+    dupes = duplicates.matches_for(db, [item.id]).get(item.id, [])
+    return {"item": {**item_out(item, full=True, desk=True), "unread_count": unread, "duplicates": dupes}}
 
 
 # --- per-person read / unread (app/services/reads.py) ---------------------------------------------------
@@ -242,6 +245,8 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     elif old_folder and item.slug != old_slug:
         enqueue(db, "ftp_rename", {"item_id": str(item.id), "old_folder": old_folder})
 
+    if {"headline", "body"} & fields.keys() and item.intake_state != "collecting":
+        duplicates.queue(db, item, delay=20)  # typing saves often: one check once the desk pauses
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.edit", target_type="item", target_id=str(item.id),
                  before=before, after=_snapshot(item)))

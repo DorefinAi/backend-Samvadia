@@ -515,6 +515,12 @@ def cleanup(db: Session, payload: dict) -> None:
     db.execute(delete(LoginEvent).where(LoginEvent.at < now() - timedelta(days=LOGIN_EVENT_KEEP_DAYS)))
 
 
+def duplicate_check(db: Session, payload: dict) -> None:
+    from app.services import duplicates
+
+    duplicates.run(db, payload["item_id"])
+
+
 HANDLERS = {
     "finalize_item": (finalize_item, None),
     "ftp_upload": (ftp_upload, ftp_upload_failed),
@@ -527,4 +533,5 @@ HANDLERS = {
     "footage_scan": (footage_scan, None),
     "footage_previews": (make_footage_previews, footage_previews_failed),
     "cleanup": (cleanup, None),
+    "duplicate_check": (duplicate_check, None),
 }

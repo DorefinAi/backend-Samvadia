@@ -131,6 +131,13 @@ class Settings(BaseSettings):
     footage_preview_cache_dir: str = ".local/footage-previews"
     footage_preview_cache_mb: int = 2048  # oldest files go first beyond this
 
+    # Duplicate check (app/services/duplicates.py): each closed story against the same reporter's stories of the last
+    # DUPLICATE_WINDOW_HOURS, by the share of words in common (slug line, headline, text). A pair is kept from
+    # DUPLICATE_POSSIBLE up; from DUPLICATE_LIKELY up it is "likely". The desk decides: nothing is rejected by this.
+    duplicate_window_hours: float = 48
+    duplicate_possible: float = 0.85
+    duplicate_likely: float = 0.95
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
