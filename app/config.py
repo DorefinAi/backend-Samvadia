@@ -50,6 +50,11 @@ class Settings(BaseSettings):
     # next message starts a new story in the same chat.
     whatsapp_merge_seconds: int = 240
 
+    # The desk's decisions, comma-separated codes of decision_actions. Owner, 2 Dec 2026: only approve (send to
+    # Octopus) and reject (with a reason); a duplicate is the reject reason "duplicate". The others (hold,
+    # needs_more, duplicate, reopen) are refused with 409 until listed here again.
+    desk_actions: str = "approve,reject"
+
     # Octopus RSS feed: GET /feed/{FEED_SECRET}/feed.xml. Empty secret = feed off.
     feed_secret: str = ""
     octopus_allowed_ips: str = ""  # comma-separated; empty = no IP check (set it in production)
@@ -129,6 +134,10 @@ class Settings(BaseSettings):
     @property
     def reporter_portal_origin_list(self) -> list[str]:
         return [o.strip().rstrip("/").lower() for o in self.reporter_portal_origins.split(",") if o.strip()]
+
+    @property
+    def desk_action_list(self) -> list[str]:
+        return [a.strip() for a in self.desk_actions.split(",") if a.strip()]
 
     @property
     def octopus_ip_list(self) -> list[str]:

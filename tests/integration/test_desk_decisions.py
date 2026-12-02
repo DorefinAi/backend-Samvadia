@@ -7,6 +7,15 @@ import pytest
 from tests.integration.conftest import PASSWORD
 
 NOW = datetime.now(timezone.utc)
+ALL_ACTIONS = "approve,reject,hold,needs_more,duplicate,reopen"
+
+
+@pytest.fixture(autouse=True)
+def all_actions(monkeypatch):
+    """These tests cover every decision; the desk runs with approve and reject only (DESK_ACTIONS, see
+    test_desk_two_actions.py), the others switched on again here."""
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "desk_actions", ALL_ACTIONS)
 
 
 @pytest.fixture
@@ -147,9 +156,10 @@ def test_sent_back_story_waits_for_the_reporter(desk):
     iid = _story()
     r = desk.post(f"/desk/items/{iid}/send-back", json={"note": "Send the bytes"})
     assert r.json()["item"]["review_state"] == "sent_back" and r.json()["item"]["reject_note"] == "Send the bytes"
-    assert desk.post(f"/desk/items/{iid}/approve", json={}).status_code == 409
-    assert desk.post(f"/desk/items/{iid}/reject", json={"reason": "quality"}).status_code == 409
     assert desk.post(f"/desk/items/{iid}/reopen", json={}).json()["item"]["review_state"] == "pending"
+    # still undecided: a sent-back story can be rejected (or approved) without reopening it first
+    desk.post(f"/desk/items/{iid}/send-back", json={"note": "Send the bytes"})
+    assert desk.post(f"/desk/items/{iid}/reject", json={"reason": "quality"}).json()["item"]["review_state"] == "rejected"
 
 
 def test_duplicate_points_at_the_original_and_can_be_reopened(desk):

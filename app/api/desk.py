@@ -333,12 +333,24 @@ def _known(db: Session, model, code: str | None, field: str) -> None:
     raise HTTPException(422, f"{field} must be one of {', '.join(codes)}.")
 
 
+def _switched_on(action: str) -> None:
+    """409 unless DESK_ACTIONS lists the action (owner, 2 Dec 2026: approve and reject only). Checked first, before
+    the endpoint locks or changes anything."""
+    if action not in get_settings().desk_action_list:
+        raise HTTPException(409, f"The {action} action is switched off: the desk approves or rejects.")
+
+
+# Not decided yet: approve and reject take any of these (sent_back: an older desk's send-back, still waiting)
+UNDECIDED = ("pending", "held", "sent_back")
+
+
 def _decide(db: Session, caller: Caller, item: Item, action: str, snapshot: dict, body: DecisionIn | None = None,
             *, reject_reason: str | None = None, approve_reason: str | None = None, importance: int | None = None,
             duplicate_of: uuid.UUID | None = None, story: Story | None = None):
     """Record the decision row and finish the request. snapshot is the item as the desk saw it, taken by the
     endpoint before it changed anything (review_state, reasons, duplicate_of, the story): the label's input must
     not contain the label."""
+    _switched_on(action)
     if not db.scalar(select(DecisionAction.code).where(DecisionAction.code == action, DecisionAction.active)):
         raise HTTPException(409, f"The {action} action is switched off.")
     decision = Decision(
@@ -371,7 +383,8 @@ def meta(caller: Caller = Depends(require("desk.view", ("page.inbox",))), db: Se
         stmt = select(model).where(model.active).order_by(model.sort_order, model.code)
         return [{"code": r.code, "label_en": r.label_en, "label_hi": r.label_hi, **{k: getattr(r, k) for k in extra}}
                 for r in db.scalars(stmt)]
-    return {"actions": rows(DecisionAction, "target"), "reject_reasons": rows(RejectReason, "owner"),
+    on = set(get_settings().desk_action_list)
+    return {"actions": [a for a in rows(DecisionAction, "target") if a["code"] in on], "reject_reasons": rows(RejectReason, "owner"),
             "approve_reasons": rows(ApproveReason), "review_states": list(REVIEW_STATES),
             "story_types": list(STORY_TYPES), "categories": list(CATEGORIES), "priorities": list(PRIORITIES),
             "max_seconds_on_item": MAX_SECONDS_ON_ITEM}
@@ -382,10 +395,11 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
             db: Session = Depends(get_db)):
     """Approve = publish. The story enters the Octopus feed as soon as the item's files are on FTP.
     Optional body: approve_reason, importance 1-5, note, seconds_on_item / opened_at."""
+    _switched_on("approve")
     body = body or ApproveIn()
     _known(db, ApproveReason, body.approve_reason, "approve_reason")
     item = _item(db, item_id, lock=True)
-    _from(item, ("pending", "held"), "approved")
+    _from(item, UNDECIDED, "approved")
     if not item.slug:
         raise HTTPException(409, item.intake_note or "The story has no slug yet.")
     if not item.body.strip():
@@ -400,12 +414,13 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
 @router.post("/items/{item_id}/reject")
 def reject(item_id: uuid.UUID, body: RejectIn, caller: Caller = Depends(require("desk.review")),
            db: Session = Depends(get_db)):
-    """reason: a reject_reasons code; 'other' needs a note saying why."""
+    """reason: a reject_reasons code; 'other' needs a note saying why; 'duplicate' = we already have this story."""
+    _switched_on("reject")
     _known(db, RejectReason, body.reason, "reason")
     if body.reason == "other" and not _note(body):
         raise HTTPException(422, "Reason 'other' needs a note saying why.")
     item = _item(db, item_id, lock=True)
-    _from(item, ("pending", "held"), "rejected")
+    _from(item, UNDECIDED, "rejected")
     snapshot = _snapshot(item)
     item.review_state, item.reject_reason, item.reject_note = "rejected", body.reason, _note(body)
     return _decide(db, caller, item, "reject", snapshot, body, reject_reason=body.reason)
@@ -415,6 +430,7 @@ def reject(item_id: uuid.UUID, body: RejectIn, caller: Caller = Depends(require(
 def hold(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller = Depends(require("desk.review")),
          db: Session = Depends(get_db)):
     """Park a pending story (review_state held). From there: approve, reject, send back, duplicate or reopen."""
+    _switched_on("hold")
     item = _item(db, item_id, lock=True)
     _from(item, ("pending",), "held")
     snapshot = _snapshot(item)
@@ -427,6 +443,7 @@ def send_back(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller
               db: Session = Depends(get_db)):
     """Back to the reporter for more (action needs_more, review_state sent_back). note: what the reporter
     should add; it is kept on the item as reject_note, which the reporter portal shows."""
+    _switched_on("needs_more")
     item = _item(db, item_id, lock=True)
     _from(item, ("pending", "held"), "sent back")
     snapshot = _snapshot(item)
@@ -439,6 +456,7 @@ def duplicate(item_id: uuid.UUID, body: DuplicateIn, caller: Caller = Depends(re
               db: Session = Depends(get_db)):
     """Mark this item a duplicate of another story (review_state duplicate, items.duplicate_of set).
     The target must not itself be a duplicate (409), so there are no chains or A <-> B cycles."""
+    _switched_on("duplicate")
     if body.duplicate_of == item_id:
         raise HTTPException(422, "A story cannot be a duplicate of itself.")
     # Both rows locked, always in id order: two editors marking A -> B and B -> A at once cannot deadlock,
@@ -472,6 +490,7 @@ def reopen(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller = 
            db: Session = Depends(get_db)):
     """Undo a reject, hold, send-back or duplicate: back to pending (left out of training).
     An approved story is already in the feed, so it cannot be reopened: update or kill it instead (409)."""
+    _switched_on("reopen")
     item = _item(db, item_id, lock=True)
     _from(item, ("rejected", "held", "sent_back", "duplicate"), "reopened")
     snapshot = _snapshot(item)
