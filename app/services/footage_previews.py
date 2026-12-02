@@ -6,14 +6,20 @@ One row per FTP file in footage_previews, keyed by the file's identity:
     key = sha1(f"{full FTP path}|{size}|{modified}")[:20]
 
 so two items pointing at the same folder share the work, and a re-check never redoes a file whose path, size and
-modified time did not change. Derived files go to Storage through the same code as WhatsApp/Outlook media
-(previews.make / previews.store) under previews/footage/<key>/thumb.jpg and preview.{jpg,mp4}.
+modified time did not change. Derived files are made with the same code as WhatsApp/Outlook media (previews.make)
+and kept, by FOOTAGE_PREVIEW_STORE:
+  ftp      (default; owner, 2 Dec 2026: not Supabase, and every system that reads the FTP can use them) on the
+           newsroom FTP as FOOTAGE_PREVIEW_DIR/<key>_thumb.jpg and <key>_preview.{jpg,mp4}, the only folder outside
+           FTP_WRITE_ROOT Samvadia writes to; the row's keys are "ftp:<that path>". The API serves them from a local
+           copy (FOOTAGE_PREVIEW_CACHE_DIR), fetched from the FTP on the first view; the maker puts its own output
+           there straight away.
+  storage  Storage, under previews/footage/<key>/thumb.jpg and preview.{jpg,mp4}.
 
     queue()    called where an item's footage is written (footage_scan, the desk's recheck, the by-hand PUT): marks
                the image/video files that need work as pending and queues the footage_previews job
     run()      the job, on the "previews" queue, which runs in its own worker (Render vartmaan-previews) so a
-               transcode never holds up intake: one file at a time, RETR to a temp file (read only: the newsroom FTP
-               is never written), make, store, commit, SSE footage.preview {item_id, done, total, expired}
+               transcode never holds up intake: one file at a time, RETR to a temp file (the reporter's files are
+               only read), make, store, commit, SSE footage.preview {item_id, done, total, expired}
     failed()   the job's on_failure: the item's files still pending are marked failed, so no spinner turns forever
     annotate() the preview fields of footage_out(), from one batched query
     purge()    with purge_previews: clips past preview_expires_at, thumbnails THUMB_KEEP_DAYS after made_at
@@ -36,13 +42,16 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
@@ -275,26 +284,46 @@ class NoConnection(ConnectionError):
 
 
 class _Remote:
-    """The read-only FTP connection, opened for the first download and dropped after a failed one (a transfer cut
-    mid-way leaves the control connection out of step)."""
+    """The FTP connection, opened for the first download and dropped after a failed call (a transfer cut mid-way
+    leaves the control connection out of step). It reads the reporter's files and writes only FOOTAGE_PREVIEW_DIR
+    (ftp.check_writable refuses anything else)."""
 
     def __init__(self):
         self.remote: ftp.Remote | None = None
+        self.made_dir = False
 
-    def retrieve(self, path: str, local: str, max_bytes: int, timeout: float) -> int:
+    def _connected(self) -> ftp.Remote:
         if self.remote is None:
             try:
                 self.remote = ftp.connect()
             except Exception as e:
                 raise NoConnection(f"FTP login failed: {type(e).__name__}: {e}") from e
+        return self.remote
+
+    def retrieve(self, path: str, local: str, max_bytes: int, timeout: float) -> int:
+        remote = self._connected()
         try:
-            return self.remote.retrieve(path, local, max_bytes, timeout)
+            return remote.retrieve(path, local, max_bytes, timeout)
+        except Exception:
+            self.close()
+            raise
+
+    def put(self, local: str, path: str) -> None:
+        size = os.path.getsize(local)  # a local problem, raised before the FTP is touched: this file fails
+        remote = self._connected()
+        try:
+            with ftp.preview_writes():  # the preview folder is writable here only
+                if not self.made_dir:
+                    remote.makedirs(posixpath.dirname(path))
+                    self.made_dir = True
+                ftp.upload_verified(remote, local, path, size)
         except Exception:
             self.close()
             raise
 
     def close(self) -> None:
         remote, self.remote = self.remote, None
+        self.made_dir = False
         if remote is not None:
             try:
                 remote.close()
@@ -373,7 +402,7 @@ def _make_one(row: FootagePreview, f: FootageFile, remote: _Remote, workdir: str
             row.state, row.error = "failed", f"make: {previews.describe(e)}"[:500]
             return
         heartbeat()
-        thumb, preview = previews.store(f"footage/{f.key}", out)  # store failures land in out.errors
+        thumb, preview = _store(f.key, out, remote)  # store failures land in out.errors
         row.width, row.height, row.duration_seconds = out.width, out.height, out.duration_seconds
         row.thumb_key = thumb or row.thumb_key
         if preview:
@@ -390,6 +419,225 @@ def _make_one(row: FootagePreview, f: FootageFile, remote: _Remote, workdir: str
         shutil.rmtree(out_dir, ignore_errors=True)
         if row.state == "failed":
             log.warning("footage preview of %s failed: %s", f.path, row.error)
+
+
+# --- where the made files are kept ---------------------------------------------------------------------------
+
+FTP_PREFIX = "ftp:"
+_CACHE_NAME = re.compile(r"[0-9a-f]{20}_(?:thumb\.jpg|preview\.(?:jpg|mp4))")
+
+
+def on_ftp() -> bool:
+    return get_settings().footage_preview_store == "ftp"
+
+
+def ftp_path(key: str, what: str) -> str:
+    """FOOTAGE_PREVIEW_DIR/<file key>_<what>, what = thumb.jpg / preview.jpg / preview.mp4."""
+    root = ftp.preview_root()
+    if root is None:
+        raise ftp.FtpWriteRefused("FOOTAGE_PREVIEW_DIR is not set: nowhere on the FTP to keep previews")
+    return posixpath.join(root, f"{key}_{what}")
+
+
+def _ftp_put(key: str, what: str, path: str | None, remote: _Remote, errors: list[str]) -> str | None:
+    if not path:
+        return None
+    target = what
+    try:
+        target = ftp_path(key, what)
+        remote.put(path, target)
+    except ftp.FtpWriteRefused as e:  # a PermissionError, so before the network errors: a setup problem, not a blip
+        log.warning("storing %s on the FTP refused: %s", target, e)
+        errors.append(f"store: {e}")
+        return None
+    except Exception as e:
+        if line_down(e):  # the FTP went away: the file stays pending and the job retries
+            raise NoConnection(f"upload of {target} interrupted: {previews.describe(e)}") from e
+        # refused (550, 452 no space, a size mismatch, a local file gone): this file fails, nothing loops for hours
+        log.warning("storing %s on the FTP failed: %s", target, previews.describe(e))
+        errors.append(f"store: {previews.describe(e)}")
+        return None
+    try:  # the API serves this copy until the cache drops it; a failure only means one FTP read later
+        _cache_put(path, posixpath.basename(target))
+    except OSError as e:
+        log.debug("could not cache %s: %s", target, e)
+    return FTP_PREFIX + target
+
+
+def line_down(e: BaseException) -> bool:
+    """The connection to the FTP failed (worth waiting for), as opposed to the FTP refusing this file or a local
+    problem. 452 (no space) is a 4xx reply but not a blip; a disk or permission error on this machine is not the line
+    either (review, 2 Dec 2026)."""
+    if isinstance(e, ftp.FtpWriteRefused):
+        return False
+    if isinstance(e, ftplib.error_temp):
+        return not str(e).startswith("452")
+    line = (ConnectionError, TimeoutError, EOFError, socket.gaierror, ftplib.error_reply, ftplib.error_proto)
+    if isinstance(e, line):
+        return True
+    try:
+        import paramiko
+        return isinstance(e, paramiko.SSHException)
+    except ImportError:
+        return False
+
+
+def _store(key: str, out: "previews.Derived", remote: _Remote) -> tuple[str | None, str | None]:
+    """(thumb key, preview key) of what make() produced, kept where FOOTAGE_PREVIEW_STORE says."""
+    if not on_ftp():
+        return previews.store(f"footage/{key}", out)
+    thumb = _ftp_put(key, "thumb.jpg", out.thumb_path, remote, out.errors)
+    preview = None
+    if out.preview_path:
+        preview = _ftp_put(key, "preview." + out.preview_path.rsplit(".", 1)[-1], out.preview_path, remote,
+                           out.errors)
+    return thumb, preview
+
+
+def _cache_dir() -> Path:
+    return Path(get_settings().footage_preview_cache_dir)
+
+
+def _cache_file(name: str) -> Path:
+    if not _CACHE_NAME.fullmatch(name):
+        raise ValueError(f"not a footage preview file name: {name!r}")
+    return _cache_dir() / name
+
+
+def _cache_put(src: str, name: str) -> None:
+    dest = _cache_file(name)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}")
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)  # a half copy (disk full) never stays behind
+    _prune_cache(keep=dest)
+
+
+def _prune_cache(keep: Path | None = None) -> None:
+    """Oldest files (last served or made) go first once the cache passes FOOTAGE_PREVIEW_CACHE_MB; never `keep`,
+    the file about to be served."""
+    limit = get_settings().footage_preview_cache_mb * 1024 * 1024
+    try:
+        files = [(f.stat(), f) for f in _cache_dir().iterdir() if f.is_file() and _CACHE_NAME.fullmatch(f.name)]
+    except OSError:
+        return
+    total = sum(s.st_size for s, _ in files)
+    for s, f in sorted(files, key=lambda x: x[0].st_mtime):
+        if total <= limit:
+            break
+        if keep is not None and f.name == keep.name:
+            continue
+        try:
+            f.unlink()
+            total -= s.st_size
+        except OSError:
+            pass
+
+
+class NotKept(LookupError):
+    """The file is not on the FTP (any more)."""
+
+
+def local_copy(stored_key: str) -> Path:
+    """A local file for an "ftp:" key: the cached copy, or fetched from the FTP into the cache first.
+    Raises NotKept when the FTP does not have it, NoConnection when the FTP cannot be reached."""
+    path = stored_key[len(FTP_PREFIX):]
+    root = ftp.preview_root()
+    if not stored_key.startswith(FTP_PREFIX) or root is None or posixpath.dirname(path) != root:
+        raise NotKept(stored_key)
+    name = posixpath.basename(path)
+    try:
+        dest = _cache_file(name)
+    except ValueError:
+        raise NotKept(stored_key) from None
+    if _cached(dest):
+        return dest
+    with _fetch_lock(name), _FETCHES:  # one download per file, at most FETCH_PARALLEL at once (review, 2 Dec 2026)
+        if _cached(dest):  # another request fetched it while this one waited
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}")
+        try:
+            remote = ftp.connect()
+        except Exception as e:
+            raise NoConnection(f"FTP login failed: {type(e).__name__}: {e}") from e
+        try:
+            remote.retrieve(path, str(tmp), None, get_settings().footage_download_timeout_seconds)
+            os.replace(tmp, dest)
+        except FileNotFoundError as e:
+            raise NotKept(f"{path}: {e}") from e
+        except ftplib.error_perm as e:
+            if str(e).startswith("550"):  # not there (any more)
+                raise NotKept(f"{path}: {e}") from e
+            raise NoConnection(f"reading {path}: {e}") from e  # 530 / 553...: a setup problem, a 502 not a 404
+        except Exception as e:
+            if line_down(e):
+                raise NoConnection(f"reading {path}: {previews.describe(e)}") from e
+            raise
+        finally:
+            tmp.unlink(missing_ok=True)
+            try:
+                remote.close()
+            except Exception:
+                pass
+    _prune_cache(keep=dest)
+    return dest
+
+
+FETCH_PARALLEL = 3  # FTP downloads the API runs at once for previews not yet on its disk
+_FETCHES = threading.BoundedSemaphore(FETCH_PARALLEL)
+_FETCH_LOCKS: dict[str, threading.Lock] = {}
+_FETCH_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _fetch_lock(name: str) -> Iterator[None]:
+    with _FETCH_LOCKS_GUARD:
+        lock = _FETCH_LOCKS.setdefault(name, threading.Lock())
+    with lock:
+        yield
+    with _FETCH_LOCKS_GUARD:
+        if _FETCH_LOCKS.get(name) is lock and not lock.locked():
+            del _FETCH_LOCKS[name]
+
+
+def _cached(dest: Path) -> bool:
+    if not dest.is_file():
+        return False
+    try:
+        os.utime(dest)  # recently served stays longest
+    except OSError:
+        pass
+    return True
+
+
+def delete_kept(keys: list[str]) -> None:
+    """Remove derived files wherever they are kept: "ftp:" keys from the FTP (a file already gone is fine) and the
+    local copy, the rest from Storage. Raises when the FTP or Storage cannot be reached, so purge tries again."""
+    on_server = [k[len(FTP_PREFIX):] for k in keys if k.startswith(FTP_PREFIX)]
+    storage.delete([k for k in keys if not k.startswith(FTP_PREFIX)])
+    if not on_server:
+        return
+    remote = ftp.connect()
+    try:
+        for path in on_server:
+            try:
+                with ftp.preview_writes():
+                    remote.delete(path)
+            except ftplib.error_perm as e:
+                if not str(e).startswith("550"):
+                    raise
+            except FileNotFoundError:
+                pass
+            try:
+                _cache_file(posixpath.basename(path)).unlink(missing_ok=True)
+            except (ValueError, OSError):
+                pass
+    finally:
+        remote.close()
 
 
 def _emit(db: Session, item_id: uuid.UUID | str, files: list[FootageFile]) -> None:
@@ -511,7 +759,7 @@ def purge(db: Session, at: datetime | None = None) -> int:
                         .order_by(FootagePreview.made_at).limit(PURGE_BATCH)
                         .with_for_update(skip_locked=True)).all()
     keys = [r.preview_key for r in clips] + [r.thumb_key for r in thumbs]
-    storage.delete(keys)  # raises on failure: the keys stay, and the next run tries again
+    delete_kept(keys)  # raises on failure: the keys stay, and the next run tries again
     for r in clips:
         r.preview_key = None
     for r in thumbs:

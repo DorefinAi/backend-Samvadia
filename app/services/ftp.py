@@ -13,10 +13,13 @@ A rename never replaces an existing target (FileExistsError) unless the caller s
 .part -> final step). Listing and reading (retrieve: RETR / SFTP read) work everywhere.
 """
 import base64
+import contextvars
 import ftplib
 import posixpath
 import stat
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
@@ -76,32 +79,67 @@ def write_root() -> str:
     return clean_path(get_settings().ftp_write_root) or "/"
 
 
-def is_writable(path: str, strict: bool = False) -> bool:
-    """True when path is FTP_WRITE_ROOT or inside it (strict: only strictly inside it, for put, rename and
-    delete, so the root itself can never be renamed away or removed). Case-sensitive, after resolving . and ..:
-    on a case-sensitive server /vartamaan_dnd would be another folder."""
-    root, target = write_root(), clean_path(path)
-    if not target.startswith("/"):
-        return False
+def preview_root() -> str | None:
+    """FOOTAGE_PREVIEW_DIR, the folder footage thumbnails and previews are written to; None when unset or not
+    absolute. Never "/": that would open the whole server."""
+    root = clean_path(get_settings().footage_preview_dir)
+    return root if root.startswith("/") and root != "/" else None
+
+
+# FOOTAGE_PREVIEW_DIR is writable only inside `with preview_writes():` (the preview maker and its purge), never for
+# story uploads, renames or anything else: a wrong value must not open other FTP folders to all of Samvadia
+# (review, 2 Dec 2026).
+_previews_allowed: contextvars.ContextVar[bool] = contextvars.ContextVar("ftp_previews_allowed", default=False)
+
+
+@contextmanager
+def preview_writes() -> Iterator[None]:
+    token = _previews_allowed.set(True)
+    try:
+        yield
+    finally:
+        _previews_allowed.reset(token)
+
+
+def write_roots() -> list[str]:
+    roots = [write_root()]
+    if _previews_allowed.get() and preview_root():
+        roots.append(preview_root())
+    return roots
+
+
+def _inside(root: str, target: str, strict: bool) -> bool:
     if target == root:
         return not strict
     return root == "/" or target.startswith(root + "/")
 
 
+def is_writable(path: str, strict: bool = False) -> bool:
+    """True when path is FTP_WRITE_ROOT or FOOTAGE_PREVIEW_DIR, or inside one of them (strict: only strictly inside,
+    for put, rename and delete, so a root itself can never be renamed away or removed). Case-sensitive, after
+    resolving . and ..: on a case-sensitive server /vartamaan_dnd would be another folder."""
+    target = clean_path(path)
+    if not target.startswith("/"):
+        return False
+    return any(_inside(root, target, strict) for root in write_roots())
+
+
 def check_writable(*paths: str, strict: bool = False) -> None:
     for path in paths:
         if not is_writable(path, strict):
-            if clean_path(path) == write_root():
-                raise FtpWriteRefused(f"Refused: {path!r} is FTP_WRITE_ROOT itself; it is never written over, "
+            if clean_path(path) in write_roots():
+                raise FtpWriteRefused(f"Refused: {path!r} is a write root itself; it is never written over, "
                                       "renamed or deleted.")
             raise FtpWriteRefused(f"Refused: {path!r} is outside FTP_WRITE_ROOT {write_root()!r}; "
                                   "Samvadia only reads there.")
 
 
 def _above_root(path: str) -> bool:
-    """A parent of the write root: it must already exist, and we never create it."""
-    root = write_root()
-    return root != "/" and root.startswith(clean_path(path).rstrip("/") + "/")
+    """A parent of a write root (and not inside another one): it must already exist, and we never create it."""
+    target = clean_path(path)
+    if any(_inside(root, target, False) for root in write_roots()):
+        return False
+    return any(root != "/" and root.startswith(target.rstrip("/") + "/") for root in write_roots())
 
 
 def _mlsd_time(value: str | None) -> datetime | None:

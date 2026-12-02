@@ -10,7 +10,9 @@ The reporter's own footage on the newsroom FTP (app/services/footage_previews.py
 
 Session cookie, same check as GET /desk/items/{id}, so a plain <img>/<video> tag works. 404 when the file was never
 made or has passed its keep time. Local storage is served from disk (Starlette's FileResponse answers Range itself);
-Supabase is a 302 to a short-lived signed link, and Supabase answers the Range requests.
+Supabase is a 302 to a short-lived signed link, and Supabase answers the Range requests. Footage previews kept on the
+FTP ("ftp:" keys) are served from the API's local copy, fetched from the FTP on the first view (502 while the FTP
+cannot be reached).
 """
 import logging
 import uuid
@@ -46,6 +48,15 @@ def _media(db: Session, media_id: uuid.UUID) -> Media:
 
 
 def _serve(key: str, content_type: str, cache: str, link_seconds: int):
+    if key.startswith(footage_previews.FTP_PREFIX):
+        try:
+            path = footage_previews.local_copy(key)
+        except footage_previews.NotKept:
+            raise HTTPException(404, "Not found.") from None
+        except footage_previews.NoConnection as e:
+            log.warning("serving %s: %s", key, e)
+            raise HTTPException(502, "The FTP did not answer. Try again.") from None
+        return FileResponse(path, media_type=content_type, headers={"Cache-Control": cache})
     if storage.is_local():
         try:
             path = storage.local_path(key)
@@ -102,7 +113,9 @@ def footage_thumb(item_id: uuid.UUID, key: str, caller: Caller = Depends(_desk_v
     row = _footage_row(db, item_id, key)
     if not row.thumb_key:
         raise HTTPException(404, "No thumbnail for this file.")
-    return _serve(row.thumb_key, "image/jpeg", THUMB_CACHE, THUMB_LINK_SECONDS)
+    stored = row.thumb_key
+    db.close()  # the FTP may take seconds: never hold a database connection meanwhile (review, 2 Dec 2026)
+    return _serve(stored, "image/jpeg", THUMB_CACHE, THUMB_LINK_SECONDS)
 
 
 @footage_router.get("/{item_id}/footage/{key}/preview")
@@ -111,4 +124,6 @@ def footage_preview(item_id: uuid.UUID, key: str, caller: Caller = Depends(_desk
     row = _footage_row(db, item_id, key)
     if not footage_previews.preview_live(row):
         raise HTTPException(404, "No preview for this file, or it has expired.")
-    return _serve(row.preview_key, preview_content_type(row.preview_key), PREVIEW_CACHE, PREVIEW_LINK_SECONDS)
+    stored = row.preview_key
+    db.close()  # as footage_thumb: no database connection held while the FTP answers
+    return _serve(stored, preview_content_type(stored), PREVIEW_CACHE, PREVIEW_LINK_SECONDS)

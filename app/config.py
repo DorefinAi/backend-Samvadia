@@ -121,6 +121,15 @@ class Settings(BaseSettings):
     footage_preview_job_seconds: int = 600  # one job run stops after this and continues as a new run
     footage_download_timeout_seconds: int = 900  # one file's whole download (the socket timeout is per read)
     footage_preview_retry_hours: float = 6  # FTP unreachable: retry every 5 min this long, then mark failed
+    # Where footage thumbnails and previews are kept: "ftp" (owner, 2 Dec 2026: on the newsroom FTP, in
+    # FOOTAGE_PREVIEW_DIR, so every system that reads the FTP can use them; never Supabase) or "storage" (Storage).
+    footage_preview_store: str = "ftp"
+    # Where the preview maker writes <key>_thumb.jpg and <key>_preview.{jpg,mp4}; writable only for the preview code
+    # (ftp.preview_writes), never for story uploads (it is inside FTP_WRITE_ROOT in production). Empty: none made.
+    footage_preview_dir: str = "/Vartamaan_DND/_previews"
+    # The API's local copy of what it served from the FTP, so a clip is fetched from the FTP once, not per view.
+    footage_preview_cache_dir: str = ".local/footage-previews"
+    footage_preview_cache_mb: int = 2048  # oldest files go first beyond this
 
     @property
     def cors_origin_list(self) -> list[str]:

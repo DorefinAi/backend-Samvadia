@@ -73,6 +73,9 @@ def local_storage(tmp_path, monkeypatch):
     from app.config import get_settings
     monkeypatch.setattr(get_settings(), "storage_backend", "local")
     monkeypatch.setattr(get_settings(), "local_storage_dir", str(tmp_path / "storage"))
+    # these tests keep previews in Storage, so the fake FTP stays read-only; test_footage_previews_ftp.py covers
+    # FOOTAGE_PREVIEW_STORE=ftp (the default)
+    monkeypatch.setattr(get_settings(), "footage_preview_store", "storage")
     return tmp_path / "storage"
 
 
