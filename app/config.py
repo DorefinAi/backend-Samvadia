@@ -37,6 +37,12 @@ class Settings(BaseSettings):
     ftp_base_dir: str = "/Vartamaan_DND"
     ftp_write_root: str = "/Vartamaan_DND"
     ftp_passive: bool = True
+    # When story files go to FTP_BASE_DIR/<slug>: "close" (as soon as the story closes, before the desk decides) or
+    # "approve" (only once the desk approves; until then the story waits in intake state "ready").
+    ftp_upload_on: str = "close"
+    # Testing: story uploads and folder renames go to this local folder instead of the FTP, laid out as on the FTP
+    # (FTP_UPLOAD_DIR/Vartamaan_DND/<slug>/...). The newsroom FTP is still read for footage. Empty = the FTP.
+    ftp_upload_dir: str = ""
     sftp_host_key: str = ""
     sftp_allow_any_host_key: bool = False
 
@@ -178,6 +184,14 @@ class Settings(BaseSettings):
     @property
     def reporter_portal_origin_list(self) -> list[str]:
         return [o.strip().rstrip("/").lower() for o in self.reporter_portal_origins.split(",") if o.strip()]
+
+    @field_validator("ftp_upload_on")
+    @classmethod
+    def _upload_on_is_known(cls, value: str) -> str:
+        value = (value or "close").strip().lower()
+        if value not in ("close", "approve"):
+            raise ValueError(f"FTP_UPLOAD_ON {value!r}: use close or approve")
+        return value
 
     @field_validator("feed_since")
     @classmethod

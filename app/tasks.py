@@ -57,10 +57,15 @@ def finalize_item(db: Session, payload: dict) -> None:
 # --- FTP --------------------------------------------------------------------------------------
 
 def ftp_upload(db: Session, payload: dict) -> None:
+    with ftp.story_writes():  # FTP_UPLOAD_DIR (testing): to that local folder instead of the FTP
+        _ftp_upload(db, payload)
+
+
+def _ftp_upload(db: Session, payload: dict) -> None:
     item = _item(db, payload)
     if item is None or not item.slug:
         return
-    if not get_settings().ftp_host:  # not set up yet: wait, and upload once FTP_HOST is set and the worker restarted
+    if not get_settings().ftp_host and not get_settings().ftp_upload_dir:  # not set up yet: wait for FTP_HOST
         raise RetryLater(300, "FTP_HOST is not set")
     if not item.ftp_folder:
         item.ftp_folder = ftp.folder_for(item.slug)  # one slug, one folder: a slug sent again joins it
@@ -73,7 +78,7 @@ def ftp_upload(db: Session, payload: dict) -> None:
         files = db.scalars(select(Media).where(Media.item_id == item.id, Media.state == "in_storage")
                            .order_by(Media.received_at, Media.created_at)).all()
         workdir = tempfile.mkdtemp(prefix="vai-")
-        remote = ftp.connect()
+        remote = ftp.connect_upload()
         try:
             remote.makedirs(item.ftp_folder)
             taken = set(remote.listdir(item.ftp_folder))
@@ -153,6 +158,11 @@ def ftp_upload_failed(db: Session, payload: dict, error: str) -> None:
 
 
 def ftp_rename(db: Session, payload: dict) -> None:
+    with ftp.story_writes():
+        _ftp_rename(db, payload)
+
+
+def _ftp_rename(db: Session, payload: dict) -> None:
     item = _item(db, payload)
     old = payload["old_folder"]
     if item is None or not item.slug or item.ftp_folder != old:
@@ -160,13 +170,13 @@ def ftp_rename(db: Session, payload: dict) -> None:
     new = ftp.folder_for(item.slug)
     if new.lower() == old.lower():
         return  # only the letter case changed: the newsroom FTP (Windows) sees the same folder, so keep it
-    if not get_settings().ftp_host:
+    if not get_settings().ftp_host and not get_settings().ftp_upload_dir:
         raise RetryLater(300, "FTP_HOST is not set")
     with _folder_lock(old, new):
         media_rows = db.scalars(select(Media).where(Media.item_id == item.id, Media.ftp_path.isnot(None))).all()
         shared = db.scalar(select(Item.id).where(func.lower(Item.ftp_folder) == old.lower(), Item.id != item.id)
                            .limit(1)) is not None
-        remote = ftp.connect()
+        remote = ftp.connect_upload()
         try:
             if not shared and remote.exists(old) and not remote.exists(new):
                 remote.rename(old, new)

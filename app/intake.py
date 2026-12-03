@@ -101,7 +101,7 @@ def add_message(db: Session, *, source: str, external_id: str, sender_contact: s
         if not item.headline:
             item.headline = (subject or first_line(text))[:HEADLINE_MAX]
         item.last_message_at = max(item.last_message_at, received_at)
-        if item.intake_state in ("on_ftp", "ftp_failed"):
+        if item.intake_state in ("ready", "on_ftp", "ftp_failed"):
             item.intake_state = "collecting"  # a reply with more files: upload the new ones too
         if item.review_state == "sent_back":  # still, under the lock taken above
             _reply_reopens(db, item)
@@ -323,6 +323,16 @@ def finalize(db: Session, item: Item) -> None:
             item_changed(db, item)
             log.info("item %s needs the desk: %s", item.id, e, extra={"item_id": str(item.id)})
             return
+    if get_settings().ftp_upload_on == "approve" and item.review_state != "approved":
+        # The files stay here until the desk approves; approve() queues the upload (FTP_UPLOAD_ON=approve)
+        item.intake_state, item.intake_note = "ready", None
+        item_changed(db, item)
+        return
+    start_upload(db, item)
+
+
+def start_upload(db: Session, item: Item) -> None:
+    """Queue the FTP upload of a story whose slug is built."""
     item.intake_state, item.intake_note = "uploading", None
     log.info("slug %s: files going to FTP", item.slug, extra={"slug": item.slug, "item_id": str(item.id)})
     enqueue(db, "ftp_upload", {"item_id": str(item.id)}, dedupe_key=f"ftp_upload:{item.id}")

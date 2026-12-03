@@ -1,0 +1,129 @@
+"""FTP_UPLOAD_ON=approve (files go to the FTP only once the desk approves; until then the story waits in "ready"),
+FTP_UPLOAD_DIR (testing: story uploads go to a local folder laid out as the FTP). Real API, migrations and Postgres; no FTP is touched."""
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from tests.integration.test_desk_decisions import desk  # noqa: F401  (a fixture)
+
+NOW = datetime.now(timezone.utc)
+SLUG = "031226_JPR_CHOMU_BUS_HADSA_AV_RAM"
+
+
+@pytest.fixture
+def local_ftp(tmp_path, monkeypatch):
+    """The live-test setup: the FTP itself is read only; story uploads go to a local folder, after Approve."""
+    from app.config import get_settings
+    s = get_settings()
+    monkeypatch.setattr(s, "ftp_upload_on", "approve")
+    monkeypatch.setattr(s, "ftp_upload_dir", str(tmp_path / "SamvadiaFTP"))
+    monkeypatch.setattr(s, "ftp_write_root", "/__samvadia_preview_reads_only__")
+    monkeypatch.setattr(s, "ftp_host", "")
+    return tmp_path / "SamvadiaFTP"
+
+
+def _closed_story(slug=SLUG):
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.intake import finalize
+    from app.models import Item
+
+    with session_scope() as db:
+        item = Item(org_id=get_settings().org_id, source="whatsapp", headline="चौमूं बस हादसा", body="तीन घायल",
+                    reporter_slug=slug, intake_state="collecting", review_state="pending", kind="story",
+                    conversation_key=str(uuid.uuid4()), received_at=NOW - timedelta(minutes=10),
+                    last_message_at=NOW - timedelta(minutes=10))
+        db.add(item)
+        db.flush()
+        finalize(db, item)
+        return str(item.id)
+
+
+def _state(item_id):
+    from app.db import session_scope
+    from app.models import Item
+    with session_scope() as db:
+        item = db.get(Item, uuid.UUID(item_id))
+        return item.intake_state, item.slug, item.ftp_folder
+
+
+def _upload_jobs():
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models import Job
+    with session_scope() as db:
+        return db.scalars(select(Job.status).where(Job.type == "ftp_upload")).all()
+
+
+def _run(queue="media"):
+    from app.jobs import run_one
+    while run_one([queue]):
+        pass
+
+
+def test_a_closed_story_waits_and_approve_sends_it_to_the_local_folder(local_ftp, desk):  # noqa: F811
+    item_id = _closed_story()
+    assert _state(item_id)[0] == "ready" and _upload_jobs() == []  # nothing written before the desk decides
+
+    r = desk.post(f"/desk/items/{item_id}/approve", json={})
+    assert r.status_code == 200, r.text
+    assert r.json()["story"]["state"] == "waiting"  # in the feed once the files have landed
+    assert _state(item_id)[0] == "uploading"
+    _run()
+    state, slug, folder = _state(item_id)
+    assert state == "on_ftp" and folder == f"/Vartamaan_DND/{slug}"
+    assert (local_ftp / "Vartamaan_DND" / slug).is_dir()  # D:\SamvadiaFTP\Vartamaan_DND\<slug>
+    stories = desk.get(f"/desk/items/{item_id}").json()["item"]
+    assert stories["review_state"] == "approved"
+
+
+def test_a_rejected_story_never_leaves_this_machine(local_ftp, desk):  # noqa: F811
+    item_id = _closed_story()
+    assert desk.post(f"/desk/items/{item_id}/reject", json={"reason": "quality"}).status_code == 200
+    _run()
+    assert _state(item_id)[0] == "ready" and _upload_jobs() == []
+    assert not (local_ftp / "Vartamaan_DND").exists()
+
+
+def test_close_mode_uploads_at_once_as_before(monkeypatch):
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "ftp_upload_on", "close")
+    item_id = _closed_story()
+    assert _state(item_id)[0] == "uploading" and _upload_jobs() == ["pending"]
+
+
+def test_the_upload_folder_is_writable_only_for_story_uploads(local_ftp):
+    from app.services import ftp
+
+    assert not ftp.is_writable("/Vartamaan_DND/X/a.mp4", strict=True)  # outside the upload jobs: read only
+    with ftp.story_writes():
+        assert ftp.is_writable("/Vartamaan_DND/X/a.mp4", strict=True)
+        assert not ftp.is_writable("/Jaipur/X/a.mp4", strict=True)
+        remote = ftp.connect_upload()
+        assert isinstance(remote, ftp.LocalDirRemote)
+        with pytest.raises(ftp.FtpWriteRefused):
+            remote.put(__file__, "/Jaipur/x.py")
+        # ".." cannot climb out: the path is normalised first and stays inside the upload folder
+        assert remote._local("/Vartamaan_DND/../../outside.txt") == (local_ftp / "outside.txt").resolve()
+
+
+def test_upload_on_must_be_close_or_approve():
+    from pydantic import ValidationError
+
+    from app.config import Settings
+    with pytest.raises(ValidationError, match="FTP_UPLOAD_ON"):
+        Settings(ftp_upload_on="later")
+
+
+def test_approving_a_story_whose_upload_failed_tries_again(local_ftp, desk):  # noqa: F811
+    from app.db import session_scope
+    from app.models import Item
+
+    item_id = _closed_story()
+    with session_scope() as db:  # closed while uploads were refused (the live test before 3 Dec)
+        db.get(Item, uuid.UUID(item_id)).intake_state = "ftp_failed"
+    assert desk.post(f"/desk/items/{item_id}/approve", json={}).status_code == 200
+    _run()
+    assert _state(item_id)[0] == "on_ftp"

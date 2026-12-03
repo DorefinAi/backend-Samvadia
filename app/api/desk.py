@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import get_db
 from app.events import item_changed
-from app.intake import reporter_copy, reporter_linked, same_slug_ci, schedule_finalize, slug_for
+from app.intake import reporter_copy, reporter_linked, same_slug_ci, schedule_finalize, slug_for, start_upload
 from app.jobs import enqueue, now
 from app.api.reporter import clean_tags
 from app.models import (
@@ -413,6 +413,10 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
     snapshot = _snapshot(item)
     item.review_state, item.reject_reason, item.reject_note, item.duplicate_of = "approved", None, None, None
     story = create_story(db, item, caller.user, "original")
+    # FTP_UPLOAD_ON=approve: the files go now, and the story follows once they land. A story whose earlier upload failed
+    # is tried again too, so an approved story never waits on a failure nobody retried.
+    if item.intake_state in ("ready", "ftp_failed"):
+        start_upload(db, item)
     return _decide(db, caller, item, "approve", snapshot, body, approve_reason=body.approve_reason,
                    importance=body.importance, story=story)
 

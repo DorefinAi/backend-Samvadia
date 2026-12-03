@@ -15,6 +15,8 @@ A rename never replaces an existing target (FileExistsError) unless the caller s
 import base64
 import contextvars
 import ftplib
+import os
+import shutil
 import posixpath
 import stat
 import time
@@ -22,6 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Protocol
 
 from app.config import Settings, get_settings
@@ -101,10 +104,29 @@ def preview_writes() -> Iterator[None]:
         _previews_allowed.reset(token)
 
 
+# Story uploads and folder renames run inside `with story_writes():`. With FTP_UPLOAD_DIR set (testing) they go to that
+# local folder (connect_upload), and FTP_BASE_DIR is writable there, only there and only inside the block.
+_local_story_writes: contextvars.ContextVar[bool] = contextvars.ContextVar("ftp_local_story_writes", default=False)
+
+
+@contextmanager
+def story_writes() -> Iterator[None]:
+    if not get_settings().ftp_upload_dir:
+        yield
+        return
+    token = _local_story_writes.set(True)
+    try:
+        yield
+    finally:
+        _local_story_writes.reset(token)
+
+
 def write_roots() -> list[str]:
     roots = [write_root()]
     if _previews_allowed.get() and preview_root():
         roots.append(preview_root())
+    if _local_story_writes.get():
+        roots.append(clean_path(get_settings().ftp_base_dir) or "/")
     return roots
 
 
@@ -348,6 +370,83 @@ class SftpRemote:
     def close(self) -> None:
         self.sftp.close()
         self.ssh.close()
+
+
+class LocalDirRemote:
+    """The Remote calls on a local folder laid out as the FTP (FTP_UPLOAD_DIR, testing): /Vartamaan_DND/SLUG/a.mp4 is
+    <root>/Vartamaan_DND/SLUG/a.mp4. The same write rules apply, and no path can leave the root."""
+
+    def __init__(self, root: str):
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _local(self, path: str) -> Path:
+        clean = clean_path(path)
+        if not clean.startswith("/"):
+            raise FtpWriteRefused(f"Refused: {path!r} is not an absolute path.")
+        full = (self.root / clean.lstrip("/")).resolve()
+        if full != self.root and self.root not in full.parents:
+            raise FtpWriteRefused(f"Refused: {path!r} leaves the upload folder.")
+        return full
+
+    def exists(self, path: str) -> bool:
+        return self._local(path).exists()
+
+    def makedirs(self, path: str) -> None:
+        check_writable(path)
+        self._local(path).mkdir(parents=True, exist_ok=True)
+
+    def listdir(self, path: str) -> list[str]:
+        folder = self._local(path)
+        return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+    def scan(self, path: str) -> list[Entry]:
+        folder = self._local(path)
+        if not folder.is_dir():
+            return []
+        out = []
+        for p in sorted(folder.iterdir()):
+            st = p.stat()
+            out.append(Entry(p.name, p.is_dir(), 0 if p.is_dir() else st.st_size,
+                             datetime.fromtimestamp(st.st_mtime, timezone.utc)))
+        return out
+
+    def put(self, local_path: str, remote_path: str) -> None:
+        check_writable(remote_path, strict=True)
+        target = self._local(remote_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local_path, target)
+
+    def size(self, path: str) -> int | None:
+        target = self._local(path)
+        return target.stat().st_size if target.is_file() else None
+
+    def rename(self, src: str, dst: str, replace: bool = False) -> None:
+        check_writable(src, dst, strict=True)
+        source, target = self._local(src), self._local(dst)
+        if target.exists() and not replace and target != source:
+            raise FileExistsError(dst)
+        os.replace(source, target)
+
+    def delete(self, path: str) -> None:
+        check_writable(path, strict=True)
+        self._local(path).unlink()
+
+    def retrieve(self, path: str, local_path: str, max_bytes: int | None = None, timeout: float | None = None) -> int:
+        with open(self._local(path), "rb") as src, open(local_path, "wb") as f:
+            write = _limited_writer(f, max_bytes, timeout)
+            while chunk := src.read(1024 * 1024):
+                write(chunk)
+            return f.tell()
+
+    def close(self) -> None:
+        pass
+
+
+def connect_upload() -> Remote:
+    """Where story files are written: the local FTP_UPLOAD_DIR when set (testing), else the FTP."""
+    folder = get_settings().ftp_upload_dir.strip()
+    return LocalDirRemote(folder) if folder else connect()
 
 
 def connect() -> Remote:

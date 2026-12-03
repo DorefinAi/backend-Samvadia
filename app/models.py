@@ -30,7 +30,8 @@ STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "B
 # collecting: messages/files still arriving · needs_desk: slug cannot be built (unknown sender,
 # no usable subject); intake_note says why · uploading: slug built, files going to FTP
 # on_ftp: done · ftp_failed: retries used up
-INTAKE_STATES = ("collecting", "needs_desk", "uploading", "on_ftp", "ftp_failed")
+# ready: slug built, files kept here until the desk approves (FTP_UPLOAD_ON=approve)
+INTAKE_STATES = ("collecting", "needs_desk", "ready", "uploading", "on_ftp", "ftp_failed")
 # held: parked by the desk · sent_back: back to the reporter for more · duplicate: items.duplicate_of says of what
 REVIEW_STATES = ("pending", "approved", "rejected", "held", "sent_back", "duplicate")
 MEDIA_STATES = ("awaiting_upload", "downloading", "in_storage", "on_ftp", "failed", "skipped", "link_only")
