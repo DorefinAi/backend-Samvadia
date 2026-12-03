@@ -99,13 +99,13 @@ def test_the_upload_folder_is_writable_only_for_story_uploads(local_ftp):
     from app.services import ftp
 
     assert not ftp.is_writable("/Vartamaan_DND/X/a.mp4", strict=True)  # outside the upload jobs: read only
-    with ftp.story_writes():
+    with ftp.story_writes():  # the local test folder is laid out as the FTP: district folders too, inside it only
         assert ftp.is_writable("/Vartamaan_DND/X/a.mp4", strict=True)
-        assert not ftp.is_writable("/Jaipur/X/a.mp4", strict=True)
+        assert ftp.is_writable("/Jaipur/X/a.mp4", strict=True)
         remote = ftp.connect_upload()
         assert isinstance(remote, ftp.LocalDirRemote)
-        with pytest.raises(ftp.FtpWriteRefused):
-            remote.put(__file__, "/Jaipur/x.py")
+        remote.put(__file__, "/Jaipur/DEC/031226/S/x.py")
+        assert (local_ftp / "Jaipur" / "DEC" / "031226" / "S" / "x.py").is_file()
         # ".." cannot climb out: the path is normalised first and stays inside the upload folder
         assert remote._local("/Vartamaan_DND/../../outside.txt") == (local_ftp / "outside.txt").resolve()
 
@@ -157,3 +157,61 @@ def test_approving_a_story_whose_upload_failed_tries_again(local_ftp, desk):  # 
     assert desk.post(f"/desk/items/{item_id}/approve", json={}).status_code == 200
     _run()
     assert _state(item_id)[0] == "on_ftp"
+
+
+class _NewsroomFtp:
+    """The newsroom FTP, read only: Jaipur's December day folders."""
+    def scan(self, path):
+        from app.services import ftp as f
+        tree = {"/Jaipur": ["DEC"], "/Jaipur/DEC": ["021226", "031226"]}
+        return [f.Entry(n, True) for n in tree.get(f.clean_path(path), [])]
+
+    def close(self):
+        pass
+
+
+def _jaipur_story(monkeypatch, footage_status="not_checked", footage_path=None):
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.models import Item
+    from app.services import footage, ftp
+
+    monkeypatch.setattr(get_settings(), "ftp_host", "newsroom")  # the newsroom FTP is read for the folders
+    monkeypatch.setattr(ftp, "connect", lambda: _NewsroomFtp())
+    monkeypatch.setattr(footage, "compute", lambda lister, item: None)  # one more look finds nothing
+    item_id = _closed_story(slug="031226_JPR_CHOMU_TEST_AV_RAM")
+    with session_scope() as db:
+        item = db.get(Item, uuid.UUID(item_id))
+        item.district_code, item.footage_status, item.footage_path = "JPR", footage_status, footage_path
+        item.parsed = {"date": "2026-12-03"}
+    return item_id
+
+
+def test_no_footage_on_the_ftp_saves_in_the_districts_day_folder(local_ftp, desk, monkeypatch):  # noqa: F811
+    item_id = _jaipur_story(monkeypatch)
+    assert desk.post(f"/desk/items/{item_id}/approve", json={}).status_code == 200
+    _run()
+    state, slug, folder = _state(item_id)
+    assert state == "on_ftp" and folder == f"/Jaipur/DEC/031226/{slug}"
+    assert (local_ftp / "Jaipur" / "DEC" / "031226" / slug).is_dir()  # D:\SamvadiaFTP\Jaipur\DEC\031226\<slug>
+    assert not (local_ftp / "Vartamaan_DND").exists()
+    feed = _feed_text()
+    assert f"FTP: /Jaipur/DEC/031226/{slug}/" in feed
+
+
+def test_footage_on_the_ftp_saves_nothing_and_goes_straight_to_the_feed(local_ftp, desk, monkeypatch):  # noqa: F811
+    item_id = _jaipur_story(monkeypatch, "found", "/Jaipur/DEC/031226/031226_JPR_CHOMU_TEST_AV_RAM")
+    r = desk.post(f"/desk/items/{item_id}/approve", json={})
+    assert r.status_code == 200
+    _run()
+    state, _, folder = _state(item_id)
+    assert state == "on_ftp" and folder is None  # nothing written by Samvadia
+    assert not local_ftp.exists() or not any(local_ftp.rglob("*031226_JPR_CHOMU*"))
+    assert "FTP: /Jaipur/DEC/031226/031226_JPR_CHOMU_TEST_AV_RAM/" in _feed_text()  # the reporter's own folder
+
+
+def _feed_text():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    return TestClient(app).get("/feed/feed-secret/feed.xml").text

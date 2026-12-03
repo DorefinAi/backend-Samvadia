@@ -32,6 +32,7 @@ from app.jobs import GiveUp, RetryLater, enqueue, now
 from app.models import KV, Event, FeedLog, Item, Job, LoginEvent, Media, Message, OpsHeartbeat, OpsLog
 from app.services import footage, footage_previews, ftp, mail, missed, previews, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
+from app.services.slug import IST
 from app.stories import release_waiting
 
 log = logging.getLogger("tasks")
@@ -68,7 +69,11 @@ def _ftp_upload(db: Session, payload: dict) -> None:
     if not get_settings().ftp_host and not get_settings().ftp_upload_dir:  # not set up yet: wait for FTP_HOST
         raise RetryLater(300, "FTP_HOST is not set")
     if not item.ftp_folder:
-        item.ftp_folder = ftp.folder_for(item.slug)  # one slug, one folder: a slug sent again joins it
+        if get_settings().ftp_upload_on == "approve":
+            if not _where_to_save(db, item):
+                return  # the reporter's footage is on the FTP: nothing saved, the story is in the feed
+        else:
+            item.ftp_folder = ftp.folder_for(item.slug)  # one slug, one folder: a slug sent again joins it
         db.commit()
     folder = item.ftp_folder
     with _folder_lock(folder):  # other stories with this slug may be writing to the same folder
@@ -157,6 +162,53 @@ def ftp_upload_failed(db: Session, payload: dict, error: str) -> None:
                   extra={"slug": item.slug, "item_id": str(item.id)})
 
 
+def _story_day(item: Item):
+    """The day a story is filed under: the date in its slug, else the day it came in (IST)."""
+    parsed = (item.parsed or {}).get("date")
+    if parsed:
+        try:
+            return datetime.fromisoformat(parsed).date()
+        except ValueError:
+            pass
+    return item.received_at.astimezone(IST).date()
+
+
+def _where_to_save(db: Session, item: Item) -> bool:
+    """At approve (FTP_UPLOAD_ON=approve), owner's rule of 3 Dec 2026. The reporter's own footage on the FTP (found by
+    the search, picked by hand, or found by one more look now): save nothing, the story enters the feed with its FTP
+    line on that folder; returns False. Otherwise set item.ftp_folder to the district's folder for the story's day, in
+    the district's own naming (save_place), or Vartamaan_DND/<slug> when the district is unknown; returns True."""
+    from app.services import save_place
+
+    lister = None
+    if get_settings().ftp_host:
+        try:
+            lister = footage.Lister(ftp.connect(), ttl=0)
+        except Exception as e:
+            raise RetryLater(300, f"FTP not reachable to look for the footage: {type(e).__name__}: {e}") from e
+    try:
+        if lister is not None and item.footage_status not in ("found", "manual") and footage.eligible(item):
+            footage.apply(item, footage.compute(lister, item), now())  # one more look before saving anything
+        if item.footage_status in ("found", "manual") and item.footage_path:
+            item.intake_state, item.intake_note = "on_ftp", None
+            log.info("slug %s: the reporter's footage is on the FTP (%s); nothing saved", item.slug, item.footage_path,
+                     extra={"slug": item.slug, "item_id": str(item.id)})
+            release_waiting(db, item)
+            item_changed(db, item)
+            return False
+        district = item.district.ftp_folder if item.district is not None and lister is not None else None
+        words = " ".join(x for x in (item.reporter_slug, item.slug, (item.parsed or {}).get("city_token")) if x)
+        spot = save_place.place(lister, district, _story_day(item), item.slug, slug_words=words,
+                                fallback_root=get_settings().ftp_base_dir)
+        item.ftp_folder = spot.folder
+        log.info("slug %s: saving in %s (%s)", item.slug, spot.folder, spot.how,
+                 extra={"slug": item.slug, "item_id": str(item.id)})
+        return True
+    finally:
+        if lister is not None:
+            lister.remote.close()
+
+
 def ftp_rename(db: Session, payload: dict) -> None:
     with ftp.story_writes():
         _ftp_rename(db, payload)
@@ -167,7 +219,9 @@ def _ftp_rename(db: Session, payload: dict) -> None:
     old = payload["old_folder"]
     if item is None or not item.slug or item.ftp_folder != old:
         return
-    new = ftp.folder_for(item.slug)
+    # The story's folder keeps its place (a district day folder, or FTP_BASE_DIR); only its own name changes
+    new = posixpath.join(posixpath.dirname(old), item.slug)
+    ftp.check_writable(new)
     if new.lower() == old.lower():
         return  # only the letter case changed: the newsroom FTP (Windows) sees the same folder, so keep it
     if not get_settings().ftp_host and not get_settings().ftp_upload_dir:

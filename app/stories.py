@@ -50,15 +50,19 @@ def latest_story(db: Session, item: Item) -> Story | None:
     return db.scalar(select(Story).where(Story.item_id == item.id).order_by(Story.version.desc()).limit(1))
 
 
+def story_text(db: Session, item: Item, kind: str, replaces_slug: str | None) -> str:
+    _, _, city_hi = location_for(db, item)
+    reporter = item.reporter
+    reporter_name = (reporter.name_hi or reporter.name) if reporter else (item.sender_name or "")
+    return description_for(kind=kind, city_hi=city_hi, body=item.body, reporter=reporter_name,
+                           replaces_slug=replaces_slug, ftp_path=ftp_path_for(item), priority=item.priority or "normal")
+
+
 def create_story(db: Session, item: Item, user: User, kind: str) -> Story:
     previous = latest_story(db, item)
     version = (previous.version if previous else 0) + 1
-    _, district, city_hi = location_for(db, item)
-    reporter = item.reporter
-    reporter_name = (reporter.name_hi or reporter.name) if reporter else (item.sender_name or "")
-    description = description_for(kind=kind, city_hi=city_hi, body=item.body, reporter=reporter_name,
-                                  replaces_slug=previous.slug if previous else None, ftp_path=ftp_path_for(item),
-                                  priority=item.priority or "normal")
+    _, district, _ = location_for(db, item)
+    description = story_text(db, item, kind, previous.slug if previous else None)
     story_id = uuid.uuid4()  # the GUID is built from it
     story = Story(
         id=story_id, org_id=get_settings().org_id, item_id=item.id, version=version, kind=kind,
@@ -84,9 +88,14 @@ def publish(db: Session, story: Story) -> None:
 
 
 def release_waiting(db: Session, item: Item) -> None:
-    """Called when an item's files reach FTP: its waiting stories enter the feed."""
+    """Called when an item's files reach FTP (or its footage was found there): its waiting stories enter the feed. Their
+    text is written again first, so the FTP line names the folder the files are really in."""
     for story in db.scalars(select(Story).where(Story.item_id == item.id, Story.state == "waiting")
                             .order_by(Story.version)):
+        if story.kind != "kill":
+            replaced = db.get(Story, story.replaces_id) if story.replaces_id else None
+            story.description = story_text(db, item, story.kind, replaced.slug if replaced else None)
+            story.read_seconds = read_seconds(story.description)
         publish(db, story)
 
 

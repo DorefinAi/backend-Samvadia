@@ -105,7 +105,8 @@ def preview_writes() -> Iterator[None]:
 
 
 # Story uploads and folder renames run inside `with story_writes():`. With FTP_UPLOAD_DIR set (testing) they go to that
-# local folder (connect_upload), and FTP_BASE_DIR is writable there, only there and only inside the block.
+# local folder (connect_upload), laid out as the FTP; any folder in it is writable there, only inside the block
+# (LocalDirRemote keeps every path inside the folder).
 _local_story_writes: contextvars.ContextVar[bool] = contextvars.ContextVar("ftp_local_story_writes", default=False)
 
 
@@ -125,8 +126,8 @@ def write_roots() -> list[str]:
     roots = [write_root()]
     if _previews_allowed.get() and preview_root():
         roots.append(preview_root())
-    if _local_story_writes.get():
-        roots.append(clean_path(get_settings().ftp_base_dir) or "/")
+    if _local_story_writes.get():  # a local test folder laid out as the FTP: district folders included
+        roots.append("/")
     return roots
 
 
