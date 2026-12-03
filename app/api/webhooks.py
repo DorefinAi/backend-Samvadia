@@ -69,7 +69,7 @@ def store_one(db: Session, msg: whatsapp.IncomingMessage) -> str | None:
     result = add_message(
         db, source="whatsapp", external_id=msg.id, sender_contact=msg.wa_id, sender_name=msg.sender_name,
         text=msg.text, received_at=msg.received_at, raw=msg.raw, conversation_key=msg.wa_id,
-        reporter=find_reporter(db, phone=msg.wa_id),
+        reporter=find_reporter(db, phone=msg.wa_id), in_body=not msg.note_only,
     )
     if result is None:
         return None  # Meta delivered this message before

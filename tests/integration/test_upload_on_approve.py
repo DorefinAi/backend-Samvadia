@@ -1,5 +1,6 @@
 """FTP_UPLOAD_ON=approve (files go to the FTP only once the desk approves; until then the story waits in "ready"),
-FTP_UPLOAD_DIR (testing: story uploads go to a local folder laid out as the FTP). Real API, migrations and Postgres; no FTP is touched."""
+FTP_UPLOAD_DIR (testing: story uploads go to a local folder laid out as the FTP), and WhatsApp notes kept out of the
+story text. Real API, migrations and Postgres; no FTP is touched."""
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -115,6 +116,35 @@ def test_upload_on_must_be_close_or_approve():
     from app.config import Settings
     with pytest.raises(ValidationError, match="FTP_UPLOAD_ON"):
         Settings(ftp_upload_on="later")
+
+
+def test_a_whatsapp_note_is_shown_but_never_story_text(monkeypatch):
+    import hashlib
+    import hmac
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.main import app
+    from app.models import Item, Message
+    from sqlalchemy import select
+
+    monkeypatch.setattr(get_settings(), "whatsapp_app_secret", "s")
+    ts = str(int(NOW.timestamp()))
+    msgs = [{"id": "w.note", "from": "919800001111", "timestamp": ts, "type": "unsupported",
+             "errors": [{"title": "Message type unknown"}]},
+            {"id": "w.text", "from": "919800001111", "timestamp": ts, "type": "text",
+             "text": {"body": "केलवाड़ा के जंगलों में दिखा तेंदुआ"}}]
+    raw = json.dumps({"entry": [{"changes": [{"value": {"messages": msgs}}]}]}).encode()
+    sig = "sha256=" + hmac.new(b"s", raw, hashlib.sha256).hexdigest()
+    assert TestClient(app).post("/webhooks/whatsapp", content=raw, headers={"X-Hub-Signature-256": sig}).status_code == 200
+    with session_scope() as db:
+        item = db.scalars(select(Item)).one()
+        assert item.body == "केलवाड़ा के जंगलों में दिखा तेंदुआ" and item.headline == "केलवाड़ा के जंगलों में दिखा तेंदुआ"
+        notes = db.scalars(select(Message.text).where(Message.external_id == "w.note")).all()
+        assert notes and "did not come through" in notes[0]  # still on the desk
 
 
 def test_approving_a_story_whose_upload_failed_tries_again(local_ftp, desk):  # noqa: F811

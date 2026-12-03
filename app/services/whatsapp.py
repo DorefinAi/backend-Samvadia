@@ -36,6 +36,9 @@ class IncomingMessage:
     mime_type: str | None = None
     filename: str | None = None
     raw: dict = field(default_factory=dict)
+    # A note about the message (WhatsApp did not pass on its content), shown on the desk but never part of the story
+    # text that goes to Octopus
+    note_only: bool = False
 
 
 # Not news, and nothing to read: a reaction is an emoji on an earlier message, a sticker a decoration
@@ -95,6 +98,7 @@ def message_from_raw(m: dict, sender_name: str | None = None) -> IncomingMessage
     else:  # unsupported (view once, polls...), system, order, anything new: say so instead of dropping it
         errors = "; ".join(e.get("title") or e.get("message") or "" for e in m.get("errors") or [] if isinstance(e, dict))
         msg.text = f"[WhatsApp {kind} message: its content did not come through{': ' + errors if errors else ''}]"
+        msg.note_only = True
     return msg
 
 

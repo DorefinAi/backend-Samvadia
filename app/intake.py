@@ -78,28 +78,31 @@ def new_item(db: Session, *, source: str, reporter: Reporter | None, sender_name
 
 def add_message(db: Session, *, source: str, external_id: str, sender_contact: str | None, sender_name: str | None,
                 text: str, received_at: datetime, raw: dict, conversation_key: str,
-                reporter: Reporter | None, subject: str | None = None) -> tuple[Item, Message, bool] | None:
+                reporter: Reporter | None, subject: str | None = None,
+                in_body: bool = True) -> tuple[Item, Message, bool] | None:
     """Attach a message to the open item for this sender/thread, or start a new item.
     Returns (item, message, item_is_new), or None for a message we already have
-    (Meta and Graph can deliver the same message twice)."""
+    (Meta and Graph can deliver the same message twice). in_body False: the message is kept and shown, but its text
+    is a note (WhatsApp did not pass on the content) and stays out of the story's headline and body."""
     if db.scalar(select(Message.id).where(Message.source == source, Message.external_id == external_id)):
         return None
     item = _open_item(db, source, conversation_key, received_at)
     created = item is None
+    story_text = text if in_body else ""
     if created:
         item = new_item(db, source=source, reporter=reporter, sender_name=sender_name, sender_contact=sender_contact,
                         conversation_key=conversation_key, received_at=received_at,
-                        headline=(subject or first_line(text))[:HEADLINE_MAX], body=text)
+                        headline=(subject or first_line(story_text))[:HEADLINE_MAX], body=story_text)
     else:
         if item.review_state == "sent_back":
             # This reply may reopen it: re-read the row under a lock before changing anything, so a desk decision
             # made meanwhile is seen and never undone. Only here: other replies take no row lock.
             db.flush()  # refresh would drop unflushed changes (e.g. an earlier message in the same webhook)
             db.refresh(item, with_for_update=True)
-        if text:
-            item.body = f"{item.body}\n\n{text}".strip()
+        if story_text:
+            item.body = f"{item.body}\n\n{story_text}".strip()
         if not item.headline:
-            item.headline = (subject or first_line(text))[:HEADLINE_MAX]
+            item.headline = (subject or first_line(story_text))[:HEADLINE_MAX]
         item.last_message_at = max(item.last_message_at, received_at)
         if item.intake_state in ("ready", "on_ftp", "ftp_failed"):
             item.intake_state = "collecting"  # a reply with more files: upload the new ones too
