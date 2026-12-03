@@ -1,17 +1,22 @@
 """The Octopus RSS feed: story text and XML. Pure functions, no database.
 
-Mapping confirmed in the 14–16 Oct tests (Final Build Plan §2.2) and the production template
-(phase-1/vartmaan-production-template.xml):
+Mapping confirmed in the 14–16 Oct tests (Final Build Plan §2.2), the production template
+(phase-1/vartmaan-production-template.xml) and the owner's test feed (RSSFEED wire-feed, P01 and N01, 28 Nov 2026):
 
     <title>        FLASH / UPDATE / KILL prefix if needed, then the slug   -> Octopus title (the slug)
-    <description>  city line, body, reporter line; (( )) block on top      -> story body; (( )) not read
+    <description>  "City:", the story text, then one (( )) footer block    -> story body; (( )) is never read on air:
+                       ((संवाददाता: <reporter>, <city> ब्यूरो
+                       FTP: <footage folder>/
+                       प्राथमिकता: सामान्य | उच्च | ब्रेकिंग
+                       स्रोत: वर्तमान एआई))
+                   an UPDATE / KILL starts with its own (( )) note naming the slug it replaces
     <category>     district name                                          -> subcategory
     <pubDate>      published time, RFC 2822                               -> received / sort order
     <guid>         vartmaan-{story id}-v{version}, generated once, stored -> dedupe key, never reused
                    (not the slug: reporters resend the same slug, and Octopus ignores a GUID it has seen)
     <link>         story permalink
-
-No dc:creator, dc:subject or priority element: Octopus ignores them.
+    <dc:creator>   Vartamaan AI (as in the test feed; Octopus does not need it)
+Channel <ttl> is 1 minute, as in the test feed.
 """
 import re
 from datetime import datetime, timezone
@@ -23,6 +28,10 @@ from app.services.slug import IST
 
 SECONDS_PER_WORD = 0.33
 ATOM = "http://www.w3.org/2005/Atom"
+DC = "http://purl.org/dc/elements/1.1/"
+CREATOR = "Vartamaan AI"
+SOURCE_LINE = "स्रोत: वर्तमान एआई"
+PRIORITY_HI = {"normal": "सामान्य", "high": "उच्च", "breaking": "ब्रेकिंग"}
 
 
 def guid_for(story_id, version: int) -> str:
@@ -38,18 +47,29 @@ def title_for(slug: str, kind: str, priority: str) -> str:
     return f"FLASH {slug}" if priority == "breaking" else slug
 
 
-def description_for(*, kind: str, city_hi: str, body: str, reporter: str, replaces_slug: str | None = None) -> str:
-    """City line, body, reporter line. An UPDATE or KILL starts with a (( )) note naming the slug it replaces;
-    Octopus leaves (( )) text out of the read time, so the anchor never reads it on air."""
+def footer(*, city_hi: str, reporter: str, ftp_path: str | None, priority: str) -> str:
+    """The (( )) block under the story: reporter and bureau, the footage folder, priority, source. Never read on air."""
+    # No city (an unknown sender with a hand-typed slug): no bureau
+    lines = [f"संवाददाता: {reporter}, {city_hi} ब्यूरो" if city_hi else f"संवाददाता: {reporter}".rstrip(": ")]
+    if ftp_path:
+        lines.append(f"FTP: {ftp_path.rstrip('/')}/")
+    lines += [f"प्राथमिकता: {PRIORITY_HI.get(priority, PRIORITY_HI['normal'])}", SOURCE_LINE]
+    return "((" + "\n".join(lines) + "))"
+
+
+def description_for(*, kind: str, city_hi: str, body: str, reporter: str, replaces_slug: str | None = None,
+                    ftp_path: str | None = None, priority: str = "normal") -> str:
+    """"City:", the story text, then the (( )) footer (reporter, FTP folder, priority, source). An UPDATE or KILL
+    starts with a (( )) note naming the slug it replaces; Octopus leaves (( )) text out of the read time, so the anchor
+    never reads any of it on air."""
     parts = []
     if kind == "update" and replaces_slug:
         parts.append(f"((पिछला संस्करण रद्द करें: {replaces_slug}))")
     if kind == "kill":
         parts.append(f"((यह खबर रद्द है, प्रसारित न करें: {replaces_slug}))")
         return "\n\n".join(parts)
-    # No city (an unknown sender with a hand-typed slug): leave out the city line and the bureau
-    byline = f"संवाददाता: {reporter}, {city_hi} ब्यूरो" if city_hi else f"संवाददाता: {reporter}"
-    parts += [f"{city_hi}:" if city_hi else "", body.strip(), byline]
+    parts += [f"{city_hi}:" if city_hi else "", body.strip(),
+              footer(city_hi=city_hi, reporter=reporter, ftp_path=ftp_path, priority=priority)]
     return "\n\n".join(p for p in parts if p)
 
 
@@ -78,14 +98,14 @@ def _text(parent, tag: str, text: str, **attrs):
 
 def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str = "Vartamaan AI News Wire") -> bytes:
     """stories: newest first, each {title, description, district, guid, slug, published_at}."""
-    rss = etree.Element("rss", version="2.0", nsmap={"atom": ATOM})
+    rss = etree.Element("rss", version="2.0", nsmap={"dc": DC, "atom": ATOM})
     channel = etree.SubElement(rss, "channel")
     _text(channel, "title", title)
     _text(channel, "link", link_base.rsplit("/", 1)[0] or link_base)
     etree.SubElement(channel, f"{{{ATOM}}}link", href=self_url, rel="self", type="application/rss+xml")
     _text(channel, "description", "Vartamaan AI Automated Newsroom Ingestion Feed")
     _text(channel, "language", "hi")
-    _text(channel, "ttl", "60")
+    _text(channel, "ttl", "1")  # minutes; Octopus reads every minute (test feed, 28 Nov 2026)
     newest = stories[0]["published_at"] if stories else datetime.now(timezone.utc)
     _text(channel, "lastBuildDate", rfc2822(newest))
     for s in stories:
@@ -95,5 +115,6 @@ def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str
         _text(item, "link", f"{link_base.rstrip('/')}/{s['slug']}")
         _text(item, "guid", s["guid"], isPermaLink="false")
         _cdata(item, "category", s["district"])
+        _cdata(item, f"{{{DC}}}creator", CREATOR)
         _text(item, "pubDate", rfc2822(s["published_at"]))
     return etree.tostring(rss, xml_declaration=True, encoding="UTF-8", pretty_print=True)

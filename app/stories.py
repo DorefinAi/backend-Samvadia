@@ -4,6 +4,7 @@ A story waits until the item's files are on FTP, then enters the feed (state rea
 so Octopus never gets a story whose FTP folder is still empty.
 """
 import logging
+import posixpath
 import uuid
 
 from sqlalchemy import func, select
@@ -35,6 +36,16 @@ def location_for(db: Session, item: Item) -> tuple[str, str, str]:
     return code, loc.name, loc.name_hi or loc.name
 
 
+def ftp_path_for(item: Item) -> str | None:
+    """The folder the FTP line names: the reporter's own footage when it was found or picked on the FTP, else the
+    folder the story's files go to (FTP_BASE_DIR/<slug>)."""
+    if item.footage_status in ("found", "manual") and item.footage_path:
+        return item.footage_path
+    if item.ftp_folder:
+        return item.ftp_folder
+    return posixpath.join(get_settings().ftp_base_dir, item.slug) if item.slug else None
+
+
 def latest_story(db: Session, item: Item) -> Story | None:
     return db.scalar(select(Story).where(Story.item_id == item.id).order_by(Story.version.desc()).limit(1))
 
@@ -46,7 +57,8 @@ def create_story(db: Session, item: Item, user: User, kind: str) -> Story:
     reporter = item.reporter
     reporter_name = (reporter.name_hi or reporter.name) if reporter else (item.sender_name or "")
     description = description_for(kind=kind, city_hi=city_hi, body=item.body, reporter=reporter_name,
-                                  replaces_slug=previous.slug if previous else None)
+                                  replaces_slug=previous.slug if previous else None, ftp_path=ftp_path_for(item),
+                                  priority=item.priority or "normal")
     story_id = uuid.uuid4()  # the GUID is built from it
     story = Story(
         id=story_id, org_id=get_settings().org_id, item_id=item.id, version=version, kind=kind,
