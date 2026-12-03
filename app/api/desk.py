@@ -245,8 +245,9 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     elif old_folder and item.slug != old_slug:
         enqueue(db, "ftp_rename", {"item_id": str(item.id), "old_folder": old_folder})
 
-    if {"headline", "body"} & fields.keys() and item.intake_state != "collecting":
-        duplicates.queue(db, item, delay=20)  # typing saves often: one check once the desk pauses
+    if {"headline", "body", "reporter_id"} & fields.keys() and item.intake_state != "collecting":
+        # typing saves often: one check a little later; the reporter decides whose stories it is compared with
+        duplicates.queue(db, item, delay=20)
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.edit", target_type="item", target_id=str(item.id),
                  before=before, after=_snapshot(item)))

@@ -9,14 +9,19 @@ Same reporter: the same reporters row when both stories have one; otherwise the 
 address), so a number not yet in the reporter list is still compared with itself. Other reporters' stories on the same
 event are not duplicates under this rule.
 
-Match, 0..1:
-  same slug   both carry the reporter's slug and the slug keys are equal                                    -> 1.0
-  otherwise   the share of words the two stories have in common (2 x common / (words in A + words in B)), over
-              the slug line, headline and text together
+Match, 0..1: the share of words the two stories have in common (2 x common / (words in A + words in B)), over the
+slug line, headline and text together. Two rules on top (review, 2 Dec 2026):
+  same slug   counts as "possible" at least, and as "likely" only when the text is a near copy too: a reporter
+              reuses a slug for a follow-up or for more files, which the desk should see but not read as a copy
+  short text  when either story has fewer than SHORT_WORDS words, only a near copy ("likely") counts: two short
+              messages share words easily
 Words are made spelling-proof first: Hindi written in Latin letters (transliterated, so जयपुर and Jaipur meet), lower
 case, numbers and common filler words (के, में, और, the...) dropped, and vowels dropped inside words, so a matra slip
 (पहुंची / पहुची, bahishkar / bahiskaar) is still the same word. A story with fewer than MIN_WORDS words after this
-(a photo with "pls check") is not compared.
+(a photo with "pls check") is compared by its slug only.
+
+The job runs on the "checks" queue in a loop of its own, one check at a time (an advisory lock), and checks again
+when the story's text or reporter changed while it ran.
 
 Levels: likely from DUPLICATE_LIKELY (0.95: the same story sent again, a word or two changed), possible from
 DUPLICATE_POSSIBLE (0.85: mostly the same, some lines added or cut). Both live in config.
@@ -28,8 +33,8 @@ import uuid
 from collections import Counter
 from datetime import timedelta
 
-from sqlalchemy import delete, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import delete, or_, select, text
+from sqlalchemy.orm import Session, load_only
 
 from app.config import get_settings
 from app.events import emit
@@ -39,9 +44,11 @@ from app.services.reporter_slug import _translit_runs
 log = logging.getLogger("duplicates")
 
 KINDS = ("story", "press_release")
-MIN_WORDS = 6  # words left after cleaning; fewer says too little to call a copy
+MIN_WORDS = 8  # words left after cleaning; fewer says too little to call a copy
+SHORT_WORDS = 15  # below this (either story), only a near copy counts; a news story is longer
 TEXT_CHARS = 5000
-CANDIDATE_LIMIT = 500
+CANDIDATE_LIMIT = 200
+RECHECKS = 3  # at most this many runs when the story keeps changing during a check
 TOP = 3  # matches shown on a story
 
 _STOP = frozenset("""
@@ -69,24 +76,36 @@ def _story_text(item: Item) -> str:
     return "\n".join([*parts, body])
 
 
-def word_match(a: str | None, b: str | None) -> float | None:
-    """Share of words in common, 0..1; None when either has fewer than MIN_WORDS words."""
-    wa, wb = words(a), words(b)
+def _match(wa: Counter, wb: Counter) -> tuple[float, bool] | None:
+    """(share of words in common, whether either story is short); None when either has fewer than MIN_WORDS."""
     na, nb = sum(wa.values()), sum(wb.values())
     if na < MIN_WORDS or nb < MIN_WORDS:
         return None
-    common = sum((wa & wb).values())
-    return 2 * common / (na + nb)
+    return 2 * sum((wa & wb).values()) / (na + nb), min(na, nb) < SHORT_WORDS
 
 
-def score(a: Item, b: Item) -> tuple[float, list[str]]:
-    """How much of the two stories is the same, 0..1, and why (short reasons the desk can show)."""
-    if a.slug_key and a.slug_key == b.slug_key:
-        return 1.0, ["same slug"]
-    value = word_match(_story_text(a), _story_text(b))
-    if value is None:
-        return 0.0, []
-    return round(value, 4), [f"{round(value * 100)}% of words match"]
+def word_match(a: str | None, b: str | None) -> float | None:
+    """Share of words in common, 0..1; None when either has fewer than MIN_WORDS words."""
+    found = _match(words(a), words(b))
+    return found[0] if found else None
+
+
+def score(a: Item, b: Item, mine: Counter | None = None) -> tuple[float, list[str]]:
+    """How much of the two stories is the same, 0..1, and why (short reasons the desk can show). mine: a's words,
+    worked out once by check() instead of once per candidate."""
+    s = get_settings()
+    same_slug = bool(a.slug_key) and a.slug_key == b.slug_key
+    reasons = ["same slug"] if same_slug else []
+    found = _match(mine if mine is not None else words(_story_text(a)), words(_story_text(b)))
+    if found is None:  # too little text to compare: the slug alone says "have a look"
+        return (s.duplicate_possible, reasons) if same_slug else (0.0, [])
+    value, short = found
+    reasons.append(f"{round(value * 100)}% of words match")
+    if same_slug:
+        return round(max(value, s.duplicate_possible), 4), reasons  # "likely" only when the text is a copy too
+    if short and value < s.duplicate_likely:
+        return 0.0, []  # short messages share words easily: only a near copy counts
+    return round(value, 4), reasons
 
 
 def level_of(value: float) -> str | None:
@@ -112,21 +131,28 @@ def check(db: Session, item: Item) -> list[DuplicateMatch]:
     """Compare the item with its reporter's stories in the window and replace its rows (a pair is stored once, under
     the story checked last). Returns the rows kept, best first."""
     window = timedelta(hours=get_settings().duplicate_window_hours)
+    # One check at a time across workers: two checks deleting each other's pairs could otherwise deadlock
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext('duplicate_check'))"))
     db.execute(delete(DuplicateMatch).where(or_(DuplicateMatch.item_id == item.id, DuplicateMatch.other_id == item.id))
                .execution_options(synchronize_session=False))
-    mine = same_reporter(item)
-    if item.kind not in KINDS or item.received_at is None or mine is None:
+    for obj in [o for o in db.identity_map.values() if isinstance(o, DuplicateMatch)]:
+        db.expunge(obj)  # deleted above; a stale copy must not clash with the rows added below
+    who = same_reporter(item)
+    if item.kind not in KINDS or item.received_at is None or who is None:
         return []
     others = db.scalars(
-        select(Item).where(Item.id != item.id, Item.org_id == item.org_id, Item.kind.in_(KINDS), mine,
-                           Item.received_at.between(item.received_at - window, item.received_at + window))
+        select(Item).options(load_only(Item.id, Item.slug_key, Item.reporter_slug, Item.headline, Item.body,
+                                       Item.reporter_id))
+        .where(Item.id != item.id, Item.org_id == item.org_id, Item.kind.in_(KINDS), who,
+               Item.received_at.between(item.received_at - window, item.received_at + window))
         .order_by(Item.received_at.desc()).limit(CANDIDATE_LIMIT)).all()
+    mine = words(_story_text(item))
     kept = []
     for other in others:
         # a reporter row on both and they differ: two reporters who share a phone or an address are not one
         if item.reporter_id and other.reporter_id and item.reporter_id != other.reporter_id:
             continue
-        value, reasons = score(item, other)
+        value, reasons = score(item, other, mine)
         level = level_of(value)
         if level:
             kept.append(DuplicateMatch(item_id=item.id, other_id=other.id, score=value, level=level,
@@ -175,9 +201,22 @@ def run(db: Session, item_id: str) -> None:
     item = db.get(Item, uuid.UUID(str(item_id)))
     if item is None:
         return
-    kept = check(db, item)
+    kept: list[DuplicateMatch] = []
+    for _ in range(RECHECKS):
+        seen = _fingerprint(item)
+        kept = check(db, item)
+        db.commit()  # an edit made while this ran is visible after this
+        db.refresh(item)
+        if _fingerprint(item) == seen:
+            break
     emit(db, "desk", "item.duplicates", {"item_id": str(item.id), "count": len(kept),
                                          "best": round(kept[0].score, 2) if kept else None})
+
+
+def _fingerprint(item: Item) -> tuple:
+    """What the check reads: when this changes during a check (the desk edits, or picks the reporter), it runs again.
+    A second job for the same story is skipped while one runs (the queue's dedupe key), so the job checks itself."""
+    return (item.headline, item.body, item.reporter_id, item.sender_contact, item.slug_key, item.kind)
 
 
 def queue(db: Session, item: Item, delay: float = 0) -> None:

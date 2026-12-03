@@ -12,6 +12,7 @@ Exactly one worker schedules the periodic jobs, reset_stale among them; --no-sch
 import argparse
 import logging
 import signal
+import threading
 from collections.abc import Callable
 
 from app import opslog
@@ -63,6 +64,11 @@ def main() -> None:
     log = logging.getLogger("worker")
     log.info("worker started; queues %s; periodic jobs %s; mail polling %s", queues,
              "off" if args.no_schedule else "on", "on" if s.mail_enabled and not args.no_schedule else "off")
+    if "checks" in queues and len(queues) > 1:
+        # The duplicate check runs in a loop of its own: one job at a time per loop, so a check never waits behind an
+        # FTP upload and an upload never waits behind a check
+        threading.Thread(target=work_forever, args=([], ["checks"]), daemon=True, name="checks").start()
+        queues = [q for q in queues if q != "checks"]
     work_forever(periodic, queues)
     log.info("worker stopped cleanly")
 

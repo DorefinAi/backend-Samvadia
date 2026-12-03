@@ -27,8 +27,9 @@ QUEUE_FOR = {
     "fetch_whatsapp_media": "media", "fetch_mail_attachment": "media", "ftp_upload": "media",
     "ftp_rename": "media", "purge_storage": "media", "purge_previews": "media",
     "footage_previews": "previews",
+    "duplicate_check": "checks",
 }
-ALL_QUEUES = ["default", "media", "previews", "gpu", "cloud"]
+ALL_QUEUES = ["default", "media", "previews", "gpu", "cloud", "checks"]
 STALE_AFTER = timedelta(minutes=30)
 # The job this thread is running (run_one sets it), for heartbeat() and current_job_started()
 _current: contextvars.ContextVar[tuple[int, datetime] | None] = contextvars.ContextVar("current_job", default=None)

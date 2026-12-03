@@ -61,7 +61,8 @@ services:
     runtime: docker
     region: singapore
     plan: starter
-    dockerCommand: python -m app.worker --queues default,media
+    # checks: the duplicate check, run by this worker in a loop of its own (app/worker.py)
+    dockerCommand: python -m app.worker --queues default,media,checks
     envVars:
       - key: ORG_ID
         value: 00000000-0000-0000-0000-000000000001

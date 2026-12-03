@@ -94,10 +94,25 @@ def test_same_reporter_by_reporter_row_across_numbers_but_not_two_reporters_on_o
     assert _check(c) == []
 
 
-def test_same_slug_is_a_certain_match():
+def test_same_slug_is_worth_a_look_and_likely_only_with_the_same_text():
+    """Review 2 Dec 2026: a reporter reuses a slug for a follow-up or for more files; that is "possible", not a copy."""
     a = _item("फोटो", slug_key="021226jprbushadsaavram", hours_ago=3)
     b = _item("वीडियो भेजा", slug_key="021226jprbushadsaavram")
-    assert _check(b) == [(str(a), "likely", 1.0, ["same reporter", "same slug"])]
+    assert _check(b) == [(str(a), "possible", 0.85, ["same reporter", "same slug"])]  # no text to compare
+    follow = _item(NIGAM, slug_key="021226jprbushadsaavram")  # same slug, other text: a follow-up
+    assert [(o, lv) for o, lv, _, _ in _check(follow) if o == str(a)] == [(str(a), "possible")]
+    c = _item(BUS_A, slug_key="021226jprchomuavram", hours_ago=2)
+    copy = _item(BUS_A, slug_key="021226jprchomuavram")
+    (other, level, value, reasons), = _check(copy)
+    assert (other, level, value) == (str(c), "likely", 1.0) and reasons[:2] == ["same reporter", "same slug"]
+
+
+def test_short_messages_count_only_as_near_copies():
+    short_a = "चौमूं में बस ट्रक टक्कर तीन घायल पुलिस मौके पर पहुंची अस्पताल भेजा"
+    short_b = "चौमूं में बस ट्रक टक्कर तीन घायल पुलिस मौके पर पहुंची जांच शुरू"
+    a = _item(short_a, hours_ago=2)
+    assert _check(_item(short_b)) == []  # mostly the same words, but too short to call it a copy
+    assert [x[:2] for x in _check(_item(short_a))] == [(str(a), "likely")]  # the same message sent again
 
 
 def test_too_short_and_other_kinds_and_outside_the_window_are_not_compared():
@@ -147,7 +162,7 @@ def test_it_runs_when_a_story_closes_and_after_an_edit(desk, closing):  # noqa: 
         job = db.scalars(select(Job).where(Job.type == "duplicate_check")).one()
         assert job.payload == {"item_id": str(new)}
         job.run_after = NOW - timedelta(seconds=1)
-    while run_one(["default"]):
+    while run_one(["checks"]):
         pass
 
     item = desk.get(f"/desk/items/{new}").json()["item"]
@@ -163,3 +178,44 @@ def test_hidden_joiners_from_a_phone_do_not_hide_a_resend():
 
     joined = BUS_A.replace("ट्रक", "ट्" + chr(0x200D) + "रक").replace("अस्पताल", "अस्" + chr(0x200C) + "पताल")
     assert word_match(BUS_A, joined) == 1.0
+
+
+def test_a_check_runs_again_when_the_story_changed_meanwhile(monkeypatch):
+    from app.db import session_scope
+    from app.models import Item
+    from app.services import duplicates
+
+    original = _item(BUS_A, hours_ago=2)
+    story = _item(NIGAM)
+    real = duplicates.check
+    calls = []
+
+    def check_then_edit(db, item):
+        out = real(db, item)
+        calls.append(item.body[:10])
+        if len(calls) == 1:  # the desk saves the real text while the first check runs
+            with session_scope() as other:
+                edited = other.get(Item, story)
+                edited.headline, edited.body = BUS_A[:60], BUS_A
+        return out
+    monkeypatch.setattr(duplicates, "check", check_then_edit)
+    with session_scope() as db:
+        duplicates.run(db, str(story))
+    assert len(calls) == 2
+    with session_scope() as db:
+        found = duplicates.matches_for(db, [story])[story]
+    assert [(m["item_id"], m["level"]) for m in found] == [(str(original), "likely")]
+
+
+def test_the_check_has_its_own_queue():
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models import Item, Job
+    from app.services import duplicates
+
+    story = _item(BUS_A)
+    with session_scope() as db:
+        duplicates.queue(db, db.get(Item, story))
+    with session_scope() as db:
+        assert db.scalars(select(Job.queue).where(Job.type == "duplicate_check")).all() == ["checks"]

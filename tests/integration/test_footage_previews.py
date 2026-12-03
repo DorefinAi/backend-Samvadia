@@ -714,7 +714,7 @@ def test_render_runs_previews_in_their_own_worker():
     for block in re.split(r"\n  - type: ", text)[1:]:
         services[re.search(r"\n    name: (\S+)", block).group(1)] = "type: " + block
     worker, previews = services["vartmaan-worker"], services["vartmaan-previews"]
-    assert "\n    dockerCommand: python -m app.worker --queues default,media\n" in worker
+    assert "\n    dockerCommand: python -m app.worker --queues default,media,checks\n" in worker
     assert previews.startswith("type: worker") and "\n    runtime: docker\n" in previews
     assert "\n    dockerCommand: python -m app.worker --queues previews --no-schedule\n" in previews
     env = set(re.findall(r"- key: (\w+)", previews))

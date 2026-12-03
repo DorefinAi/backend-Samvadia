@@ -140,7 +140,7 @@ def test_summary_shape_when_empty(owner):
                             "approved": 0, "rejected": 0, "inFeed": 0, "collected": 0, "medianMinutesToFeed": None,
                             "posts": 0, "recalled": 0}
     assert body["stuck"] == [] and body["failures"] == [] and body["processes"] == []
-    assert [q["name"] for q in body["queues"]] == ["default", "media", "gpu", "cloud", "previews"]
+    assert [q["name"] for q in body["queues"]] == ["default", "media", "gpu", "cloud", "previews", "checks"]
     checks = {c["id"]: c for c in body["checks"]}
     assert set(checks) == {"db", "ftp", "outlook", "whatsapp", "octopus"}
     assert checks["db"]["ok"] is True
