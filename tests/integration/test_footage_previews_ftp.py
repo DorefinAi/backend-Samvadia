@@ -248,3 +248,47 @@ def test_parallel_views_of_one_file_download_it_once(ftp_store, wftp):
         x.join()
     assert len(results) == 6 and all(r.is_file() for r in results)
     assert len([c for c in wftp.calls if c[0] == "retrieve"]) == 1
+
+
+def test_a_moved_preview_folder_never_stalls_purge_and_old_previews_still_show(ftp_store, wftp, desk, monkeypatch):  # noqa: F811
+    from datetime import datetime, timedelta, timezone
+
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.services import footage_previews
+
+    item_id = _story(wftp)
+    _queue(item_id)
+    _run_jobs()
+    key = _rows()["photo1.jpg"].key
+    f = {x["name"]: x for x in desk.get(f"/desk/items/{item_id}").json()["item"]["footage"]["files"]}["photo1.jpg"]
+    monkeypatch.setattr(get_settings(), "footage_preview_dir", "/Vartamaan_DND/_previews_new")  # the folder moved
+    shutil.rmtree(ftp_store)
+    assert desk.get(f["thumb_url"]).status_code == 200  # read from the old folder (read only)
+    later = datetime.now(timezone.utc) + timedelta(days=8)
+    with session_scope() as db:  # the old clip cannot be deleted any more: forgotten, not stuck
+        assert footage_previews.purge(db, at=later) >= 1
+    assert _rows()["photo1.jpg"].preview_key is None
+    assert f"{PREVIEWS}/{key}_preview.jpg" in wftp.written  # left on the FTP, outside today's folder
+
+
+def test_no_local_copy_where_nothing_serves_it_and_old_copies_age_out(ftp_store, wftp, monkeypatch):
+    import os
+    import time
+
+    from app.config import get_settings
+    from app.services import footage_previews
+
+    monkeypatch.setattr(get_settings(), "footage_preview_cache_on_make", False)  # a separate worker machine
+    item_id = _story(wftp)
+    _queue(item_id)
+    _run_jobs()
+    assert _rows()["photo1.jpg"].state == "done"
+    assert not ftp_store.exists() or not any(ftp_store.iterdir())
+
+    key = _rows()["photo1.jpg"].thumb_key
+    copy = footage_previews.local_copy(key)  # served once: kept
+    old = time.time() - (get_settings().footage_preview_cache_days + 1) * 86400
+    os.utime(copy, (old, old))
+    footage_previews._prune_cache()
+    assert not copy.exists()  # not served for longer than FOOTAGE_PREVIEW_CACHE_DAYS

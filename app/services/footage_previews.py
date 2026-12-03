@@ -457,10 +457,11 @@ def _ftp_put(key: str, what: str, path: str | None, remote: _Remote, errors: lis
         log.warning("storing %s on the FTP failed: %s", target, previews.describe(e))
         errors.append(f"store: {previews.describe(e)}")
         return None
-    try:  # the API serves this copy until the cache drops it; a failure only means one FTP read later
-        _cache_put(path, posixpath.basename(target))
-    except OSError as e:
-        log.debug("could not cache %s: %s", target, e)
+    if get_settings().footage_preview_cache_on_make:  # only where the API serves from this disk
+        try:  # the API serves this copy until the cache drops it; a failure only means one FTP read later
+            _cache_put(path, posixpath.basename(target))
+        except OSError as e:
+            log.debug("could not cache %s: %s", target, e)
     return FTP_PREFIX + target
 
 
@@ -517,22 +518,24 @@ def _cache_put(src: str, name: str) -> None:
 
 
 def _prune_cache(keep: Path | None = None) -> None:
-    """Oldest files (last served or made) go first once the cache passes FOOTAGE_PREVIEW_CACHE_MB; never `keep`,
-    the file about to be served."""
-    limit = get_settings().footage_preview_cache_mb * 1024 * 1024
+    """Files not served or made for FOOTAGE_PREVIEW_CACHE_DAYS go, then the oldest until the cache is under
+    FOOTAGE_PREVIEW_CACHE_MB; never `keep`, the file about to be served."""
+    s = get_settings()
+    limit = s.footage_preview_cache_mb * 1024 * 1024
+    too_old = time.time() - s.footage_preview_cache_days * 86400
     try:
         files = [(f.stat(), f) for f in _cache_dir().iterdir() if f.is_file() and _CACHE_NAME.fullmatch(f.name)]
     except OSError:
         return
-    total = sum(s.st_size for s, _ in files)
-    for s, f in sorted(files, key=lambda x: x[0].st_mtime):
-        if total <= limit:
-            break
+    total = sum(st.st_size for st, _ in files)
+    for st, f in sorted(files, key=lambda x: x[0].st_mtime):
         if keep is not None and f.name == keep.name:
             continue
+        if total <= limit and st.st_mtime >= too_old:
+            break
         try:
             f.unlink()
-            total -= s.st_size
+            total -= st.st_size
         except OSError:
             pass
 
@@ -544,9 +547,10 @@ class NotKept(LookupError):
 def local_copy(stored_key: str) -> Path:
     """A local file for an "ftp:" key: the cached copy, or fetched from the FTP into the cache first.
     Raises NotKept when the FTP does not have it, NoConnection when the FTP cannot be reached."""
-    path = stored_key[len(FTP_PREFIX):]
-    root = ftp.preview_root()
-    if not stored_key.startswith(FTP_PREFIX) or root is None or posixpath.dirname(path) != root:
+    path = ftp.clean_path(stored_key[len(FTP_PREFIX):])
+    # Any folder, not only today's FOOTAGE_PREVIEW_DIR: previews made before the folder moved are still read from where
+    # they are (read only; the name must be one of ours, so nothing else on the FTP can be asked for)
+    if not stored_key.startswith(FTP_PREFIX) or not path.startswith("/"):
         raise NotKept(stored_key)
     name = posixpath.basename(path)
     try:
@@ -627,6 +631,8 @@ def delete_kept(keys: list[str]) -> None:
             try:
                 with ftp.preview_writes():
                     remote.delete(path)
+            except ftp.FtpWriteRefused as e:  # made before FOOTAGE_PREVIEW_DIR moved: forget it, never stall purge
+                log.warning("old preview %s left on the FTP (outside today's preview folder): %s", path, e)
             except ftplib.error_perm as e:
                 if not str(e).startswith("550"):
                     raise

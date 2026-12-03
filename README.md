@@ -14,7 +14,7 @@ portal / email / WhatsApp
   -> slug: the reporter's own slug made folder-safe, else built as DDMMYY_CITY_SUBJECT_TYPE_REPORTER
   -> worker creates FTP <FTP_BASE_DIR>/<slug>/ and uploads files under their original names
   -> size check, then the Storage copy is deleted
-  -> desk reviews: edit, pick reporter, approve / reject (reason codes) / reopen
+  -> desk reviews: edit, pick reporter, approve (send to Octopus) / reject (reason codes)
   -> approve creates a story; it enters the Octopus RSS feed once the files are on FTP
   -> Octopus polls GET /feed/<FEED_SECRET>/feed.xml every minute; each poll is logged in feed_log
 ```
@@ -157,15 +157,16 @@ Every request sends cookies (`credentials: "include"`). Every POST, PATCH, PUT a
 | Desk pick-lists | `GET /desk/meta` (decision actions, reject and approve reasons with `label_en` / `label_hi`, review states, story types, categories, priorities), `GET /desk/locations` (locations, plus the same codes without labels) |
 | Desk fetch history | `GET /desk/fetch-runs` (what each WhatsApp or Outlook pull added) |
 | Feed page (admin only) | `GET /desk/stories?item_id=` (state, `collected_at`), `POST /desk/items/{id}/publish-update` and `.../kill`, `GET /desk/feed-log` |
-| Desk decisions | `POST /desk/items/{id}/approve {approve_reason?, importance? 1-5, note?}`, `.../reject {reason, note?}` (`other` needs a note), `.../hold`, `.../send-back {note?}`, `.../duplicate {duplicate_of}`, `.../reopen`. Every one also takes `seconds_on_item` or `opened_at`; the body is optional except on reject and duplicate. 409 when the story is in the wrong state |
+| Desk decisions | `POST /desk/items/{id}/approve {approve_reason?, importance? 1-5, note?}` and `.../reject {reason, note?}` (`other` needs a note; a duplicate is reason `duplicate`). Both also take `seconds_on_item` or `opened_at`; the reject body is required. 409 when the story is in the wrong state. `.../hold`, `.../send-back`, `.../duplicate` and `.../reopen` exist but answer 409 while `DESK_ACTIONS` leaves them out (default `approve,reject`) |
 | Desk retries | `POST /desk/items/{id}/retry-ftp` (admin), `POST /desk/media/{id}/retry`, `POST /desk/refresh` |
 | Access page | `GET/POST /admin/users`, `PATCH /admin/users/{id}` |
 | Live updates | `new EventSource(API + "/events?app=desk", {withCredentials: true})`, or `app=reporter` |
 
 Sources are `portal`, `outlook` and `whatsapp`. Priorities are `normal`, `high` and `breaking`.
-Review states are `pending`, `approved`, `rejected`, `held`, `sent_back` and `duplicate`. Approve and reject come from
-`pending` or `held`; hold only from `pending`; send-back and duplicate from `pending` or `held`; reopen takes
-`rejected`, `held`, `sent_back` or `duplicate` back to `pending`. An approved story cannot be reopened.
+The desk has two decisions (owner, 2 Dec 2026): approve and reject, both from `pending`, `held` or `sent_back` (the
+last two only exist from before). Approved and rejected are final: an approved story is updated or killed in the feed.
+With hold, send-back, duplicate and reopen switched on again in `DESK_ACTIONS`: hold only from `pending`; send-back and
+duplicate from `pending` or `held`; reopen takes `rejected`, `held`, `sent_back` or `duplicate` back to `pending`.
 The 13 reject reasons are `duplicate`, `not_newsworthy`, `pr_puff`, `routine_event`, `unverified`, `no_visuals`,
 `incomplete`, `wrong_beat`, `too_late`, `legal_risk`, `communal_risk`, `quality` and `other`.
 The 7 approve reasons are `must_carry`, `exclusive`, `good_visual`, `audience`, `ready_to_air`, `follow_up` and `filler`.

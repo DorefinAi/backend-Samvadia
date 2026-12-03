@@ -123,6 +123,8 @@ services:
     plan: starter
     dockerCommand: python -m app.worker --queues previews --no-schedule
     envVars:
+      - key: FOOTAGE_PREVIEW_CACHE_ON_MAKE  # its own disk: nothing would serve a copy kept here
+        value: "false"
       - key: ORG_ID
         value: 00000000-0000-0000-0000-000000000001
       - key: STORAGE_BUCKET

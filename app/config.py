@@ -147,6 +147,10 @@ class Settings(BaseSettings):
     # The API's local copy of what it served from the FTP, so a clip is fetched from the FTP once, not per view.
     footage_preview_cache_dir: str = ".local/footage-previews"
     footage_preview_cache_mb: int = 2048  # oldest files go first beyond this
+    footage_preview_cache_days: int = 7  # and nothing stays longer than this after it was last served or made
+    # The preview maker also drops what it made into that local copy. Right where the API runs on the same disk (this
+    # PC's stack); false for a separate worker machine (Render vartmaan-previews), whose copy nothing would serve.
+    footage_preview_cache_on_make: bool = True
 
     # Duplicate check (app/services/duplicates.py): each closed story against the same reporter's stories of the last
     # DUPLICATE_WINDOW_HOURS, by the share of words in common (slug line, headline, text). A pair is kept from

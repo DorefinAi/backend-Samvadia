@@ -522,6 +522,7 @@ def purge_previews(db: Session, payload: dict) -> None:
     """Thumbnails and previews past their keep time (THUMB_KEEP_DAYS, PREVIEW_KEEP_DAYS) leave Storage."""
     deleted = previews.purge(db)
     deleted += footage_previews.purge(db)
+    footage_previews._prune_cache()  # local copies past FOOTAGE_PREVIEW_CACHE_DAYS (where this worker serves too)
     if deleted:
         log.info("purged %s expired thumbnail/preview file(s)", deleted)
 
