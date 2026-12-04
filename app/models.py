@@ -229,6 +229,7 @@ class Item(Base):
     # Who set each tag: {"beat": "ai", "district": "rule", "urgency": "human", ...}. "human" = the desk changed or
     # explicitly confirmed it.
     tag_sources: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict)
+    story_event: Mapped["StoryEvent | None"] = relationship(lazy="selectin", viewonly=True)
     # Set when the desk marks this item a duplicate, so the card can show of what
     duplicate_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     # The slug the reporter typed (subject, else first line), what it says, and what kind of message this is

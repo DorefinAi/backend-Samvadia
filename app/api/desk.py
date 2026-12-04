@@ -16,6 +16,8 @@ from app.events import item_changed
 from app.intake import reporter_copy, reporter_linked, same_slug_ci, schedule_finalize, slug_for, start_upload
 from app.jobs import enqueue, now
 from app.api.reporter import clean_tags
+from app.brain import config as brain_config
+from app.brain import tags as brain_tags
 from app.models import (
     CATEGORIES, FOOTAGE_STATES, ITEM_KINDS, PRIORITIES, REVIEW_STATES, STORY_TYPES, ApproveReason, Audit, Decision,
     DecisionAction, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, Story,
@@ -183,6 +185,18 @@ class ItemPatch(BaseModel):
     tags: list[str] | None = Field(default=None, max_length=10)
     city_code: str | None = None  # this story's location, if not the reporter's city
     slug: str | None = None  # set by hand; must pass the slug check, and stops automatic rebuilds
+    # Brain tags (stage A2). Each one sent becomes source "human"; confirm_tags marks tags right without changing them
+    beat: str | None = None
+    event_id: uuid.UUID | None = None  # an existing event (story_events); null clears it
+    event_name: str | None = Field(default=None, max_length=160)  # a new event in this story's district
+    entities: list[str] | None = Field(default=None, max_length=brain_tags.MAX_ENTITIES)
+    urgency: str | None = None
+    sensitivity: str | None = None
+    district_code: str | None = None
+    confirm_tags: list[str] | None = Field(default=None, max_length=len(brain_tags.TAGS))
+
+
+_TAG_FIELDS = {"beat", "event_id", "event_name", "entities", "urgency", "sensitivity", "district_code"}
 
 
 # Columns that are NOT NULL on items: leaving the field out keeps it, an explicit null is a 422 (not a 500)
@@ -215,7 +229,8 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     if patch.tags is not None:
         patch.tags = clean_tags(patch.tags)
     before = _snapshot(item)
-    fields = patch.model_dump(exclude_unset=True, exclude={"version", "slug"})
+    fields = patch.model_dump(exclude_unset=True, exclude={"version", "slug", "confirm_tags", *_TAG_FIELDS})
+    tag_values = patch.model_dump(exclude_unset=True, include=_TAG_FIELDS)
     if "reporter_id" in fields and fields["reporter_id"] is not None and db.get(Reporter, fields["reporter_id"]) is None:
         raise HTTPException(422, "Unknown reporter.")
     for key, value in fields.items():
@@ -224,6 +239,8 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     db.refresh(item)  # reload the reporter relationship
     if {"reporter_id", "city_code"} & fields.keys():
         reporter_linked(db, item)  # kind (a known reporter's mail is a story), district, footage search
+    if tag_values or patch.confirm_tags:  # after reporter_linked, so a district the desk sets is the one kept
+        brain_tags.apply(db, item, tag_values, patch.confirm_tags)
 
     old_slug, old_folder = item.slug, item.ftp_folder
     slug_inputs_changed = bool({"slug_subject", "story_type", "reporter_id", "city_code"} & fields.keys())
@@ -293,6 +310,7 @@ class DecisionIn(BaseModel):
     note: str | None = Field(default=None, max_length=1000)
     seconds_on_item: int | None = None  # from opening the item to deciding; clamped to 0..86400
     opened_at: datetime | None = None  # used when seconds_on_item is not sent (ISO with offset)
+    tags_confirmed: bool = False  # the desk's quick "tags are right": every tag becomes human, unchanged
 
 
 class RejectIn(DecisionIn):
@@ -363,6 +381,10 @@ def _decide(db: Session, caller: Caller, item: Item, action: str, snapshot: dict
         org_id=get_settings().org_id, item_id=item.id, action=action, reject_reason=reject_reason,
         approve_reason=approve_reason, importance=importance, duplicate_of=duplicate_of, note=_note(body),
         user_id=caller.user.id, snapshot=snapshot, seconds_on_item=_seconds(body), was_blind=item.blind)
+    if body is not None and body.tags_confirmed:
+        brain_tags.confirm_all(item)
+    for key, value in brain_tags.decision_fields(db, item).items():  # the training label
+        setattr(decision, key, value)
     if action == "approve":  # the copy as it went out
         decision.headline_final, decision.body_final, decision.slug_final = item.headline, item.body, item.slug
         headline, body_text = reporter_copy(db, item)
@@ -393,7 +415,11 @@ def meta(caller: Caller = Depends(require("desk.view", ("page.inbox",))), db: Se
     return {"actions": [a for a in rows(DecisionAction, "target") if a["code"] in on], "reject_reasons": rows(RejectReason, "owner"),
             "approve_reasons": rows(ApproveReason), "review_states": list(REVIEW_STATES),
             "story_types": list(STORY_TYPES), "categories": list(CATEGORIES), "priorities": list(PRIORITIES),
-            "max_seconds_on_item": MAX_SECONDS_ON_ITEM}
+            "max_seconds_on_item": MAX_SECONDS_ON_ITEM,
+            # The tag choices (stage A2): the beat list is a draft in app/brain/brain_config.json
+            "brain": {"tags": list(brain_tags.TAGS), "beats": list(brain_config.load().beats),
+                      "urgency": list(brain_config.URGENCY), "sensitivity": list(brain_config.SENSITIVITY),
+                      "max_entities": brain_tags.MAX_ENTITIES}}
 
 
 @router.post("/items/{item_id}/approve")

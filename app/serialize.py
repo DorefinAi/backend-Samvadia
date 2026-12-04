@@ -78,6 +78,11 @@ def _footage_rows(item: Item, rows: dict | None) -> dict:
     return footage_previews.rows_for(db, [item]) if db is not None else {}
 
 
+def brain_tags_out(item: Item) -> dict:
+    from app.brain.tags import tags_out  # here, so serialize does not load the brain package at import
+    return tags_out(item)
+
+
 def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows: dict | None = None) -> dict:
     """desk=True adds who decided last and when; with full, also every decision (desk_events) for the chat and the
     FTP footage's thumbnails/previews. footage_rows: footage_previews.rows_for() of a whole page, fetched once by a
@@ -106,6 +111,7 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
     if desk:  # desk names and internal notes: never for the reporter portal, nor a decision's snapshot
         out["reviewed_by"] = item.reviewer.name if item.reviewer else None
         out["reviewed_at"] = item.reviewed_at.isoformat() if item.reviewed_at else None
+        out["brain_tags"] = brain_tags_out(item)
         if full:
             out["desk_events"] = [decision_out(d) for d in item.decisions]
     return out
