@@ -218,6 +218,17 @@ class Item(Base):
     blind: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
     embedding = mapped_column(Vector(EMBEDDING_DIM), nullable=True)  # filled by the dedupe step (AI stage)
     event_key: Mapped[str | None] = mapped_column(Text)  # one real-world event across items (AI stage), with embedding
+    # Brain tags (app/brain, migration 0016). Values come from config (BRAIN_* settings), not from fixed lists here.
+    beat: Mapped[str | None] = mapped_column(Text)
+    event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("story_events.id", ondelete="SET NULL"))
+    entities: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, server_default=text("'{}'"), default=list)
+    urgency: Mapped[str | None] = mapped_column(Text)  # BREAKING / TODAY / CAN_WAIT (priority stays for FLASH)
+    sensitivity: Mapped[str | None] = mapped_column(Text)  # NORMAL / VERIFY / LEGAL
+    sub_location: Mapped[str | None] = mapped_column(Text)  # the town in the dateline, from the rule tagger
+    district_confidence: Mapped[str | None] = mapped_column(Text)  # HIGH / MEDIUM / LOW / NONE (rule tagger)
+    # Who set each tag: {"beat": "ai", "district": "rule", "urgency": "human", ...}. "human" = the desk changed or
+    # explicitly confirmed it.
+    tag_sources: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict)
     # Set when the desk marks this item a duplicate, so the card can show of what
     duplicate_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     # The slug the reporter typed (subject, else first line), what it says, and what kind of message this is
@@ -370,6 +381,12 @@ class Decision(Base):
     snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)  # the item as the desk saw it
     seconds_on_item: Mapped[int | None] = mapped_column(Integer)  # from opening the item to deciding
     was_blind: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    # The training label (brain, migration 0016): the tags as the desk left them, the brain call they answer, whether
+    # the AI's tags were on screen, and whether every tag was shown and confirmed or edited
+    final_tags: Mapped[dict | None] = mapped_column(JSONB)
+    ai_run_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("ai_runs.id", ondelete="SET NULL"))
+    tags_shown: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    tags_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
     # What the AI panel showed (empty for blind items, and until the AI stage exists)
     ai_score_shown: Mapped[int | None] = mapped_column(SmallInteger)
     ai_verdict_shown: Mapped[str | None] = mapped_column(Text)
@@ -629,7 +646,83 @@ class DuplicateMatch(Base):
     score: Mapped[float] = mapped_column(Double, nullable=False)
     level: Mapped[str] = mapped_column(Text, nullable=False)
     reasons: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list)
+    # duplicate | update | companion | possible, and what the desk said: confirmed | dismissed (training data for
+    # the threshold later)
+    # which rule found the pair: reporter (2 Dec, same reporter's resends) or stage_b (meaning, same district)
+    found_by: Mapped[str] = mapped_column(Text, primary_key=True, server_default="reporter", default="reporter")
+    kind: Mapped[str] = mapped_column(Text, nullable=False, server_default="possible", default="possible")
+    outcome: Mapped[str | None] = mapped_column(Text)
+    outcome_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    outcome_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class StoryEvent(Base):
+    """One real-world storyline that stories are grouped under (an election, a strike). The brain picks a recent one
+    of the same district or proposes a new name; the desk confirms."""
+    __tablename__ = "story_events"
+    __table_args__ = (Index("ix_story_events_candidates", "org_id", "district_code", "last_seen"),)
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    parent_event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("story_events.id", ondelete="SET NULL"))
+    beat: Mapped[str | None] = mapped_column(Text)
+    district_code: Mapped[str | None] = mapped_column(ForeignKey("locations.code"))
+    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    created_at: Mapped[datetime] = _created()
+
+
+class AiRun(Base):
+    """One brain call, failed ones included: the exact prompt, the raw and parsed answer, errors and latency. A
+    decision points at the run it answers (decisions.ai_run_id); training replays prompt_messages."""
+    __tablename__ = "ai_runs"
+    __table_args__ = (Index("ix_ai_runs_item", "item_id", "created_at"),
+                      Index("ix_ai_runs_version", "prompt_version", "created_at"))
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
+    desk: Mapped[str] = mapped_column(Text, nullable=False, server_default="assignment", default="assignment")
+    prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    model_version: Mapped[str | None] = mapped_column(Text)
+    adapter_version: Mapped[str | None] = mapped_column(Text)
+    prompt_messages: Mapped[list] = mapped_column(JSONB, nullable=False)
+    raw_output: Mapped[str | None] = mapped_column(Text)
+    parsed_output: Mapped[dict | None] = mapped_column(JSONB)
+    errors: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list)
+    latency_ms: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = _created()
+
+
+class ProducerMemory(Base):
+    """Layer 2 (not switched on): rules learned per producer from their decisions. Empty until the nightly job."""
+    __tablename__ = "producer_memory"
+
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    producer_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    learned_rules: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list)
+    decisions_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"), default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class ModelRegistry(Base):
+    """Trained adapters and their scores (empty until the first fine-tune). status CANDIDATE / CHAMPION / RETIRED."""
+    __tablename__ = "model_registry"
+    __table_args__ = (CheckConstraint("status IN ('CANDIDATE', 'CHAMPION', 'RETIRED')",
+                                      name="model_registry_status_check"),)
+
+    version: Mapped[str] = mapped_column(Text, primary_key=True)
+    org_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    desk: Mapped[str] = mapped_column(Text, nullable=False, server_default="assignment", default="assignment")
+    prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    adapter_path: Mapped[str | None] = mapped_column(Text)
+    trained_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    train_rows: Mapped[int | None] = mapped_column(Integer)
+    metrics: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="CANDIDATE", default="CANDIDATE")
+    created_at: Mapped[datetime] = _created()
 
 
 class IntakeFailure(Base):

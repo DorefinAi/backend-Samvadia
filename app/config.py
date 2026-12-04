@@ -165,6 +165,23 @@ class Settings(BaseSettings):
     duplicate_possible: float = 0.85
     duplicate_likely: float = 0.95
 
+    # Brain, phase 1 (app/brain). Every switch is off: the desk works exactly as without the brain.
+    brain_assist_enabled: bool = False  # show AI suggestions on the desk (stage D)
+    brain_training_enabled: bool = False
+    layer2_producer_memory_enabled: bool = False
+    layer3_past_examples_enabled: bool = False
+    editorial_brain_enabled: bool = False
+    brain_llm_url: str = "http://127.0.0.1:8081"  # llama-server (llama.cpp)
+    brain_llm_timeout_seconds: float = 60
+    brain_config_path: str = ""  # default: app/brain/brain_config.json
+    brain_districts_path: str = ""  # default: app/brain/districts.json
+    brain_serving_dir: str = ""  # holds champion.txt and adapters/<version>/train_meta.json; empty = base model
+    event_candidate_window_hours: float = 72  # events offered to the model: same district, last seen this recently
+    dedup_window_hours: float = 6  # stage B: other reporters' copies, same district, received this close together
+    dedup_threshold: float = 0.86  # stage B: cosine similarity of the bge-m3 embeddings
+    brain_embeddings_enabled: bool = False  # compute bge-m3 embeddings on the gpu queue (GPU machine only)
+    brain_dedup_enabled: bool = False  # stage B suggestions (written and tested; not run on real stories in phase 1)
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

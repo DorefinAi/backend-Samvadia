@@ -126,7 +126,7 @@ def test_summary_shape_when_empty(owner):
     assert r.headers["cache-control"] == "no-store"
     body = r.json()
     assert set(body) == {"generatedAt", "date", "phase", "processes", "checks", "stages", "flow", "hourly", "stuck",
-                         "failures", "queues"}
+                         "failures", "queues", "brain"}
     assert body["date"] == datetime.now(IST).date().isoformat()  # missing date = today in IST
     assert body["generatedAt"].endswith("+05:30")
     assert body["phase"] is None
@@ -640,7 +640,8 @@ def test_feed_and_ftp_log_lines_have_slug(rows, desk_user, caplog):
 
 def test_migration_0009_round_trip(stack):
     """0009 only adds login_event: down to 0008 drops just that table (and the later migrations' own tables:
-    0011 footage_previews, 0012 item_reads, 0013 duplicate_matches, 0014 intake_failures), and back up restores them."""
+    0011 footage_previews, 0012 item_reads, 0013 duplicate_matches, 0014 intake_failures,
+    0016 story_events, ai_runs, producer_memory, model_registry), and back up restores them."""
     from alembic import command
     from alembic.config import Config
     from sqlalchemy import inspect
@@ -656,7 +657,9 @@ def test_migration_0009_round_trip(stack):
         command.downgrade(cfg, "0008")
         assert set(inspect(app.db.engine).get_table_names()) == before - {"login_event", "footage_previews",
                                                                            "item_reads", "duplicate_matches",
-                                                                           "intake_failures"}
+                                                                           "intake_failures", "story_events",
+                                                                           "ai_runs", "producer_memory",
+                                                                           "model_registry"}
         command.upgrade(cfg, "head")
         assert set(inspect(app.db.engine).get_table_names()) == before
     finally:  # alembic.ini's logging config switches loggers off; later tests read them (even if this one failed)

@@ -60,6 +60,9 @@ SEED: list[tuple[str, str, str, str | None, tuple[str, ...]]] = [
     ("KTJ", "Khairthal-Tijara", "खैरथल-तिजारा", "Khairthal-Tijara", ("KTJ", "KHAIRTHAL", "TIJARA", "KOTKASIM")),
     ("NMK", "Neem Ka Thana", "नीम का थाना", "Neemkathana", ("NMK", "NEEMKATHANA")),
     ("SLB", "Salumbar", "सलूंबर", "Salumbar", ("SLB", "SALUMBAR")),
+    # One of the 8 districts of 2023 kept in Dec 2024 (with Beawar, Balotra, Deeg, Didwana-Kuchaman, Khairthal-Tijara,
+    # Kotputli-Behror, Salumbar). No folder of its own on the newsroom FTP yet (survey 3 Dec 2026). Migration 0017.
+    ("PHL", "Phalodi", "फलोदी", None, ("PHL", "PHALODI", "LOHAWAT")),
     ("SIR", "Sirohi", "सिरोही", "SIROHI", ("SIR", "SIROHI", "ABURAJ", "ABUROAD")),
     ("BLT", "Balotra", "बालोतरा", "balotra", ("BLT", "BAL", "BALOTRA", "SAMDARI")),
     ("DUD", "Dudu", "दूदू", "Dudu(Jaipur Rural)", ("DUD", "DUDU")),

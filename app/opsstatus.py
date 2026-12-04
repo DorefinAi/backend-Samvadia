@@ -526,7 +526,20 @@ def summary(db: Session, day: date) -> dict:
         "stuck": stuck[:STUCK_MAX],
         "failures": failures,
         "queues": _queues(db, start, end, at),
+        "brain": _brain_switches(),
     }
+
+
+def _brain_switches() -> dict:
+    """The brain's switches (all off in phase 1) and the prompt version, so the console shows what is on."""
+    from app.brain.prompt import PROMPT_VERSION
+    s = get_settings()
+    return {"promptVersion": PROMPT_VERSION,
+            "switches": {"BRAIN_ASSIST_ENABLED": s.brain_assist_enabled,
+                         "BRAIN_TRAINING_ENABLED": s.brain_training_enabled,
+                         "LAYER2_PRODUCER_MEMORY_ENABLED": s.layer2_producer_memory_enabled,
+                         "LAYER3_PAST_EXAMPLES_ENABLED": s.layer3_past_examples_enabled,
+                         "EDITORIAL_BRAIN_ENABLED": s.editorial_brain_enabled}}
 
 
 # --- GET /owner/ops/logins ------------------------------------------------------------------------------------------
