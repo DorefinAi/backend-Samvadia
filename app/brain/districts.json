@@ -1,0 +1,944 @@
+{
+ "_note": "The brain's gazetteer (app/brain/rule_tagger.py). Codes are the backend's locations codes; the brain package's own codes (CTG, JDP, BWR...) and bureau codes such as AJM03 -> BEA are kept as slug_codes. places = towns and tehsils that resolve a dateline. scopes = tag-only values (STATE, NATIONAL): never a district and never a folder name; the folder falls back to the reporter's city. The desk owns this file: add codes and places as new ones appear. Ported 3 Dec 2026.",
+ "districts": [
+  {
+   "code": "JPR",
+   "en": "Jaipur",
+   "hi": [
+    "जयपुर"
+   ],
+   "slug_codes": [
+    "JPR",
+    "JP",
+    "JAIPUR",
+    "SANGANER"
+   ],
+   "places": [
+    "सांगानेर",
+    "चौमूं",
+    "दूदू",
+    "फुलेरा",
+    "चाकसू"
+   ],
+   "ftp_folder": "Jaipur"
+  },
+  {
+   "code": "JDH",
+   "en": "Jodhpur",
+   "hi": [
+    "जोधपुर"
+   ],
+   "slug_codes": [
+    "JDH",
+    "JDP",
+    "JDR",
+    "JODHPUR"
+   ],
+   "places": [
+    "करवड़",
+    "ओसियां",
+    "बिलाड़ा",
+    "पीपाड़"
+   ],
+   "ftp_folder": "JODHPUR"
+  },
+  {
+   "code": "KOT",
+   "en": "Kota",
+   "hi": [
+    "कोटा"
+   ],
+   "slug_codes": [
+    "KOT",
+    "KTA",
+    "KOTA",
+    "RAMGANJMANDI",
+    "RAWATBHATA"
+   ],
+   "places": [
+    "सुकेत",
+    "रामगंजमंडी",
+    "सांगोद"
+   ],
+   "ftp_folder": "Kota"
+  },
+  {
+   "code": "UDR",
+   "en": "Udaipur",
+   "hi": [
+    "उदयपुर"
+   ],
+   "slug_codes": [
+    "UDR",
+    "UDP",
+    "UDI",
+    "UDAIPUR"
+   ],
+   "places": [
+    "वल्लभनगर",
+    "मावली",
+    "झाड़ोल",
+    "गोगुन्दा"
+   ],
+   "ftp_folder": "Udaipur"
+  },
+  {
+   "code": "AJM",
+   "en": "Ajmer",
+   "hi": [
+    "अजमेर"
+   ],
+   "slug_codes": [
+    "AJM",
+    "AJMER",
+    "PUSHKAR",
+    "KISHANGARH"
+   ],
+   "places": [
+    "किशनगढ़",
+    "पुष्कर",
+    "नसीराबाद",
+    "केकड़ी",
+    "सरवाड़"
+   ],
+   "ftp_folder": "Ajmer"
+  },
+  {
+   "code": "BKN",
+   "en": "Bikaner",
+   "hi": [
+    "बीकानेर"
+   ],
+   "slug_codes": [
+    "BKN",
+    "BIKANER",
+    "FST"
+   ],
+   "places": [
+    "नोखा",
+    "लूणकरणसर"
+   ],
+   "ftp_folder": "BIKANER"
+  },
+  {
+   "code": "ALW",
+   "en": "Alwar",
+   "hi": [
+    "अलवर"
+   ],
+   "slug_codes": [
+    "ALW",
+    "ALWAR",
+    "ALWER",
+    "THANAGAZI"
+   ],
+   "places": [
+    "राजगढ़",
+    "बहरोड़"
+   ],
+   "ftp_folder": "ALWER"
+  },
+  {
+   "code": "BHL",
+   "en": "Bhilwara",
+   "hi": [
+    "भीलवाड़ा",
+    "भीलवाडा"
+   ],
+   "slug_codes": [
+    "BHL",
+    "BHW",
+    "BHILWARA",
+    "GULABPURA"
+   ],
+   "places": [
+    "रायला",
+    "सहाड़ा",
+    "कोटड़ी",
+    "बड़लियास",
+    "गंगापुर",
+    "मांडल",
+    "आसींद",
+    "सरेरी"
+   ],
+   "ftp_folder": "Bhilwara"
+  },
+  {
+   "code": "SKR",
+   "en": "Sikar",
+   "hi": [
+    "सीकर"
+   ],
+   "slug_codes": [
+    "SKR",
+    "SIKAR",
+    "KHATU"
+   ],
+   "places": [
+    "फतेहपुर",
+    "लक्ष्मणगढ़",
+    "नीमकाथाना",
+    "श्रीमाधोपुर"
+   ],
+   "ftp_folder": "Sikar"
+  },
+  {
+   "code": "BRT",
+   "en": "Bharatpur",
+   "hi": [
+    "भरतपुर"
+   ],
+   "slug_codes": [
+    "BRT",
+    "BTP",
+    "BHARATPUR"
+   ],
+   "places": [
+    "बयाना",
+    "नदबई",
+    "वैर"
+   ],
+   "ftp_folder": "BHARATPUR"
+  },
+  {
+   "code": "SGN",
+   "en": "Sri Ganganagar",
+   "hi": [
+    "श्रीगंगानगर",
+    "गंगानगर"
+   ],
+   "slug_codes": [
+    "SGN",
+    "SGNR",
+    "GGN",
+    "SRIGANGANAGAR",
+    "GANGANAGAR",
+    "SURATGARH",
+    "RAISINGHNAGAR",
+    "SRIVIJAYNAGAR"
+   ],
+   "places": [
+    "सूरतगढ़",
+    "अनूपगढ़",
+    "रायसिंहनगर"
+   ],
+   "ftp_folder": "SRIGANGANAGAR"
+  },
+  {
+   "code": "SWM",
+   "en": "Sawai Madhopur",
+   "hi": [
+    "सवाई माधोपुर"
+   ],
+   "slug_codes": [
+    "SWM",
+    "SAWAIMADHOPUR"
+   ],
+   "places": [
+    "गंगापुर सिटी",
+    "बौंली",
+    "खंडार"
+   ],
+   "ftp_folder": "Sawaimadhopur"
+  },
+  {
+   "code": "BMR",
+   "en": "Barmer",
+   "hi": [
+    "बाड़मेर",
+    "बाडमेर"
+   ],
+   "slug_codes": [
+    "BMR",
+    "BAR",
+    "BARMER"
+   ],
+   "places": [
+    "चौहटन",
+    "गुड़ामालानी"
+   ],
+   "ftp_folder": "Barmer"
+  },
+  {
+   "code": "DEL",
+   "en": "Delhi / National",
+   "hi": [
+    "दिल्ली",
+    "नई दिल्ली"
+   ],
+   "slug_codes": [
+    "DEL",
+    "DELHI"
+   ],
+   "places": [],
+   "ftp_folder": "Delhi"
+  },
+  {
+   "code": "DAU",
+   "en": "Dausa",
+   "hi": [
+    "दौसा"
+   ],
+   "slug_codes": [
+    "DAU",
+    "DUA",
+    "DAUSA",
+    "SIKRAI"
+   ],
+   "places": [
+    "बांदीकुई",
+    "लालसोट",
+    "सिकराय"
+   ],
+   "ftp_folder": "Dausa"
+  },
+  {
+   "code": "BUN",
+   "en": "Bundi",
+   "hi": [
+    "बूंदी",
+    "बूँदी"
+   ],
+   "slug_codes": [
+    "BUN",
+    "BND",
+    "BUNDI",
+    "HINDOLI",
+    "NAINWAN"
+   ],
+   "places": [
+    "केशवरायपाटन",
+    "हिंडोली",
+    "नैनवां"
+   ],
+   "ftp_folder": "Bundi"
+  },
+  {
+   "code": "TNK",
+   "en": "Tonk",
+   "hi": [
+    "टोंक"
+   ],
+   "slug_codes": [
+    "TNK",
+    "TONK"
+   ],
+   "places": [
+    "देवली",
+    "निवाई",
+    "मालपुरा",
+    "उनियारा"
+   ],
+   "ftp_folder": "TONK"
+  },
+  {
+   "code": "PTG",
+   "en": "Pratapgarh",
+   "hi": [
+    "प्रतापगढ़"
+   ],
+   "slug_codes": [
+    "PTG",
+    "PRATAPGARH"
+   ],
+   "places": [
+    "छोटी सादड़ी",
+    "धरियावद"
+   ],
+   "ftp_folder": "Pratapgarh"
+  },
+  {
+   "code": "DID",
+   "en": "Didwana-Kuchaman",
+   "hi": [
+    "डीडवाना-कुचामन",
+    "डीडवाना",
+    "कुचामन"
+   ],
+   "slug_codes": [
+    "DID",
+    "DIDWANA",
+    "KUCHAMAN",
+    "LADNUN",
+    "MAKRANA",
+    "DDK"
+   ],
+   "places": [
+    "लाडनूं",
+    "मकराना",
+    "परबतसर",
+    "नावां"
+   ],
+   "ftp_folder": "DIDWANA-KUCHAMAN"
+  },
+  {
+   "code": "NGR",
+   "en": "Nagaur",
+   "hi": [
+    "नागौर"
+   ],
+   "slug_codes": [
+    "NGR",
+    "NAGAUR",
+    "NAGOUR",
+    "MERTA",
+    "JAYAL",
+    "PARBATSAR"
+   ],
+   "places": [
+    "मूंडवा",
+    "जायल",
+    "खींवसर",
+    "मेड़ता",
+    "डेगाना"
+   ],
+   "ftp_folder": "NAGOUR"
+  },
+  {
+   "code": "PAL",
+   "en": "Pali",
+   "hi": [
+    "पाली"
+   ],
+   "slug_codes": [
+    "PAL",
+    "PALI",
+    "SOJAT",
+    "ROHAT",
+    "SUMERPUR"
+   ],
+   "places": [
+    "सोजत",
+    "सुमेरपुर"
+   ],
+   "ftp_folder": "pali"
+  },
+  {
+   "code": "CHR",
+   "en": "Churu",
+   "hi": [
+    "चूरू"
+   ],
+   "slug_codes": [
+    "CHR",
+    "CHURU",
+    "SUJANGARH",
+    "SARDARSHAHAR",
+    "CHU"
+   ],
+   "places": [
+    "सरदारशहर",
+    "रतनगढ़",
+    "सुजानगढ़"
+   ],
+   "ftp_folder": "CHURU"
+  },
+  {
+   "code": "JLO",
+   "en": "Jalore",
+   "hi": [
+    "जालौर",
+    "जालोर"
+   ],
+   "slug_codes": [
+    "JLO",
+    "JALORE",
+    "SAYLA",
+    "JLR"
+   ],
+   "places": [
+    "भीनमाल",
+    "सांचौर",
+    "आहोर"
+   ],
+   "ftp_folder": "JALORE"
+  },
+  {
+   "code": "JSL",
+   "en": "Jaisalmer",
+   "hi": [
+    "जैसलमेर"
+   ],
+   "slug_codes": [
+    "JSL",
+    "JSM",
+    "JAISALMER",
+    "JAISLAMER"
+   ],
+   "places": [
+    "फतेहगढ़",
+    "पोकरण",
+    "मोहनगढ़"
+   ],
+   "ftp_folder": "jaisalmer"
+  },
+  {
+   "code": "JLW",
+   "en": "Jhalawar",
+   "hi": [
+    "झालावाड़",
+    "झालावाड"
+   ],
+   "slug_codes": [
+    "JLW",
+    "JHL",
+    "JHALAWAR",
+    "JHALAWAD",
+    "PIRAWA",
+    "BAKANI",
+    "AKLERA",
+    "KHANPUR"
+   ],
+   "places": [
+    "पिड़ावा",
+    "झालरापाटन",
+    "बकानी",
+    "मनोहरथाना",
+    "अकलेरा",
+    "खानपुर",
+    "भवानीमंडी",
+    "सेमलीखाम"
+   ],
+   "ftp_folder": "Jhalawad"
+  },
+  {
+   "code": "BRN",
+   "en": "Baran",
+   "hi": [
+    "बारां"
+   ],
+   "slug_codes": [
+    "BRN",
+    "BARAN",
+    "KELWARA",
+    "SHAHBAD"
+   ],
+   "places": [
+    "अंता",
+    "छबड़ा",
+    "किशनगंज",
+    "शाहाबाद"
+   ],
+   "ftp_folder": "BARAN"
+  },
+  {
+   "code": "BSW",
+   "en": "Banswara",
+   "hi": [
+    "बांसवाड़ा",
+    "बाँसवाड़ा"
+   ],
+   "slug_codes": [
+    "BSW",
+    "BNS",
+    "BANSWARA",
+    "GHATOL",
+    "BAGIDORA"
+   ],
+   "places": [
+    "बागीदौरा",
+    "कुशलगढ़",
+    "घाटोल"
+   ],
+   "ftp_folder": "Banswara"
+  },
+  {
+   "code": "DNP",
+   "en": "Dungarpur",
+   "hi": [
+    "डूंगरपुर"
+   ],
+   "slug_codes": [
+    "DNP",
+    "DUG",
+    "DUNG",
+    "DUNGARPUR",
+    "SAGWARA",
+    "DUN"
+   ],
+   "places": [
+    "सागवाड़ा",
+    "आसपुर"
+   ],
+   "ftp_folder": "DUNGARPUR"
+  },
+  {
+   "code": "CHI",
+   "en": "Chittorgarh",
+   "hi": [
+    "चित्तौड़गढ़",
+    "चित्तौड़",
+    "चित्तोड़गढ़"
+   ],
+   "slug_codes": [
+    "CHI",
+    "CHITORGARH",
+    "CHITTORGARH",
+    "BEGUN",
+    "NIMBAHERA",
+    "CTG",
+    "CHITTOR"
+   ],
+   "places": [
+    "निम्बाहेड़ा",
+    "बेगूं",
+    "कपासन"
+   ],
+   "ftp_folder": "CHITORGARH"
+  },
+  {
+   "code": "RJS",
+   "en": "Rajsamand",
+   "hi": [
+    "राजसमंद"
+   ],
+   "slug_codes": [
+    "RJS",
+    "RSM",
+    "RAJ",
+    "RAJSAMAND",
+    "RSD"
+   ],
+   "places": [
+    "नाथद्वारा",
+    "कुंभलगढ़",
+    "देवगढ़"
+   ],
+   "ftp_folder": "Rajsamand"
+  },
+  {
+   "code": "HMH",
+   "en": "Hanumangarh",
+   "hi": [
+    "हनुमानगढ़"
+   ],
+   "slug_codes": [
+    "HMH",
+    "HUN",
+    "HANUMANGARH",
+    "HMG"
+   ],
+   "places": [
+    "नोहर",
+    "भादरा"
+   ],
+   "ftp_folder": "HAUMANGARH"
+  },
+  {
+   "code": "JJN",
+   "en": "Jhunjhunu",
+   "hi": [
+    "झुंझुनूं",
+    "झुंझुनू"
+   ],
+   "slug_codes": [
+    "JJN",
+    "JHUNJHUNU",
+    "CHIRAWA",
+    "SINGHANA",
+    "UDAIPURWATI"
+   ],
+   "places": [
+    "खेतड़ी",
+    "गुढ़ागौड़जी",
+    "नवलगढ़",
+    "चिड़ावा",
+    "पिलानी"
+   ],
+   "ftp_folder": "Jhunjhunu"
+  },
+  {
+   "code": "KRL",
+   "en": "Karauli",
+   "hi": [
+    "करौली"
+   ],
+   "slug_codes": [
+    "KRL",
+    "KRO",
+    "KARAULI"
+   ],
+   "places": [
+    "टोडाभीम",
+    "हिंडौन",
+    "पाडला",
+    "सपोटरा"
+   ],
+   "ftp_folder": "KARAULI"
+  },
+  {
+   "code": "DHO",
+   "en": "Dholpur",
+   "hi": [
+    "धौलपुर"
+   ],
+   "slug_codes": [
+    "DHO",
+    "DHL",
+    "DHOLPUR"
+   ],
+   "places": [
+    "राजाखेड़ा"
+   ],
+   "ftp_folder": "dholpur"
+  },
+  {
+   "code": "DEG",
+   "en": "Deeg",
+   "hi": [
+    "डीग"
+   ],
+   "slug_codes": [
+    "DEG",
+    "DEEG"
+   ],
+   "places": [
+    "कामां"
+   ],
+   "ftp_folder": "DEEG"
+  },
+  {
+   "code": "BEA",
+   "en": "Beawar",
+   "hi": [
+    "ब्यावर"
+   ],
+   "slug_codes": [
+    "BEA",
+    "BEAWAR",
+    "BWR",
+    "AJM03"
+   ],
+   "places": [
+    "जैतारण",
+    "मसूदा",
+    "टॉडगढ़"
+   ],
+   "ftp_folder": "Beawar"
+  },
+  {
+   "code": "KPB",
+   "en": "Kotputli-Behror",
+   "hi": [
+    "कोटपूतली-बहरोड़",
+    "कोटपूतली"
+   ],
+   "slug_codes": [
+    "KPB",
+    "KOTPUTLI",
+    "BEHROR"
+   ],
+   "places": [
+    "पावटा",
+    "विराटनगर"
+   ],
+   "ftp_folder": "KOTPUTLI - BEHROR"
+  },
+  {
+   "code": "KTJ",
+   "en": "Khairthal-Tijara",
+   "hi": [
+    "खैरथल-तिजारा",
+    "खैरथल",
+    "तिजारा"
+   ],
+   "slug_codes": [
+    "KTJ",
+    "KHAIRTHAL",
+    "TIJARA",
+    "KOTKASIM",
+    "KTT"
+   ],
+   "places": [
+    "किशनगढ़बास"
+   ],
+   "ftp_folder": "Khairthal-Tijara"
+  },
+  {
+   "code": "NMK",
+   "en": "Neem Ka Thana",
+   "hi": [
+    "नीम का थाना"
+   ],
+   "slug_codes": [
+    "NMK",
+    "NEEMKATHANA"
+   ],
+   "places": [],
+   "ftp_folder": "Neemkathana"
+  },
+  {
+   "code": "SLB",
+   "en": "Salumbar",
+   "hi": [
+    "सलूंबर"
+   ],
+   "slug_codes": [
+    "SLB",
+    "SALUMBAR"
+   ],
+   "places": [],
+   "ftp_folder": "Salumbar"
+  },
+  {
+   "code": "PHL",
+   "en": "Phalodi",
+   "hi": [
+    "फलोदी"
+   ],
+   "slug_codes": [
+    "PHL",
+    "PHALODI",
+    "LOHAWAT"
+   ],
+   "places": [
+    "लोहावट"
+   ],
+   "ftp_folder": null
+  },
+  {
+   "code": "SIR",
+   "en": "Sirohi",
+   "hi": [
+    "सिरोही"
+   ],
+   "slug_codes": [
+    "SIR",
+    "SIROHI",
+    "ABURAJ",
+    "ABUROAD",
+    "SRH"
+   ],
+   "places": [
+    "आबूरोड",
+    "माउंट आबू",
+    "पिंडवाड़ा",
+    "शिवगंज"
+   ],
+   "ftp_folder": "SIROHI"
+  },
+  {
+   "code": "BLT",
+   "en": "Balotra",
+   "hi": [
+    "बालोतरा"
+   ],
+   "slug_codes": [
+    "BLT",
+    "BAL",
+    "BALOTRA",
+    "SAMDARI"
+   ],
+   "places": [
+    "पचपदरा",
+    "सिवाना"
+   ],
+   "ftp_folder": "balotra"
+  },
+  {
+   "code": "DUD",
+   "en": "Dudu",
+   "hi": [
+    "दूदू"
+   ],
+   "slug_codes": [
+    "DUD",
+    "DUDU"
+   ],
+   "places": [],
+   "ftp_folder": "Dudu(Jaipur Rural)"
+  },
+  {
+   "code": "JRL",
+   "en": "Jaipur Rural",
+   "hi": [
+    "जयपुर ग्रामीण"
+   ],
+   "slug_codes": [
+    "JRL",
+    "CHOMU",
+    "RENWAL",
+    "KALADERA",
+    "PAOTA",
+    "SHAHPURA"
+   ],
+   "places": [],
+   "ftp_folder": "JAIPUR RULAR"
+  },
+  {
+   "code": "HR",
+   "en": "Haryana",
+   "hi": [
+    "हरियाणा"
+   ],
+   "slug_codes": [
+    "HR",
+    "HARYANA",
+    "CHD"
+   ],
+   "places": [],
+   "ftp_folder": "HARYANA"
+  },
+  {
+   "code": "MP",
+   "en": "Madhya Pradesh",
+   "hi": [
+    "मध्य प्रदेश"
+   ],
+   "slug_codes": [
+    "MP"
+   ],
+   "places": [],
+   "ftp_folder": "MADHYA PRADESH"
+  },
+  {
+   "code": "UP",
+   "en": "Uttar Pradesh",
+   "hi": [
+    "उत्तर प्रदेश"
+   ],
+   "slug_codes": [
+    "UP"
+   ],
+   "places": [],
+   "ftp_folder": "UP"
+  },
+  {
+   "code": "UK",
+   "en": "Uttarakhand",
+   "hi": [
+    "उत्तराखंड"
+   ],
+   "slug_codes": [
+    "UK"
+   ],
+   "places": [],
+   "ftp_folder": "UTTARAKHAND"
+  }
+ ],
+ "scopes": [
+  {
+   "code": "STATE",
+   "en": "Rajasthan (State)",
+   "hi": [
+    "राजस्थान सरकार",
+    "मुख्यमंत्री निवास"
+   ],
+   "slug_codes": [
+    "STATE",
+    "CM",
+    "CMR",
+    "HCM"
+   ]
+  },
+  {
+   "code": "NATIONAL",
+   "en": "National",
+   "hi": [],
+   "slug_codes": [
+    "NATIONAL",
+    "NAT"
+   ]
+  }
+ ]
+}

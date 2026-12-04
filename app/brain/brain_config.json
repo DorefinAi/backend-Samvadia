@@ -1,0 +1,41 @@
+{
+ "_note": "Brain config (app/brain/config.py). Owned by the assignment desk chief; the sensitivity triggers are signed off by the channel's editorial / legal head. Changing beats, triggers or the slug rule changes the prompt: bump PROMPT_VERSION in app/brain/prompt.py at the same time. Drafted 3 Dec 2026, pending sign-off.",
+ "status": "DRAFT - pending desk chief and editorial/legal sign-off",
+ "beats": [
+  "Politics",
+  "Crime",
+  "Accident",
+  "Courts",
+  "Civic",
+  "Education",
+  "Weather",
+  "Health",
+  "Business",
+  "Agriculture",
+  "Sports",
+  "Entertainment",
+  "Religion & Culture"
+ ],
+ "urgency": {
+  "BREAKING": "must go on air in the next bulletin",
+  "TODAY": "for today's bulletins",
+  "CAN_WAIT": "feature, evergreen or event coverage"
+ },
+ "sensitivity": {
+  "VERIFY": [
+   "a death or injury count",
+   "an allegation against a named person",
+   "a claim made by only one side",
+   "a story sourced from social media or 'sources'",
+   "hospital or police negligence claims"
+  ],
+  "LEGAL": [
+   "a minor as victim or accused (Juvenile Justice Act)",
+   "the identity of a sexual-offence victim (BNS s.72, which replaced IPC s.228A)",
+   "a communal or caste angle",
+   "pending court matters",
+   "suicide (Press Council reporting guidelines)"
+  ]
+ },
+ "slug_rule": "Write a slug only when SLUG_TYPED_BY_REPORTER is '-'; otherwise return that slug unchanged. Format DDMMYY_CITY_SUBJECT_TYPE_REPORTER in Roman (ASCII) capitals joined by underscores, at most 3 subject words; it is also the FTP folder name. CITY is the code of the DISTRICT given above (the desk-confirmed district), never the reporter's home city; for a STATE or NATIONAL story use the reporter's city."
+}
