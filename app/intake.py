@@ -318,6 +318,8 @@ def finalize(db: Session, item: Item) -> None:
     if waiting:
         raise RetryLater(15, f"{waiting} file(s) still arriving")
     duplicates.queue(db, item)
+    if get_settings().brain_embeddings_enabled:  # brain stage B (off in phase 1)
+        enqueue(db, "brain_embed", {"item_id": str(item.id)}, dedupe_key=f"brain_embed:{item.id}")
     if not item.slug:
         try:
             item.slug = slug_for(db, item)

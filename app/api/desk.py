@@ -495,6 +495,25 @@ def duplicate(item_id: uuid.UUID, body: DuplicateIn, caller: Caller = Depends(re
     return _decide(db, caller, item, "duplicate", snapshot, body, duplicate_of=target.id)
 
 
+class DuplicateOutcomeIn(BaseModel):
+    outcome: str  # confirmed | dismissed
+
+
+@router.post("/items/{item_id}/duplicates/{other_id}")
+def duplicate_outcome(item_id: uuid.UUID, other_id: uuid.UUID, body: DuplicateOutcomeIn,
+                      caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
+    """The desk's answer to a duplicate suggestion (either rule): confirmed or dismissed, stored on the pair (training
+    data for the threshold later). It changes nothing else: rejecting the copy is still the desk's Reject."""
+    from app.brain import dedup
+    if body.outcome not in ("confirmed", "dismissed"):
+        raise HTTPException(422, "outcome must be confirmed or dismissed.")
+    item = _item(db, item_id)
+    if not dedup.set_outcome(db, item.id, other_id, body.outcome, caller.user.id):
+        raise HTTPException(404, "No such suggestion for this story.")
+    db.commit()
+    return {"item_id": str(item.id), "duplicates": duplicates.matches_for(db, [item.id]).get(item.id, [])}
+
+
 @router.post("/items/{item_id}/reopen")
 def reopen(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller = Depends(require("desk.review")),
            db: Session = Depends(get_db)):

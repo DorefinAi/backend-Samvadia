@@ -28,6 +28,7 @@ QUEUE_FOR = {
     "ftp_rename": "media", "purge_storage": "media", "purge_previews": "media",
     "footage_previews": "previews",
     "duplicate_check": "checks",
+    "brain_embed": "gpu",
 }
 ALL_QUEUES = ["default", "media", "previews", "gpu", "cloud", "checks"]
 STALE_AFTER = timedelta(minutes=30)

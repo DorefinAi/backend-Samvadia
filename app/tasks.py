@@ -700,6 +700,23 @@ def duplicate_check(db: Session, payload: dict) -> None:
     from app.services import duplicates
 
     duplicates.run(db, payload["item_id"])
+    if get_settings().brain_dedup_enabled:  # stage B's exact check needs no embedding
+        from app.brain import dedup
+        item = db.get(Item, payload["item_id"])
+        if item is not None:
+            dedup.suggest(db, item)
+
+
+def brain_embed(db: Session, payload: dict) -> None:
+    """gpu queue: the story's bge-m3 embedding, then stage B with it (BRAIN_EMBEDDINGS_ENABLED / BRAIN_DEDUP_ENABLED)."""
+    from app.brain import dedup, embedder
+    item = db.get(Item, payload["item_id"])
+    if item is None or not get_settings().brain_embeddings_enabled:
+        return
+    item.embedding = embedder.embed(f"{item.headline or ''}\n{item.body or ''}")
+    db.flush()
+    if get_settings().brain_dedup_enabled:
+        dedup.suggest(db, item)
 
 
 HANDLERS = {
@@ -715,6 +732,7 @@ HANDLERS = {
     "footage_previews": (make_footage_previews, footage_previews_failed),
     "cleanup": (cleanup, None),
     "duplicate_check": (duplicate_check, None),
+    "brain_embed": (brain_embed, None),
     "mail_reconcile": (mail_reconcile, None),
     "retry_intake_failures": (retry_intake_failures, None),
 }

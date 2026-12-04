@@ -133,7 +133,8 @@ def check(db: Session, item: Item) -> list[DuplicateMatch]:
     window = timedelta(hours=get_settings().duplicate_window_hours)
     # One check at a time across workers: two checks deleting each other's pairs could otherwise deadlock
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext('duplicate_check'))"))
-    db.execute(delete(DuplicateMatch).where(or_(DuplicateMatch.item_id == item.id, DuplicateMatch.other_id == item.id))
+    db.execute(delete(DuplicateMatch).where(or_(DuplicateMatch.item_id == item.id, DuplicateMatch.other_id == item.id),
+                                            DuplicateMatch.found_by == "reporter")  # stage B keeps its own rows
                .execution_options(synchronize_session=False))
     for obj in [o for o in db.identity_map.values() if isinstance(o, DuplicateMatch)]:
         db.expunge(obj)  # deleted above; a stale copy must not clash with the rows added below
@@ -156,6 +157,7 @@ def check(db: Session, item: Item) -> list[DuplicateMatch]:
         level = level_of(value)
         if level:
             kept.append(DuplicateMatch(item_id=item.id, other_id=other.id, score=value, level=level,
+                                       kind="duplicate" if level == "likely" else "possible", found_by="reporter",
                                        reasons=["same reporter", *reasons]))
     db.add_all(kept)
     db.flush()
@@ -167,7 +169,8 @@ def check(db: Session, item: Item) -> list[DuplicateMatch]:
 
 
 def matches_for(db: Session, item_ids: list[uuid.UUID], top: int = TOP) -> dict[uuid.UUID, list[dict]]:
-    """Each item's best matches, either side of the pair, best first: one query for a page of items."""
+    """Each item's best matches, either side of the pair, best first: one query for a page of items. Both rules can
+    flag the same pair; it is shown once, with the stronger kind (duplicate > update > companion > possible)."""
     if not item_ids:
         return {}
     rows = db.execute(select(DuplicateMatch).where(or_(DuplicateMatch.item_id.in_(item_ids),
@@ -178,19 +181,27 @@ def matches_for(db: Session, item_ids: list[uuid.UUID], top: int = TOP) -> dict[
         for mine, theirs in ((r.item_id, r.other_id), (r.other_id, r.item_id)):
             if mine in wanted:
                 seen = pairs.setdefault(mine, {})
-                if theirs not in seen or seen[theirs].score < r.score:
+                if theirs not in seen or _strength(seen[theirs]) < _strength(r):
                     seen[theirs] = r
     other_ids = {o for d in pairs.values() for o in d}
     others = {i.id: i for i in db.scalars(select(Item).where(Item.id.in_(other_ids)))} if other_ids else {}
     out: dict[uuid.UUID, list[dict]] = {}
     for mine, d in pairs.items():
-        best = sorted(d.items(), key=lambda kv: -kv[1].score)[:top]
+        best = sorted(d.items(), key=lambda kv: _strength(kv[1]), reverse=True)[:top]
         out[mine] = [_match_out(others.get(theirs), theirs, m) for theirs, m in best if theirs in others]
     return out
 
 
+KIND_RANK = {"duplicate": 4, "update": 3, "companion": 2, "possible": 1}
+
+
+def _strength(m: DuplicateMatch) -> tuple:
+    return KIND_RANK.get(m.kind or "possible", 0), m.score
+
+
 def _match_out(other: Item, other_id: uuid.UUID, m: DuplicateMatch) -> dict:
-    return {"item_id": str(other_id), "score": round(m.score, 2), "level": m.level, "reasons": list(m.reasons or []),
+    return {"item_id": str(other_id), "score": round(m.score, 2), "level": m.level, "kind": m.kind,
+            "found_by": m.found_by, "outcome": m.outcome, "reasons": list(m.reasons or []),
             "headline": other.headline, "slug": other.slug or other.reporter_slug,
             "sender_name": other.sender_name, "review_state": other.review_state,
             "received_at": other.received_at.isoformat() if other.received_at else None}
