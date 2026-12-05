@@ -36,3 +36,18 @@ def test_feed_has_ttl_one_minute_and_creator():
     root = etree.fromstring(xml)
     assert root.findtext("channel/ttl") == "1"
     assert root.findtext("channel/item/{http://purl.org/dc/elements/1.1/}creator") == "Vartamaan AI"
+
+
+def test_emoji_and_control_characters_never_reach_octopus():
+    """5 Dec 2026: a story whose reporter line was a WhatsApp profile name in emoji showed empty in Octopus."""
+    from app.services.rss import octopus_safe
+    text = "जयपुर:\n\nख़बर \U0001F643\U0001F643 यहाँ‍ है\x07 ✓️\n((संवाददाता: \U0001F643\U0001F643, जयपुर ब्यूरो))"
+    out = octopus_safe(text)
+    assert all(ord(c) <= 0xFFFF for c in out) and "\x07" not in out and "️" not in out
+    assert "ख़बर यहाँ‍ है ✓" in out  # Hindi, nukta, ZWJ and ordinary symbols stay; no doubled space
+    assert out.endswith("((संवाददाता: , जयपुर ब्यूरो))")
+    feed = build_feed([{"title": "051226_JPR_X_AV_Y \U0001F525", "description": text, "district": "Jaipur",
+                        "guid": "g1", "slug": "051226_JPR_X_AV_Y", "published_at": datetime.now(timezone.utc)}],
+                      self_url="http://x/feed.xml", link_base="http://x/wire")
+    item = etree.fromstring(feed).find("channel/item")
+    assert item.findtext("title") == "051226_JPR_X_AV_Y" and "\U0001F643" not in item.findtext("description")

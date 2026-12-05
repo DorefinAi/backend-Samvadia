@@ -34,6 +34,18 @@ SOURCE_LINE = "स्रोत: वर्तमान एआई"
 PRIORITY_HI = {"normal": "सामान्य", "high": "उच्च", "breaking": "ब्रेकिंग"}
 
 
+# Emoji and other characters beyond the Basic Multilingual Plane (4 bytes in UTF-8), emoji variation selectors, and
+# control characters other than new line and tab. Octopus showed a story with an emoji in it as empty (5 Dec 2026).
+# Hindi, English, ZWJ / ZWNJ (used in Devanagari) and punctuation are kept.
+_NOT_FOR_OCTOPUS = re.compile("[\U00010000-\U0010FFFF\uFE0E\uFE0F\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
+
+
+def octopus_safe(text: str | None) -> str:
+    """The text Octopus can take: no emoji or control characters, no spaces left doubled where one was removed."""
+    cleaned = _NOT_FOR_OCTOPUS.sub("", text or "")
+    return re.sub(r"[ \t]{2,}", " ", re.sub(r"[ \t]+(?=\n|$)", "", cleaned))
+
+
 def guid_for(story_id, version: int) -> str:
     """story_id: the stories row id, generated before the row is written."""
     return f"vartmaan-{story_id}-v{version}"
@@ -110,8 +122,8 @@ def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str
     _text(channel, "lastBuildDate", rfc2822(newest))
     for s in stories:
         item = etree.SubElement(channel, "item")
-        _cdata(item, "title", s["title"])
-        _cdata(item, "description", s["description"])
+        _cdata(item, "title", octopus_safe(s["title"]))  # also cleans stories saved before this rule
+        _cdata(item, "description", octopus_safe(s["description"]))
         _text(item, "link", f"{link_base.rstrip('/')}/{s['slug']}")
         _text(item, "guid", s["guid"], isPermaLink="false")
         _cdata(item, "category", s["district"])

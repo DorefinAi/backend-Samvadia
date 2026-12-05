@@ -50,10 +50,14 @@ def latest_story(db: Session, item: Item) -> Story | None:
     return db.scalar(select(Story).where(Story.item_id == item.id).order_by(Story.version.desc()).limit(1))
 
 
+UNKNOWN_REPORTER = "अज्ञात"  # Hindi: unknown
+
+
 def story_text(db: Session, item: Item, kind: str, replaces_slug: str | None) -> str:
     _, _, city_hi = location_for(db, item)
     reporter = item.reporter
-    reporter_name = (reporter.name_hi or reporter.name) if reporter else (item.sender_name or "")
+    # Only a reporter from the list is named; a sender's WhatsApp profile name never reaches the feed (5 Dec 2026)
+    reporter_name = (reporter.name_hi or reporter.name) if reporter else UNKNOWN_REPORTER
     return description_for(kind=kind, city_hi=city_hi, body=item.body, reporter=reporter_name,
                            replaces_slug=replaces_slug, ftp_path=ftp_path_for(item), priority=item.priority or "normal")
 
