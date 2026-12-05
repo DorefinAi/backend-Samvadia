@@ -62,6 +62,11 @@ def apply(db: Session, item: Item, values: dict, confirm: list[str] | None = Non
     """Set tag values the desk sent (beat, event_id, event_name, entities, urgency, sensitivity, district_code) and
     the tags it confirmed unchanged. Every one becomes source human. Returns the tags touched. 422 on a bad value."""
     touched: list[str] = []
+    name = (values.get("event_name") or "").strip() if "event_name" in values else None
+    if name is not None and not name:
+        raise HTTPException(422, "event_name cannot be blank; send event_id null to clear the event.")
+    if name and "event_id" in values:
+        raise HTTPException(422, "Send event_name (a new event) or event_id (an existing one), not both.")
     if "beat" in values:
         beat = values["beat"]
         if beat is not None and beat not in config.load().beats:
@@ -84,12 +89,14 @@ def apply(db: Session, item: Item, values: dict, confirm: list[str] | None = Non
         code = (values["district_code"] or "").upper() or None
         if code and not db.scalar(select(Location.code).where(Location.code == code, Location.active)):
             raise HTTPException(422, f"Unknown district {code}.")
-        item.district_code = code
-        item.district = db.get(Location, code) if code else None
+        if code != item.district_code:
+            item.district_code = code
+            item.district = db.get(Location, code) if code else None
+            _restart_footage(item)
         touched.append("district")
     created = False
-    if values.get("event_name"):
-        ev = StoryEvent(id=uuid.uuid4(), org_id=item.org_id, name=values["event_name"].strip()[:160], beat=item.beat,
+    if name:
+        ev = StoryEvent(id=uuid.uuid4(), org_id=item.org_id, name=name[:160], beat=item.beat,
                         district_code=item.district_code)
         db.add(ev)
         db.flush()
@@ -109,12 +116,24 @@ def apply(db: Session, item: Item, values: dict, confirm: list[str] | None = Non
             raise HTTPException(422, f"Unknown tag {tag!r}; the tags are {', '.join(TAGS)}.")
         touched.append(tag)
     if touched:
-        _mark(item, *touched, **({"event_new": True} if created else
-                                 {"event_new": False} if "event" in touched and not created else {}))
+        # event_new changes only when an event was sent in this request; confirming keeps what it was
+        sent_event = created or "event_id" in values
+        _mark(item, *touched, **({"event_new": created} if sent_event else {}))
     if "event" in touched:
         db.flush()
         db.refresh(item, ["story_event"])  # the name the desk sees in the answer
     return touched
+
+
+def _restart_footage(item: Item) -> None:
+    """The desk moved the story to another district: the footage search starts again there (a folder the desk picked
+    by hand stays)."""
+    from app.services import footage
+    if item.footage_status == "manual":
+        return
+    item.footage_status, item.footage_path, item.footage_files, item.footage_bytes = "not_checked", None, [], 0
+    item.footage_wait_until = None
+    footage.start(item)
 
 
 def confirm_all(item: Item) -> None:

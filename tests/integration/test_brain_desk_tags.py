@@ -86,3 +86,47 @@ def test_a_decision_without_confirmation_is_not_complete(desk):  # noqa: F811
     desk.post(f"/desk/items/{iid}/reject", json={"reason": "quality"})
     final, _, shown, done = _decision(iid)
     assert done is False and shown is False and final["beat"] == "Civic" and final["sources"]["beat"] == "human"
+
+
+def test_a_second_save_keeps_the_event_new(desk):  # noqa: F811
+    """Review fix 2: confirming (or editing other tags) later never forgets that the desk started the event."""
+    iid = _story()
+    _patch(desk, iid, event_name="Sanganer school bus")
+    _patch(desk, iid, urgency="TODAY", confirm_tags=["reporter", "district", "beat", "event", "entities", "urgency",
+                                                     "sensitivity"])
+    desk.post(f"/desk/items/{iid}/reject", json={"reason": "quality"})
+    assert _decision(iid)[0]["event"]["is_new"] is True
+
+
+def test_blank_or_double_event_is_refused(desk):  # noqa: F811
+    """Review fix 10."""
+    iid = _story()
+    assert _patch(desk, iid, event_name="   ").status_code == 422
+    ev = _patch(desk, iid, event_name="Jaipur fire").json()["item"]["brain_tags"]["event"]["id"]
+    assert _patch(desk, iid, event_name="Other", event_id=ev).status_code == 422
+
+
+def test_a_desk_set_district_is_not_overwritten(desk):  # noqa: F811
+    """Review fix 5: the rules (a later slug, the reporter) never replace a district the desk set or confirmed."""
+    from app.db import session_scope
+    from app.intake import assign_district
+    from app.models import Item
+    iid = _story()
+    _patch(desk, iid, district_code="AJM")
+    with session_scope() as db:
+        item = db.get(Item, iid)
+        item.parsed = {"city_token": "JPR"}
+        assign_district(db, item)
+        assert item.district_code == "AJM"
+
+
+def test_meta_tag_switch_and_a_broken_config(desk, monkeypatch, tmp_path):  # noqa: F811
+    """Review fixes 1 and 6: the tag row is off by default; a broken brain config never breaks /desk/meta."""
+    from app.brain import config
+    meta = desk.get("/desk/meta").json()
+    assert meta["brain"]["tags_ui"] is False and meta["reject_reasons"]
+    bad = tmp_path / "brain_config.json"
+    bad.write_text("{not json")
+    monkeypatch.setattr(config, "load", lambda: (_ for _ in ()).throw(ValueError("broken")))
+    meta = desk.get("/desk/meta").json()
+    assert meta["brain"] is None and meta["reject_reasons"]

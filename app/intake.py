@@ -195,7 +195,10 @@ def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, 
 
 
 def assign_district(db: Session, item: Item, districts: list[district_service.District] | None = None) -> None:
-    """The slug's city token first, then the reporter's district, then the reporter's (or the item's) city."""
+    """The slug's city token first, then the reporter's district, then the reporter's (or the item's) city. A district
+    the desk set or confirmed (brain tag source "human") is never overwritten."""
+    if (item.tag_sources or {}).get("district") == "human":
+        return
     districts = districts if districts is not None else district_service.load(db)
     codes = {d.code for d in districts}
     found = district_service.match_token((item.parsed or {}).get("city_token"), districts)

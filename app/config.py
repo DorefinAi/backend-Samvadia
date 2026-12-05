@@ -167,6 +167,9 @@ class Settings(BaseSettings):
 
     # Brain, phase 1 (app/brain). Every switch is off: the desk works exactly as without the brain.
     brain_assist_enabled: bool = False  # show AI suggestions on the desk (stage D)
+    # The desk's tag row, Edit tags and the "Tags are right" tick (stage A2). Off: the desk looks as before; the API
+    # still keeps tags and saves labels, so turning it on loses nothing.
+    brain_tags_ui_enabled: bool = False
     brain_training_enabled: bool = False
     layer2_producer_memory_enabled: bool = False
     layer3_past_examples_enabled: bool = False

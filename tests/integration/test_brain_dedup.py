@@ -126,3 +126,23 @@ def test_switched_off_by_default(monkeypatch):
     from app.brain import NotEnabled, embedder
     with pytest.raises(NotEnabled):
         embedder.embed("x")
+
+
+def test_the_desks_answer_survives_a_re_check(desk):  # noqa: F811
+    """Review fix 3: every text edit re-runs both checks; the desk's dismiss stays on the pair."""
+    from app.db import session_scope
+    from app.models import DuplicateMatch, Item
+    from app.services import duplicates
+    me = "919800002222"
+    a = _item(emb=vec(0.0), body=TEXT + " पुलिस मौके पर पहुंची।", sender=me, mins=30)
+    b = _item(emb=vec(0.0), body=TEXT + " पुलिस मौके पर पहुंची और घायलों को अस्पताल भेजा।", sender=me)
+    with session_scope() as db:
+        duplicates.check(db, db.get(Item, b))
+    _suggest(b)
+    assert desk.post(f"/desk/items/{b}/duplicates/{a}", json={"outcome": "dismissed"}).status_code == 200
+    with session_scope() as db:  # both checks run again, as after an edit
+        duplicates.check(db, db.get(Item, b))
+    _suggest(b)
+    with session_scope() as db:
+        rows = db.query(DuplicateMatch).filter(DuplicateMatch.item_id == b).all()
+        assert rows and {m.outcome for m in rows} == {"dismissed"}

@@ -127,12 +127,33 @@ def same_reporter(item: Item):
     return or_(*conditions) if conditions else None
 
 
+LOCK = text("SELECT pg_advisory_xact_lock(hashtext('duplicate_check'))")  # shared by stage B (app/brain/dedup.py)
+
+
+def saved_outcomes(db: Session, item_id) -> dict:
+    """The desk's answers (confirmed / dismissed) on the item's pairs, by pair, from either rule. Read before a check
+    replaces its rows, so an answer survives the re-check that every text edit triggers."""
+    rows = db.execute(select(DuplicateMatch.item_id, DuplicateMatch.other_id, DuplicateMatch.outcome,
+                             DuplicateMatch.outcome_by, DuplicateMatch.outcome_at)
+                      .where(or_(DuplicateMatch.item_id == item_id, DuplicateMatch.other_id == item_id),
+                             DuplicateMatch.outcome.is_not(None))).all()
+    return {frozenset((r.item_id, r.other_id)): (r.outcome, r.outcome_by, r.outcome_at) for r in rows}
+
+
+def keep_outcomes(rows: list[DuplicateMatch], saved: dict) -> None:
+    for m in rows:
+        answer = saved.get(frozenset((m.item_id, m.other_id)))
+        if answer:
+            m.outcome, m.outcome_by, m.outcome_at = answer
+
+
 def check(db: Session, item: Item) -> list[DuplicateMatch]:
     """Compare the item with its reporter's stories in the window and replace its rows (a pair is stored once, under
     the story checked last). Returns the rows kept, best first."""
     window = timedelta(hours=get_settings().duplicate_window_hours)
     # One check at a time across workers: two checks deleting each other's pairs could otherwise deadlock
-    db.execute(text("SELECT pg_advisory_xact_lock(hashtext('duplicate_check'))"))
+    db.execute(LOCK)
+    saved = saved_outcomes(db, item.id)
     db.execute(delete(DuplicateMatch).where(or_(DuplicateMatch.item_id == item.id, DuplicateMatch.other_id == item.id),
                                             DuplicateMatch.found_by == "reporter")  # stage B keeps its own rows
                .execution_options(synchronize_session=False))
@@ -159,6 +180,7 @@ def check(db: Session, item: Item) -> list[DuplicateMatch]:
             kept.append(DuplicateMatch(item_id=item.id, other_id=other.id, score=value, level=level,
                                        kind="duplicate" if level == "likely" else "possible", found_by="reporter",
                                        reasons=["same reporter", *reasons]))
+    keep_outcomes(kept, saved)
     db.add_all(kept)
     db.flush()
     kept.sort(key=lambda m: -m.score)

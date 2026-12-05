@@ -37,6 +37,8 @@ def llama(monkeypatch):
     def install(*replies):
         mock = MockLlama(replies)
         monkeypatch.setattr("app.brain.llm_client.httpx.post", mock)
+        monkeypatch.setattr("app.brain.llm_client.httpx.get", lambda url, timeout=None: httpx.Response(
+            200, request=httpx.Request("GET", url), json=[{"id": 0, "path": "champion.gguf", "scale": 1.0}]))
         return mock
     return install
 
@@ -136,7 +138,7 @@ def test_serving_uses_the_champion_only_on_the_current_prompt(tmp_path, monkeypa
     meta.mkdir(parents=True)
     (meta / "train_meta.json").write_text(json.dumps({"prompt_version": "desk-p0-old"}))
     m = serving.active_model()
-    assert m.adapter_version is None and m.lora == [{"id": 0, "scale": 0.0}]
+    assert m.adapter_version is None and m.lora == []  # base: llm_client switches every loaded adapter off
     assert any("using the base model" in r.getMessage() for r in caplog.records)
     (meta / "train_meta.json").write_text(json.dumps({"prompt_version": PROMPT_VERSION}))
     m = serving.active_model()
@@ -146,3 +148,28 @@ def test_serving_uses_the_champion_only_on_the_current_prompt(tmp_path, monkeypa
 def test_layer3_is_empty_while_off():
     from app.brain import retrieval
     assert retrieval.past_examples(None, None) == []
+
+
+def test_the_base_model_switches_off_every_loaded_adapter(monkeypatch):
+    """Review fix 4: after a rollback the old champion may still be loaded; base requests send it at scale 0."""
+    from app.brain import llm_client
+    loaded = [{"id": 0, "scale": 1.0}, {"id": 1, "scale": 1.0}]
+    monkeypatch.setattr("app.brain.llm_client.httpx.get", lambda url, timeout=None: httpx.Response(
+        200, request=httpx.Request("GET", url), json=loaded))
+    assert llm_client.full_lora([]) == [{"id": 0, "scale": 0.0}, {"id": 1, "scale": 0.0}]
+    assert llm_client.full_lora([{"id": 0, "scale": 1.0}]) == [{"id": 0, "scale": 1.0}, {"id": 1, "scale": 0.0}]
+
+    def down(url, timeout=None):
+        raise httpx.ConnectError("refused")
+    monkeypatch.setattr("app.brain.llm_client.httpx.get", down)
+    assert llm_client.full_lora([{"id": 0, "scale": 1.0}]) == [{"id": 0, "scale": 1.0}]
+
+
+def test_serving_survives_a_bad_train_meta(tmp_path, monkeypatch):
+    from app.brain import serving
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "brain_serving_dir", str(tmp_path))
+    (tmp_path / "champion.txt").write_text("desk-vX")
+    (tmp_path / "adapters" / "desk-vX").mkdir(parents=True)
+    (tmp_path / "adapters" / "desk-vX" / "train_meta.json").write_text("[1, 2]")  # JSON, but not an object
+    assert serving.active_model().adapter_version is None

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import DuplicateMatch, Item
+from app.services.duplicates import LOCK, keep_outcomes, saved_outcomes
 
 log = logging.getLogger("brain.dedup")
 KINDS = ("story", "press_release")
@@ -40,6 +41,8 @@ def _usable_district(item: Item) -> bool:
 def suggest(db: Session, item: Item) -> list[DuplicateMatch]:
     """Replace the item's stage-B suggestions. Returns the rows kept, strongest first."""
     s = get_settings()
+    db.execute(LOCK)  # one check at a time with the 2 Dec rule: both delete pairs in both directions
+    saved = saved_outcomes(db, item.id)
     db.execute(delete(DuplicateMatch).where(or_(DuplicateMatch.item_id == item.id, DuplicateMatch.other_id == item.id),
                                             DuplicateMatch.found_by == "stage_b")
                .execution_options(synchronize_session=False))
@@ -59,16 +62,20 @@ def suggest(db: Session, item: Item) -> list[DuplicateMatch]:
     if len((item.body or "").strip()) >= MIN_TEXT:
         same.append(_norm_text(Item.body) == select(_norm_text(Item.body)).where(Item.id == item.id).scalar_subquery())
     if same:
-        for other in db.scalars(select(Item).where(*near, or_(*same)).limit(CANDIDATE_LIMIT)):
+        q = select(Item).where(*near, or_(*same)).order_by(Item.received_at.desc()).limit(CANDIDATE_LIMIT)
+        for other in db.scalars(q):
             reason = "same slug" if item.slug_key and other.slug_key == item.slug_key else "identical text"
             found[other.id] = ("duplicate", 1.0, [reason])
 
     # 2. same district only, and only when the district is trusted
     if _usable_district(item):
         cols = [Item]
+        order = [Item.received_at.desc()]
         if item.embedding is not None:
             cols.append((literal(1.0) - Item.embedding.cosine_distance(item.embedding)).label("sim"))
-        q = select(*cols).where(*near, Item.district_code == item.district_code).limit(CANDIDATE_LIMIT)
+            order = [Item.embedding.cosine_distance(item.embedding).nulls_last(), *order]  # nearest first
+        q = (select(*cols).where(*near, Item.district_code == item.district_code)
+             .order_by(*order).limit(CANDIDATE_LIMIT))
         for rowp in db.execute(q):
             other = rowp[0]
             sim = float(rowp[1]) if len(rowp) > 1 and rowp[1] is not None else None
@@ -87,6 +94,7 @@ def suggest(db: Session, item: Item) -> list[DuplicateMatch]:
     kept = [DuplicateMatch(item_id=item.id, other_id=oid, found_by="stage_b", kind=kind, score=round(score, 4),
                            level="likely" if kind in ("duplicate", "update") else "possible", reasons=reasons)
             for oid, (kind, score, reasons) in found.items()]
+    keep_outcomes(kept, saved)
     db.add_all(kept)
     db.flush()
     if kept:

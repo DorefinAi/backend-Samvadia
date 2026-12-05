@@ -265,6 +265,9 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     if {"headline", "body", "reporter_id"} & fields.keys() and item.intake_state != "collecting":
         # typing saves often: one check a little later; the reporter decides whose stories it is compared with
         duplicates.queue(db, item, delay=20)
+        if {"headline", "body"} & fields.keys() and get_settings().brain_embeddings_enabled:
+            # stage B compares meaning: the embedding follows the text (off in phase 1)
+            enqueue(db, "brain_embed", {"item_id": str(item.id)}, dedupe_key=f"brain_embed:{item.id}", delay=20)
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.edit", target_type="item", target_id=str(item.id),
                  before=before, after=_snapshot(item)))
@@ -415,11 +418,20 @@ def meta(caller: Caller = Depends(require("desk.view", ("page.inbox",))), db: Se
     return {"actions": [a for a in rows(DecisionAction, "target") if a["code"] in on], "reject_reasons": rows(RejectReason, "owner"),
             "approve_reasons": rows(ApproveReason), "review_states": list(REVIEW_STATES),
             "story_types": list(STORY_TYPES), "categories": list(CATEGORIES), "priorities": list(PRIORITIES),
-            "max_seconds_on_item": MAX_SECONDS_ON_ITEM,
-            # The tag choices (stage A2): the beat list is a draft in app/brain/brain_config.json
-            "brain": {"tags": list(brain_tags.TAGS), "beats": list(brain_config.load().beats),
-                      "urgency": list(brain_config.URGENCY), "sensitivity": list(brain_config.SENSITIVITY),
-                      "max_entities": brain_tags.MAX_ENTITIES}}
+            "max_seconds_on_item": MAX_SECONDS_ON_ITEM, "brain": _brain_meta()}
+
+
+def _brain_meta() -> dict | None:
+    """The tag choices (stage A2; the beat list is a draft in app/brain/brain_config.json) and whether the desk shows
+    the tag row. A missing or broken config file gives null here, never a broken /desk/meta."""
+    try:
+        beats = list(brain_config.load().beats)
+    except Exception:  # noqa: BLE001  logged; the rest of the desk's pick lists must still load
+        log.exception("brain config could not be read: the desk gets no tag choices")
+        return None
+    return {"tags_ui": get_settings().brain_tags_ui_enabled, "tags": list(brain_tags.TAGS), "beats": beats,
+            "urgency": list(brain_config.URGENCY), "sensitivity": list(brain_config.SENSITIVITY),
+            "max_entities": brain_tags.MAX_ENTITIES}
 
 
 @router.post("/items/{item_id}/approve")
@@ -534,8 +546,15 @@ def duplicate_outcome(item_id: uuid.UUID, other_id: uuid.UUID, body: DuplicateOu
     if body.outcome not in ("confirmed", "dismissed"):
         raise HTTPException(422, "outcome must be confirmed or dismissed.")
     item = _item(db, item_id)
+    other = db.get(Item, other_id)
+    if other is None or other.org_id != item.org_id:
+        raise HTTPException(404, "No such suggestion for this story.")
     if not dedup.set_outcome(db, item.id, other_id, body.outcome, caller.user.id):
         raise HTTPException(404, "No such suggestion for this story.")
+    db.add(Audit(actor_id=caller.user.id, action=f"item.duplicate_{body.outcome}", target_type="item",
+                 target_id=str(item.id), before=None, after={"other_id": str(other_id), "outcome": body.outcome}))
+    item_changed(db, item)  # other desks see the answer live
+    item_changed(db, other)
     db.commit()
     return {"item_id": str(item.id), "duplicates": duplicates.matches_for(db, [item.id]).get(item.id, [])}
 

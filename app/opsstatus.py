@@ -536,6 +536,7 @@ def _brain_switches() -> dict:
     s = get_settings()
     return {"promptVersion": PROMPT_VERSION,
             "switches": {"BRAIN_ASSIST_ENABLED": s.brain_assist_enabled,
+                         "BRAIN_TAGS_UI_ENABLED": s.brain_tags_ui_enabled,
                          "BRAIN_TRAINING_ENABLED": s.brain_training_enabled,
                          "LAYER2_PRODUCER_MEMORY_ENABLED": s.layer2_producer_memory_enabled,
                          "LAYER3_PAST_EXAMPLES_ENABLED": s.layer3_past_examples_enabled,
