@@ -12,7 +12,7 @@ the reporter's own upload (app/services/footage.py).
 import logging
 import random
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -73,6 +73,31 @@ def new_item(db: Session, *, source: str, reporter: Reporter | None, sender_name
     db.add(item)
     db.flush()
     db.refresh(item)  # loads the reporter and district relationships
+    return item
+
+
+def clean_tags(tags: list[str]) -> list[str]:
+    out: list[str] = []
+    for tag in tags:
+        tag = " ".join(tag.split())[:40]
+        if tag and tag.lower() not in (t.lower() for t in out):
+            out.append(tag)
+    return out
+
+
+def new_report(db: Session, reporter, *, headline: str, body: str, notes: str | None, subject: str | None,
+               story_type: str | None, tags: list[str], received_at, conversation_key: str | None = None) -> Item:
+    """A reporter's own story, from the portal API (app/api/reporter.py) or the cloud portal
+    (app/services/portal_cloud.py): one way in."""
+    text = body if not notes else f"{body}\n\n{notes}"
+    item = new_item(db, source="portal", reporter=reporter, sender_name=reporter.name,
+                    sender_contact=reporter.phone or reporter.email, conversation_key=conversation_key,
+                    received_at=received_at, headline=headline.strip(), body=text.strip())
+    item.slug_subject = (subject or "").strip() or None
+    item.story_type = story_type
+    item.tags = clean_tags(tags)
+    if any("breaking" in t.lower() for t in item.tags):
+        item.priority = "breaking"
     return item
 
 
@@ -314,6 +339,24 @@ def slug_for(db: Session, item: Item) -> str:
     return same_slug_ci(db, item, slug)
 
 
+def house_slug_key(db: Session, item: Item) -> None:
+    """A cloud-portal story (app/services/portal_cloud.py) has no slug typed by the reporter: the portal shows them
+    the house slug, and they upload their video to the FTP under it. So that slug is what the footage search looks
+    for. Stories from the older portal API are left as they were."""
+    if item.source != "portal" or not (item.conversation_key or "").startswith("portal:") or item.reporter_slug \
+            or not item.slug:
+        return
+    districts = district_service.load(db)
+    parsed = parse(item.slug, None, received=item.received_at.astimezone(IST).date(),
+                   aliases=district_service.all_aliases(districts), hindi=district_service.hindi_names(districts))
+    if parsed and parsed.slug_key != item.slug_key:
+        item.slug_key, item.parsed = parsed.slug_key, parsed.stored()
+        footage.start(item)
+        if item.footage_status == "waiting":
+            # the reporter only now sees the slug (a backlog after the office was off): the full wait from now
+            item.footage_wait_until = max(item.received_at, datetime.now(timezone.utc)) + footage.wait_hours()
+
+
 def finalize(db: Session, item: Item) -> None:
     """Build the slug and queue the FTP upload, or park the item for the desk. Either way the story is closed, so
     the duplicate check runs on it (app/services/duplicates.py)."""
@@ -331,6 +374,7 @@ def finalize(db: Session, item: Item) -> None:
             item_changed(db, item)
             log.info("item %s needs the desk: %s", item.id, e, extra={"item_id": str(item.id)})
             return
+    house_slug_key(db, item)
     if get_settings().ftp_upload_on == "approve" and item.review_state != "approved":
         # The files stay here until the desk approves; approve() queues the upload (FTP_UPLOAD_ON=approve)
         item.intake_state, item.intake_note = "ready", None

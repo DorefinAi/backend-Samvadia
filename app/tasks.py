@@ -734,6 +734,31 @@ def brain_embed(db: Session, payload: dict) -> None:
         dedup.suggest(db, item)
 
 
+def portal_pull(db: Session, payload: dict) -> None:
+    """Reporters' stories from the cloud portal (PORTAL_PULL_ENABLED); see app/services/portal_cloud.py."""
+    from app.services import portal_cloud
+    try:
+        portal_cloud.pull(db)
+    except portal_cloud.CloudError as e:
+        raise RetryLater(60, f"portal cloud: {e}") from e
+    except portal_cloud.CloudRefused as e:  # wrong key, missing table: fails, visibly, on the ops page
+        raise GiveUp(f"portal cloud refused: {e}") from e
+
+
+def portal_status(db: Session, payload: dict) -> None:
+    """A portal story's status, slug and FTP folder back to the reporter."""
+    from app.services import portal_cloud
+    item = db.get(Item, payload["item_id"])
+    if item is None:
+        return
+    try:
+        portal_cloud.push(db, item)
+    except portal_cloud.CloudError as e:
+        raise RetryLater(60, f"portal cloud: {e}") from e
+    except portal_cloud.CloudRefused as e:
+        raise GiveUp(f"portal cloud refused: {e}") from e
+
+
 HANDLERS = {
     "finalize_item": (finalize_item, None),
     "ftp_upload": (ftp_upload, ftp_upload_failed),
@@ -748,6 +773,8 @@ HANDLERS = {
     "cleanup": (cleanup, None),
     "duplicate_check": (duplicate_check, None),
     "brain_embed": (brain_embed, None),
+    "portal_pull": (portal_pull, None),
+    "portal_status": (portal_status, None),
     "mail_reconcile": (mail_reconcile, None),
     "retry_intake_failures": (retry_intake_failures, None),
 }

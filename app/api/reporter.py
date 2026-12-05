@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import get_db
 from app.events import item_changed
-from app.intake import add_media, new_item, schedule_finalize
+from app.intake import add_media, new_report, schedule_finalize
 from app.jobs import now
 from app.models import STORY_TYPES, Item, Media
 from app.security import Caller, require
@@ -24,15 +24,6 @@ from app.services.filenames import safe_name
 from app.services.reporter_slug import normalise_type
 
 router = APIRouter(prefix="/reporter", tags=["reporter portal"])
-
-
-def clean_tags(tags: list[str]) -> list[str]:
-    out: list[str] = []
-    for tag in tags:
-        tag = " ".join(tag.split())[:40]
-        if tag and tag.lower() not in (t.lower() for t in out):
-            out.append(tag)
-    return out
 
 
 class FileIn(BaseModel):
@@ -75,15 +66,8 @@ def create_report(body: ReportIn, caller: Caller = Depends(require("report.submi
     too_big = [f.name for f in body.files if f.size > limit]
     if too_big:
         raise HTTPException(413, f"Over {get_settings().max_upload_mb} MB, send by FTP instead: {', '.join(too_big)}")
-    text = body.body if not body.notes else f"{body.body}\n\n{body.notes}"
-    item = new_item(db, source="portal", reporter=reporter, sender_name=reporter.name,
-                    sender_contact=reporter.phone or reporter.email, conversation_key=None,
-                    received_at=now(), headline=body.headline.strip(), body=text.strip())
-    item.slug_subject = (body.subject or "").strip() or None
-    item.story_type = kind
-    item.tags = clean_tags(body.tags)
-    if any("breaking" in t.lower() for t in item.tags):
-        item.priority = "breaking"
+    item = new_report(db, reporter, headline=body.headline, body=body.body, notes=body.notes, subject=body.subject,
+                      story_type=kind, tags=body.tags, received_at=now())
     uploads = []
     for f in body.files:
         media = add_media(db, item, source="portal", state="awaiting_upload", original_name=safe_name(f.name) or None,

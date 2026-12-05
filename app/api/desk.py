@@ -13,9 +13,9 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import get_db
 from app.events import item_changed
-from app.intake import reporter_copy, reporter_linked, same_slug_ci, schedule_finalize, slug_for, start_upload
+from app.intake import (clean_tags, reporter_copy, reporter_linked, same_slug_ci, schedule_finalize, slug_for,
+                         start_upload)
 from app.jobs import enqueue, now
-from app.api.reporter import clean_tags
 from app.brain import config as brain_config
 from app.brain import tags as brain_tags
 from app.models import (

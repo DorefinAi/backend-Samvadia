@@ -135,6 +135,43 @@ def reporter_login(args) -> None:
     print(f"Reporter login {args.username.lower()} created for {reporter.name}.")
 
 
+def portal_login(args) -> None:
+    """Cloud portal logins (portal_cloud/README.md), by slug code. New passwords go only to --out, a CSV the desk
+    chief hands out from; they are never printed. --out must be outside every git repository."""
+    import csv
+    from pathlib import Path
+
+    from app.services import portal_cloud
+    out = Path(args.out).resolve() if args.out else None
+    if not args.disable:
+        if out is None:
+            sys.exit("--out is required: the file the new passwords are written to.")
+        if any((p / ".git").exists() for p in out.parents):
+            sys.exit(f"{out} is inside a git repository; write the passwords somewhere else.")
+    failed = 0
+    with session_scope() as db:
+        for code in args.code:
+            try:
+                password = portal_cloud.set_login(db, code, reset=args.reset, disable=args.disable)
+            except (ValueError, portal_cloud.CloudError, portal_cloud.CloudRefused) as e:
+                print(f"{code.upper()}: not done: {e}")
+                failed += 1
+                continue
+            if password is None:
+                print(f"{code.upper()}: portal login switched off")
+                continue
+            # written at once, one row per login, so a later failure never loses a password already set
+            new = not out.exists()
+            with out.open("a", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=["username", "password"])
+                if new:
+                    w.writeheader()
+                w.writerow({"username": code.strip().upper(), "password": password})
+            print(f"{code.upper()}: portal login {'reset' if args.reset else 'created'} (password in {out.name})")
+    if failed:
+        sys.exit(1)
+
+
 def backfill_items(args) -> None:
     """Reporter slug, district, kind and the footage search for items that came in before build 1.
     Safe to run again. A decided (approved or rejected) item keeps kind 'story', so nothing the desk already
@@ -259,6 +296,12 @@ def main() -> None:
     p.add_argument("--dry-run", action="store_true", help="score and count only, write nothing")
     p.add_argument("--out", help="write here instead of the word list the app reads (SLUG_WORDS_FILE or the shipped one)")
     p.set_defaults(fn=learn_slug_words)
+    p = sub.add_parser("portal-login", help="cloud reporter portal logins, by slug code (portal_cloud/README.md)")
+    p.add_argument("--code", action="append", required=True, help="a reporter's slug code; repeat for more")
+    p.add_argument("--out", help="CSV the new passwords are added to (outside git); required unless --disable")
+    p.add_argument("--reset", action="store_true", help="a new password for an existing login")
+    p.add_argument("--disable", action="store_true", help="switch the login off")
+    p.set_defaults(fn=portal_login)
     p = sub.add_parser("reporter-login")
     p.add_argument("--phone", required=True)
     p.add_argument("--username", required=True)

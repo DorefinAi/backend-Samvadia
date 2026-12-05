@@ -44,6 +44,8 @@ def schedule(no_schedule: bool) -> list[tuple[float, Callable[[], None]]]:
         if s.mail_reconcile_seconds > 0:  # nothing missed: the mailbox against what is stored
             periodic.append((s.mail_reconcile_seconds, _queue("mail_reconcile")))
     periodic.append((300, _queue("retry_intake_failures")))  # kept WhatsApp failures, WhatsApp silence alert
+    if s.portal_pull_enabled:  # reporters' stories from the cloud portal (portal_cloud/README.md)
+        periodic.append((max(10, s.portal_pull_seconds), _queue("portal_pull")))
     return periodic
 
 

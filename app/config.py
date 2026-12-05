@@ -27,6 +27,13 @@ class Settings(BaseSettings):
     # Where browsers reach this API; local upload links point here
     public_api_url: str = "http://localhost:8000"
 
+    # Reporter portal in the cloud (portal_cloud/README.md): stories are pulled from its Supabase project and their
+    # status pushed back. Off by default. The service key stays here only; the portal has the public key.
+    portal_pull_enabled: bool = False
+    portal_supabase_url: str = ""
+    portal_service_key: str = ""
+    portal_pull_seconds: int = 30
+
     ftp_protocol: str = "ftp"  # ftp | ftps | sftp
     ftp_host: str = ""
     ftp_port: int = 21
