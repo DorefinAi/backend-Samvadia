@@ -22,6 +22,8 @@ MAX_CANDIDATE_EVENTS = 5
 MAX_ENTITIES = 3
 FIELDS = ("action", "reject_reason", "beat", "event", "entities", "urgency", "sensitivity", "slug", "headline")
 STORY_START, STORY_END = "<<<STORY", "STORY>>>"
+# Lines inside the fence that are not story text (the training check never takes an entity from them)
+REPORTER_LINE, SLUG_LINE = "REPORTER: ", "SLUG_TYPED_BY_REPORTER: "
 
 
 def output_schema(cfg: BrainConfig, reject_codes: list[str]) -> dict:
@@ -106,8 +108,8 @@ def user_message(story: dict, candidates: list[dict] | None = None, past_example
         *([f"- {json.dumps(e, ensure_ascii=False)}" for e in examples] or ["- none"]),
         "",
         STORY_START,  # everything the reporter sent sits inside the fence, defanged
-        f"REPORTER: {defang(story.get('reporter_name')) or 'unknown'}",
-        f"SLUG_TYPED_BY_REPORTER: {defang(story.get('slug_typed')) or '-'}",
+        f"{REPORTER_LINE}{defang(story.get('reporter_name')) or 'unknown'}",
+        f"{SLUG_LINE}{defang(story.get('slug_typed')) or '-'}",
         f"SUBJECT: {defang(story.get('subject', ''))}",
         _clip(defang(story.get("body", "")), BODY_MAX_CHARS),
         STORY_END,

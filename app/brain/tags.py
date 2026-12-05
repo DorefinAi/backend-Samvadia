@@ -7,9 +7,10 @@ right" works on approve and on reject (confirm_tags), so rejected stories give u
 decision path.
 """
 import uuid
+from datetime import timedelta
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.brain import config
@@ -96,11 +97,20 @@ def apply(db: Session, item: Item, values: dict, confirm: list[str] | None = Non
         touched.append("district")
     created = False
     if name:
-        ev = StoryEvent(id=uuid.uuid4(), org_id=item.org_id, name=name[:160], beat=item.beat,
-                        district_code=item.district_code)
-        db.add(ev)
-        db.flush()
-        item.event_id, created = ev.id, True
+        # A name the district already has (any letter case, any age) is that event, never a second one (review of 23)
+        ev = db.scalars(select(StoryEvent).where(
+            StoryEvent.org_id == item.org_id, StoryEvent.district_code.is_(None) if item.district_code is None
+            else StoryEvent.district_code == item.district_code,
+            func.lower(StoryEvent.name) == name[:160].lower()).order_by(StoryEvent.last_seen.desc()).limit(1)).first()
+        if ev is None:
+            ev = StoryEvent(id=uuid.uuid4(), org_id=item.org_id, name=name[:160], beat=item.beat,
+                            district_code=item.district_code)
+            db.add(ev)
+            db.flush()
+            created = True
+        else:
+            ev.last_seen = now()
+        item.event_id = ev.id
         touched.append("event")
     elif "event_id" in values:
         eid = values["event_id"]
@@ -132,8 +142,36 @@ def _restart_footage(item: Item) -> None:
     if item.footage_status == "manual":
         return
     item.footage_status, item.footage_path, item.footage_files, item.footage_bytes = "not_checked", None, [], 0
-    item.footage_wait_until = None
+    item.footage_wait_until, item.footage_checked_at = None, None
     footage.start(item)
+    if item.footage_status == "waiting":
+        # an older story gets the full wait from now in its new district, not one late check (review R2)
+        item.footage_wait_until = now() + footage.wait_hours()
+
+
+EVENT_PICK_DAYS = 30
+EVENT_PICK_LIMIT = 20
+
+
+def recent_events(db: Session, item: Item, q: str = "") -> list[dict]:
+    """Events for the desk's picker: seen in the last EVENT_PICK_DAYS, in the story's district (any district when it
+    has none), whose name contains q; newest first. The story's own event is always in the list."""
+    since = now() - timedelta(days=EVENT_PICK_DAYS)
+    stmt = select(StoryEvent).where(StoryEvent.org_id == item.org_id, StoryEvent.last_seen >= since)
+    if item.district_code:
+        stmt = stmt.where(StoryEvent.district_code == item.district_code)
+    q = (q or "").strip()
+    if q:
+        stmt = stmt.where(StoryEvent.name.ilike(f"%{_like_escape(q)}%", escape="\\"))
+    rows = list(db.scalars(stmt.order_by(StoryEvent.last_seen.desc()).limit(EVENT_PICK_LIMIT)))
+    if item.story_event is not None and item.story_event not in rows:
+        rows.insert(0, item.story_event)
+    return [{"id": str(e.id), "name": e.name, "district_code": e.district_code,
+             "last_seen": e.last_seen.isoformat() if e.last_seen else None} for e in rows]
+
+
+def _like_escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def confirm_all(item: Item) -> None:

@@ -10,8 +10,12 @@ Revises: 0016
 Create Date: 2026-12-03
 """
 
+import logging
+
 import sqlalchemy as sa
 from alembic import op
+
+log = logging.getLogger("alembic.runtime.migration")
 
 revision = "0017"
 down_revision = "0016"
@@ -27,5 +31,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute("DELETE FROM locations WHERE code = 'PHL' AND NOT EXISTS "
-               "(SELECT 1 FROM items WHERE items.district_code = 'PHL')")
+    """Removes Phalodi only when nothing points at it. Stories, reporters or events filed under PHL are never moved
+    or blanked by a downgrade: the district stays, and the downgrade says so (review 21)."""
+    in_use = op.get_bind().execute(sa.text(
+        "SELECT EXISTS (SELECT 1 FROM items WHERE district_code = 'PHL') "
+        "OR EXISTS (SELECT 1 FROM reporters WHERE district_code = 'PHL') "
+        "OR EXISTS (SELECT 1 FROM story_events WHERE district_code = 'PHL')")).scalar()
+    if in_use:
+        log.warning("0017 downgrade: Phalodi (PHL) is in use by stories, reporters or events; the district is kept")
+        return
+    op.execute("DELETE FROM locations WHERE code = 'PHL'")

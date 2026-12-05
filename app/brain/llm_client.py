@@ -31,7 +31,8 @@ def _retryable(e: Exception) -> bool:
 def full_lora(wanted: list[dict] | None) -> list[dict]:
     """Every adapter llama-server has loaded, at the wanted scale or 0: an adapter left out of a request would keep its
     load-time scale, so a rollback to the base model must switch the old champion off explicitly. When the server
-    cannot be asked, the wanted list as it is."""
+    cannot be asked, the wanted list as it is; for the base model (nothing wanted) adapter 0 at scale 0, so an adapter
+    loaded at start-up never answers a call recorded as base (review R3)."""
     wanted = wanted or []
     scales = {w["id"]: w["scale"] for w in wanted}
     try:
@@ -40,7 +41,7 @@ def full_lora(wanted: list[dict] | None) -> list[dict]:
         loaded = [a["id"] for a in r.json()]
     except Exception as e:  # noqa: BLE001  the chat call reports the server's state; this only picks scales
         log.warning("could not list llama-server adapters (%s): sending the wanted scales only", e)
-        return wanted
+        return wanted or [{"id": 0, "scale": 0.0}]
     return [{"id": i, "scale": float(scales.get(i, 0.0))} for i in loaded]
 
 

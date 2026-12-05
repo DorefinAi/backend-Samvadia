@@ -108,6 +108,7 @@ def set_outcome(db: Session, item_id, other_id, outcome: str, user_id) -> int:
     from sqlalchemy import and_, update
     if outcome not in ("confirmed", "dismissed"):
         raise ValueError("outcome must be confirmed or dismissed")
+    db.execute(LOCK)  # a re-check running now would otherwise copy the pair's old answer back (review R4)
     pair = or_(and_(DuplicateMatch.item_id == item_id, DuplicateMatch.other_id == other_id),
                and_(DuplicateMatch.item_id == other_id, DuplicateMatch.other_id == item_id))
     return db.execute(update(DuplicateMatch).where(pair).values(outcome=outcome, outcome_by=user_id, outcome_at=now())

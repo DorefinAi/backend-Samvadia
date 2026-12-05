@@ -169,6 +169,7 @@ class Item(Base):
         CheckConstraint(_in("kind", ITEM_KINDS), name="items_kind_check"),
         CheckConstraint(_in("footage_status", FOOTAGE_STATES), name="items_footage_status_check"),
         CheckConstraint("duplicate_of IS NULL OR duplicate_of <> id", name="items_no_self_duplicate"),
+        CheckConstraint("cardinality(entities) <= 3", name="items_entities_max3"),  # 0016
         Index("items_received_idx", "received_at"),
         Index("items_conversation_idx", "source", "conversation_key"),
         Index("items_kind_received_idx", "kind", "received_at"),
@@ -229,7 +230,8 @@ class Item(Base):
     # Who set each tag: {"beat": "ai", "district": "rule", "urgency": "human", ...}. "human" = the desk changed or
     # explicitly confirmed it.
     tag_sources: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict)
-    story_event: Mapped["StoryEvent | None"] = relationship(lazy="selectin", viewonly=True)
+    # loaded when read (no query while event_id is empty); the desk list loads it for a whole page (review 18)
+    story_event: Mapped["StoryEvent | None"] = relationship(lazy="select", viewonly=True)
     # Set when the desk marks this item a duplicate, so the card can show of what
     duplicate_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     # The slug the reporter typed (subject, else first line), what it says, and what kind of message this is
@@ -640,7 +642,13 @@ class DuplicateMatch(Base):
     __tablename__ = "duplicate_matches"
     __table_args__ = (Index("ix_duplicate_matches_other", "other_id"),
                       CheckConstraint("level IN ('likely', 'possible')", name="duplicate_matches_level_check"),
-                      CheckConstraint("item_id <> other_id", name="duplicate_matches_check"))
+                      CheckConstraint("item_id <> other_id", name="duplicate_matches_check"),
+                      # 0016
+                      CheckConstraint("found_by IN ('reporter', 'stage_b')", name="duplicate_matches_found_by_check"),
+                      CheckConstraint("kind IN ('duplicate', 'update', 'companion', 'possible')",
+                                      name="duplicate_matches_kind_check"),
+                      CheckConstraint("outcome IS NULL OR outcome IN ('confirmed', 'dismissed')",
+                                      name="duplicate_matches_outcome_check"))
 
     item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), primary_key=True)
     other_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), primary_key=True)

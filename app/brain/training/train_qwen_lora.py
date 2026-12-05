@@ -66,6 +66,10 @@ def main() -> None:
     ap.add_argument("--max-val", type=int, default=300, help="val rows used for eval loss during training")
     ap.add_argument("--seed", type=int, default=3407)
     a = ap.parse_args()
+    out = Path(a.out)
+    if out.exists() and any(out.iterdir()):
+        # never train into a folder that holds an adapter already: it may be the champion the desk is served from
+        sys.exit(f"{out} exists and is not empty; pick a new version folder (review 20)")
 
     t0 = time.time()
     model, tokenizer = FastLanguageModel.from_pretrained(

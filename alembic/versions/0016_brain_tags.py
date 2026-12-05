@@ -13,7 +13,8 @@ moves through the desk.
                      outcome (confirmed | dismissed)
   producer_memory, model_registry  empty until layer 2 and the first fine-tune
 
-Additive only. Downgrade drops what this adds. ("events" is the desk's live-update stream, hence story_events.)
+Additive only, and safe to run again after a partial run (every constraint is dropped if present before it is
+added). Downgrade drops what this adds. ("events" is the desk's live-update stream, hence story_events.)
 
 Revision ID: 0016
 Revises: 0015
@@ -50,6 +51,7 @@ UPGRADE = [
     "ALTER TABLE items ADD COLUMN IF NOT EXISTS sub_location text",
     "ALTER TABLE items ADD COLUMN IF NOT EXISTS district_confidence text",
     "ALTER TABLE items ADD COLUMN IF NOT EXISTS tag_sources jsonb NOT NULL DEFAULT '{}'::jsonb",
+    "ALTER TABLE items DROP CONSTRAINT IF EXISTS items_entities_max3",
     "ALTER TABLE items ADD CONSTRAINT items_entities_max3 CHECK (cardinality(entities) <= 3)",
     "CREATE INDEX IF NOT EXISTS ix_items_event ON items (event_id) WHERE event_id IS NOT NULL",
     """
@@ -80,14 +82,17 @@ UPGRADE = [
     "ALTER TABLE duplicate_matches ADD COLUMN IF NOT EXISTS found_by text NOT NULL DEFAULT 'reporter'",
     "ALTER TABLE duplicate_matches DROP CONSTRAINT IF EXISTS duplicate_matches_pkey",
     "ALTER TABLE duplicate_matches ADD PRIMARY KEY (item_id, other_id, found_by)",
+    "ALTER TABLE duplicate_matches DROP CONSTRAINT IF EXISTS duplicate_matches_found_by_check",
     """ALTER TABLE duplicate_matches ADD CONSTRAINT duplicate_matches_found_by_check
        CHECK (found_by IN ('reporter', 'stage_b'))""",
     "ALTER TABLE duplicate_matches ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'possible'",
     "ALTER TABLE duplicate_matches ADD COLUMN IF NOT EXISTS outcome text",
     "ALTER TABLE duplicate_matches ADD COLUMN IF NOT EXISTS outcome_by uuid REFERENCES users (id)",
     "ALTER TABLE duplicate_matches ADD COLUMN IF NOT EXISTS outcome_at timestamptz",
+    "ALTER TABLE duplicate_matches DROP CONSTRAINT IF EXISTS duplicate_matches_kind_check",
     """ALTER TABLE duplicate_matches ADD CONSTRAINT duplicate_matches_kind_check
        CHECK (kind IN ('duplicate', 'update', 'companion', 'possible'))""",
+    "ALTER TABLE duplicate_matches DROP CONSTRAINT IF EXISTS duplicate_matches_outcome_check",
     """ALTER TABLE duplicate_matches ADD CONSTRAINT duplicate_matches_outcome_check
        CHECK (outcome IS NULL OR outcome IN ('confirmed', 'dismissed'))""",
     """

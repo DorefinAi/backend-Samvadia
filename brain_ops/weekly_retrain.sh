@@ -24,8 +24,9 @@ LLAMA_URL="${LLAMA_URL:-http://127.0.0.1:8081}"
 BRAIN_LOCK="${BRAIN_LOCK:-/tmp/vartmaan-brain.lock}"
 export PYTHONPATH="$BACKEND${PYTHONPATH:+:$PYTHONPATH}"
 : "${DATABASE_URL:?set DATABASE_URL (e.g. in ~/.vartmaan_env)}"
+export DATABASE_URL  # build_dataset --db reads it from the environment, never the command line
 
-VER="desk-v$(date +%Y%m%d)"
+VER="desk-v$(date +%Y%m%d-%H%M)"  # with the time: a second run the same day gets its own folder
 WORK="${WORK:-$HOME/vartmaan_brain}"
 LOG="$WORK/logs/$VER.log"
 mkdir -p "$WORK/logs" "$WORK/data" "$WORK/metrics" "$SERVING/adapters"
@@ -55,7 +56,7 @@ CHAMP="$(cat "$SERVING/champion.txt" 2>/dev/null || echo base)"
 echo "== $VER | champion: $CHAMP | $(date)"
 
 # 1. dataset
-$PY -m app.brain.training.build_dataset --database-url "$DATABASE_URL" --out "$WORK/data/$VER"
+$PY -m app.brain.training.build_dataset --db --out "$WORK/data/$VER"
 code=$?
 if [[ $code -eq 3 ]]; then
   echo "not enough data this week; champion unchanged"

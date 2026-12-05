@@ -10,23 +10,28 @@ Ported from vartmaan_brain_v2/training/build_dataset.py, changed to this backend
 
 Exit codes: 0 built, 3 not enough data (keep collecting, do not train), 1 a real error.
 
-  python -m app.brain.training.build_dataset --database-url postgresql://... --org <uuid> --out data/desk-v20261207
+  DATABASE_URL=postgresql://... python -m app.brain.training.build_dataset --db --org <uuid> --out data/desk-v20261207
+  (the database URL is read from the environment, never the command line, where the process list would show the
+  password)
   python -m app.brain.training.build_dataset --jsonl decisions.jsonl --out data/test     (offline / tests)
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from app.brain.prompt import FIELDS, PROMPT_VERSION, STORY_END, STORY_START, target_json, validate_output
+from app.brain.prompt import (FIELDS, PROMPT_VERSION, REPORTER_LINE, SLUG_LINE, STORY_END, STORY_START, target_json,
+                              validate_output)
 
 EXIT_BUILT, EXIT_ERROR, EXIT_NOT_ENOUGH = 0, 1, 3
 ACTION_OF = {"approve": "APPROVE", "reject": "REJECT", "hold": "HOLD"}
+NOT_STORY_TEXT = (REPORTER_LINE, SLUG_LINE)  # lines inside the fence that are not the story
 
 SQL = """
 SELECT d.id::text AS decision_id, d.created_at AS decided_at, d.action, d.reject_reason, d.final_tags,
@@ -42,12 +47,21 @@ ORDER BY d.created_at
 """
 
 
-def load_db(database_url: str, org: str, days: int) -> list[dict]:
+def _query(database_url: str, sql: str, params: dict | None = None) -> list[dict]:
+    """One query on its own engine, closed afterwards (the script runs once a week; no pool is left open)."""
     from sqlalchemy import create_engine, text
     url = database_url.replace("postgresql://", "postgresql+psycopg://", 1) if database_url.startswith(
         "postgresql://") else database_url
-    with create_engine(url).connect() as conn:
-        return [dict(r._mapping) for r in conn.execute(text(SQL), {"org": org, "pv": PROMPT_VERSION, "days": days})]
+    engine = create_engine(url)
+    try:
+        with engine.connect() as conn:
+            return [dict(r._mapping) for r in conn.execute(text(sql), params or {})]
+    finally:
+        engine.dispose()
+
+
+def load_db(database_url: str, org: str, days: int) -> list[dict]:
+    return _query(database_url, SQL, {"org": org, "pv": PROMPT_VERSION, "days": days})
 
 
 def load_jsonl(path: str) -> list[dict]:
@@ -66,10 +80,13 @@ def _json(v):
 
 
 def story_text_of(messages: list[dict]) -> str:
-    """The fenced story in the user message (what entities must be copied from)."""
+    """The fenced story in the user message (what entities must be copied from): subject and text only. The
+    reporter's name and typed slug sit inside the fence too (prompt v2) but are not story text, so an entity copied
+    from them is not accepted (review R7)."""
     user = messages[-1]["content"]
     start, end = user.find(STORY_START), user.rfind(STORY_END)
-    return user[start + len(STORY_START):end] if 0 <= start < end else user
+    fenced = user[start + len(STORY_START):end] if 0 <= start < end else user
+    return "\n".join(line for line in fenced.splitlines() if not line.startswith(NOT_STORY_TEXT))
 
 
 def desk_answer(row: dict) -> tuple[dict, dict] | None:
@@ -125,7 +142,7 @@ def build(rows: list[dict], *, out: Path, beats, reject_codes, val_days: int = 7
              "skipped": len(rows) - len(exs)}
     if not exs:
         return EXIT_NOT_ENOUGH, {**stats, "reason": "no usable decisions"}
-    exs.sort(key=lambda e: e["meta"]["decided_at"])
+    exs.sort(key=lambda e: _ts(e["meta"]["decided_at"]))  # by time, not text: offsets may differ
     cutoff = _ts(exs[-1]["meta"]["decided_at"]) - timedelta(days=val_days)
     train = [e for e in exs if _ts(e["meta"]["decided_at"]) < cutoff][-max_train:]
     val = [e for e in exs if _ts(e["meta"]["decided_at"]) >= cutoff]
@@ -149,7 +166,7 @@ def build(rows: list[dict], *, out: Path, beats, reject_codes, val_days: int = 7
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--database-url")
+    src.add_argument("--db", action="store_true", help="read the decisions from DATABASE_URL (environment)")
     src.add_argument("--jsonl")
     ap.add_argument("--org", help="the org id (uuid); default ORG_ID")
     ap.add_argument("--out", required=True)
@@ -164,16 +181,19 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from app.brain import config
         from app.config import get_settings
-        beats = config.load().beats if not a.beats_file else tuple(json.load(open(a.beats_file, encoding="utf-8"))["beats"])
+        if a.beats_file:
+            beats = tuple(json.loads(Path(a.beats_file).read_text(encoding="utf-8"))["beats"])
+        else:
+            beats = config.load().beats
         org = a.org or str(get_settings().org_id)
-        rows = load_db(a.database_url, org, a.window_days) if a.database_url else load_jsonl(a.jsonl)
+        database_url = os.environ.get("DATABASE_URL", "") if a.db else ""
+        if a.db and not database_url:
+            raise RuntimeError("--db needs DATABASE_URL in the environment")
+        rows = load_db(database_url, org, a.window_days) if a.db else load_jsonl(a.jsonl)
         if a.reject_codes:
             rejects = {c.strip() for c in a.reject_codes.split(",") if c.strip()}
-        elif a.database_url:
-            from sqlalchemy import create_engine, text
-            url = a.database_url.replace("postgresql://", "postgresql+psycopg://", 1)
-            with create_engine(url).connect() as conn:
-                rejects = {r[0] for r in conn.execute(text("SELECT code FROM reject_reasons WHERE active"))}
+        elif a.db:
+            rejects = {r["code"] for r in _query(database_url, "SELECT code FROM reject_reasons WHERE active")}
         else:
             rejects = {r.get("reject_reason") for r in rows if r.get("reject_reason")}
         code, stats = build(rows, out=Path(a.out), beats=beats, reject_codes=rejects, val_days=a.val_days,

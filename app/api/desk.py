@@ -47,6 +47,12 @@ def _snapshot(item: Item) -> dict:
     return item_out(item, full=True)
 
 
+def _edit_snapshot(item: Item) -> dict:
+    """An edit's audit before / after: the story plus its 7 tags, so an edit that only changes tags shows what
+    changed (review 22)."""
+    return {**_snapshot(item), "brain_tags": brain_tags.tags_out(item)}
+
+
 def _refuse_slug_change(db: Session, item: Item, old_slug: str | None) -> None:
     """Once a story exists, Octopus holds (or is about to hold) its slug as the title and the newsroom opens
     the FTP folder of that name, so the slug and the folder are frozen. Text changes go out as an UPDATE."""
@@ -123,7 +129,7 @@ def list_items(
         stmt = stmt.where(or_(*(f.ilike(like) for f in fields)))
     if before:
         stmt = stmt.where(Item.received_at < before)
-    stmt = stmt.options(selectinload(Item.reviewer))
+    stmt = stmt.options(selectinload(Item.reviewer), selectinload(Item.story_event))  # one query per page, not per row
     if full:
         stmt = stmt.options(selectinload(Item.media), selectinload(Item.messages), selectinload(Item.decisions))
     items = db.scalars(stmt.order_by(Item.received_at.desc()).limit(limit)).all()
@@ -148,6 +154,14 @@ def get_item(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", (
     unread = reads.unread_counts(db, caller.user.id, [item.id]).get(item.id, 0)
     dupes = duplicates.matches_for(db, [item.id]).get(item.id, [])
     return {"item": {**item_out(item, full=True, desk=True), "unread_count": unread, "duplicates": dupes}}
+
+
+@router.get("/items/{item_id}/events")
+def item_events(item_id: uuid.UUID, q: str = Query("", max_length=80),
+                caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
+    """Events the desk can put the story under in Edit tags: the story's district's recent ones, newest first, or
+    those whose name has q (review 23: picking an event instead of retyping its name, which made a second one)."""
+    return {"events": brain_tags.recent_events(db, _item(db, item_id), q)}
 
 
 # --- per-person read / unread (app/services/reads.py) ---------------------------------------------------
@@ -228,7 +242,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
             raise HTTPException(422, f"Unknown location code {patch.city_code}.")
     if patch.tags is not None:
         patch.tags = clean_tags(patch.tags)
-    before = _snapshot(item)
+    before = _edit_snapshot(item)
     fields = patch.model_dump(exclude_unset=True, exclude={"version", "slug", "confirm_tags", *_TAG_FIELDS})
     tag_values = patch.model_dump(exclude_unset=True, include=_TAG_FIELDS)
     if "reporter_id" in fields and fields["reporter_id"] is not None and db.get(Reporter, fields["reporter_id"]) is None:
@@ -270,7 +284,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
             enqueue(db, "brain_embed", {"item_id": str(item.id)}, dedupe_key=f"brain_embed:{item.id}", delay=20)
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.edit", target_type="item", target_id=str(item.id),
-                 before=before, after=_snapshot(item)))
+                 before=before, after=_edit_snapshot(item)))
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
@@ -553,8 +567,9 @@ def duplicate_outcome(item_id: uuid.UUID, other_id: uuid.UUID, body: DuplicateOu
         raise HTTPException(404, "No such suggestion for this story.")
     db.add(Audit(actor_id=caller.user.id, action=f"item.duplicate_{body.outcome}", target_type="item",
                  target_id=str(item.id), before=None, after={"other_id": str(other_id), "outcome": body.outcome}))
-    item_changed(db, item)  # other desks see the answer live
-    item_changed(db, other)
+    # other desks see the answer live; nothing changed for the reporters (review R8)
+    item_changed(db, item, reporter=False)
+    item_changed(db, other, reporter=False)
     db.commit()
     return {"item_id": str(item.id), "duplicates": duplicates.matches_for(db, [item.id]).get(item.id, [])}
 

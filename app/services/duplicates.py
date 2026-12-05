@@ -128,6 +128,8 @@ def same_reporter(item: Item):
 
 
 LOCK = text("SELECT pg_advisory_xact_lock(hashtext('duplicate_check'))")  # shared by stage B (app/brain/dedup.py)
+# Lock order: a caller may hold an items row lock, then take LOCK; under LOCK only duplicate_matches (and audit / events
+# rows) are written, never items, or a check holding an item lock and the desk could deadlock.
 
 
 def saved_outcomes(db: Session, item_id) -> dict:

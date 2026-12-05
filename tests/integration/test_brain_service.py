@@ -163,6 +163,7 @@ def test_the_base_model_switches_off_every_loaded_adapter(monkeypatch):
         raise httpx.ConnectError("refused")
     monkeypatch.setattr("app.brain.llm_client.httpx.get", down)
     assert llm_client.full_lora([{"id": 0, "scale": 1.0}]) == [{"id": 0, "scale": 1.0}]
+    assert llm_client.full_lora([]) == [{"id": 0, "scale": 0.0}]  # review R3: base never runs a start-up adapter
 
 
 def test_serving_survives_a_bad_train_meta(tmp_path, monkeypatch):

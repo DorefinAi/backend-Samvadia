@@ -71,6 +71,35 @@ def test_exit_codes(tmp_path):
     assert bd.main(["--jsonl", str(path), "--out", str(tmp_path / "o"), "--reject-codes", "other"]) == bd.EXIT_NOT_ENOUGH
 
 
+def test_the_database_url_never_goes_on_the_command_line(tmp_path, monkeypatch):
+    """Review 19: --db reads DATABASE_URL from the environment (the process list shows command lines)."""
+    with pytest.raises(SystemExit):
+        bd.main(["--database-url", "postgresql://u:secret@h/db", "--out", str(tmp_path / "o")])
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert bd.main(["--db", "--out", str(tmp_path / "o")]) == bd.EXIT_ERROR
+
+
+def test_an_entity_from_the_reporter_line_is_not_story_text(tmp_path):
+    """Review R7: the reporter's name and typed slug sit inside the fence (prompt v2) but are not the story."""
+    msgs = [{"role": "system", "content": "s"},
+            {"role": "user", "content": f"x\n{STORY_START}\nREPORTER: रमेश शर्मा\nSLUG_TYPED_BY_REPORTER: JPR_FIRE\n"
+                                        f"SUBJECT: s\n{STORY}\n{STORY_END}"}]
+    text = bd.story_text_of(msgs)
+    assert "रमेश" not in text and "JPR_FIRE" not in text and STORY in text
+    rows = [row(i, 20 - i, prompt_messages=msgs) for i in range(3)]
+    rows.append(row(9, 20, prompt_messages=msgs,
+                    final_tags={**row(0, 0)["final_tags"], "entities": ["रमेश शर्मा"]}))
+    assert build(rows, tmp_path)[1]["skipped"] == 1
+
+
+def test_examples_sort_by_time_not_text(tmp_path):
+    """Review 19: the same moment written with different offsets sorts by time."""
+    early = row(1, 0, decided_at="2026-12-20T10:00:00+05:30")  # 04:30 UTC
+    late = row(2, 0, decided_at="2026-12-20T05:00:00+00:00")
+    _, stats = build([row(i, 20 - i) for i in range(3, 6)] + [late, early], tmp_path, val_days=0)
+    assert stats["val"] == 1  # only the latest (05:00 UTC) is in the last 0 days
+
+
 @pytest.mark.parametrize("pred, gold, right", [
     ({"id": "e1", "new_name": None}, {"id": "e1", "is_new": False}, True),
     ({"id": "e2", "new_name": None}, {"id": "e1", "is_new": False}, False),

@@ -710,10 +710,25 @@ def duplicate_check(db: Session, payload: dict) -> None:
 def brain_embed(db: Session, payload: dict) -> None:
     """gpu queue: the story's bge-m3 embedding, then stage B with it (BRAIN_EMBEDDINGS_ENABLED / BRAIN_DEDUP_ENABLED)."""
     from app.brain import dedup, embedder
+    from app.services.duplicates import RECHECKS
     item = db.get(Item, payload["item_id"])
     if item is None or not get_settings().brain_embeddings_enabled:
         return
-    item.embedding = embedder.embed(f"{item.headline or ''}\n{item.body or ''}")
+    # A desk edit made while the model works is skipped by the queue (this job's dedupe key), so the job checks
+    # itself: it embeds again when the text changed meanwhile (review R1)
+    for _ in range(RECHECKS):
+        text_seen = (item.headline, item.body)
+        vector = embedder.embed(f"{item.headline or ''}\n{item.body or ''}")
+        db.refresh(item)  # read committed: an edit saved while the model ran is seen here
+        if (item.headline, item.body) == text_seen:
+            break
+    else:
+        # still being edited: keep no vector of old text; try again once the typing has settled
+        log.warning("item %s: text kept changing during %s embeddings; trying again shortly", item.id, RECHECKS,
+                    extra={"item_id": str(item.id)})
+        enqueue(db, "brain_embed", {"item_id": str(item.id)}, dedupe_key=f"brain_embed_again:{item.id}", delay=60)
+        return
+    item.embedding = vector
     db.flush()
     if get_settings().brain_dedup_enabled:
         dedup.suggest(db, item)
