@@ -1,5 +1,6 @@
 """save_place: where an approved story's files go, named the way each district names its folders (live FTP survey,
 3 Dec 2026). A fake read-only FTP tree stands in for the newsroom server."""
+import sys
 from datetime import date
 
 import pytest
@@ -22,7 +23,10 @@ TREE = {
 
 class Tree:
     def scan(self, path):
-        return [ftp.Entry(name, True) for name in TREE.get(ftp.clean_path(path) or "/", [])]
+        path = ftp.clean_path(path) or "/"
+        if path == "/":  # the server's top: every district folder in the tree
+            return [ftp.Entry(k.strip("/"), True) for k in TREE if k.count("/") == 1]
+        return [ftp.Entry(name, True) for name in TREE.get(path, [])]
 
 
 @pytest.fixture
@@ -52,6 +56,99 @@ def test_jaipur_rural_by_tehsil_else_vartamaan_dnd(lister):
     assert place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_CHOMU_ACCIDENT_AV_X").folder == \
         "/JAIPUR RULAR/December/CHOMU(JAIPUR)/S"
     assert place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_SANGANER_X").folder == "/Vartamaan_DND/S"
+
+
+# Folder names from the live FTP (found-footage paths, 28 Nov - 7 Dec 2026), the shapes the first survey missed
+REAL = {
+    "/Jhunjhunu": ["Jhunjhunu"], "/Jhunjhunu/Jhunjhunu": ["2026"],
+    "/Jhunjhunu/Jhunjhunu/2026": ["DECEMBER_2026", "NOVEMBER_2026"],
+    "/Jhunjhunu/Jhunjhunu/2026/DECEMBER_2026": ["011226", "021226", "051226"],
+    "/BIKANER": ["2026"], "/BIKANER/2026": ["NOVEMBER", "DECEMBER"], "/BIKANER/2026/DECEMBER": ["031226", "071226"],
+    "/DUNGARPUR": ["2026", "2027"], "/DUNGARPUR/2026": ["DEC 26"], "/DUNGARPUR/2026/DEC 26": ["051226"],
+    "/DUNGARPUR/2027": [],
+    "/Ajmer": ["2026"], "/Ajmer/2026": ["DEC"],
+    "/Ajmer/2026/DEC": ["011226", "021226", "03 Dec", "041226", "061226", "07 Dec", "5-Dec"],
+    "/JAIPUR RULAR": ["December", "NOVEMBER"], "/JAIPUR RULAR/December": ["CHOMU(JAIPUR)", "KALADERA (JAIPUR )"],
+    "/JAIPUR RULAR/NOVEMBER": ["CHOMU(JAIPUR)"],
+    "/Pratapgarh": ["Dec 26"], "/Pratapgarh/Dec 26": ["01", "02", "07"],
+    "/Jhalawad": ["DECEMBER -2026"], "/Jhalawad/DECEMBER -2026": ["1-12-26", "7-12-26"],
+    "/JALORE": ["2026"], "/JALORE/2026": ["Novmbar"], "/JALORE/2026/Novmbar": ["27-11-26", "28-11-26"],
+}
+
+
+@pytest.fixture
+def real(monkeypatch):
+    from app.services import footage
+    footage.clear_cache()
+    monkeypatch.setattr(sys.modules[__name__], "TREE", {**TREE, **REAL})
+    return Lister(Tree(), ttl=0)
+
+
+@pytest.mark.parametrize("district, when, folder, how", [
+    # one level down, in a folder named like the district
+    ("Jhunjhunu", date(2026, 12, 5), "/Jhunjhunu/Jhunjhunu/2026/DECEMBER_2026/051226/S", "day"),
+    ("Jhunjhunu", date(2026, 12, 8), "/Jhunjhunu/Jhunjhunu/2026/DECEMBER_2026/081226/S", "new_day"),
+    # a new year: the month goes in that year's folder, made like the old one, or the one already there
+    ("BIKANER", date(2027, 1, 2), "/BIKANER/2027/JANUARY/020127/S", "new_month"),
+    ("Jhunjhunu", date(2027, 1, 2), "/Jhunjhunu/Jhunjhunu/2027/JANUARY_2027/020127/S", "new_month"),
+    ("DUNGARPUR", date(2027, 1, 2), "/DUNGARPUR/2027/JAN 27/020127/S", "new_month"),
+    # a new day in the style most of the month's days have, not the newest one's (07 Dec)
+    ("Ajmer", date(2026, 12, 8), "/Ajmer/2026/DEC/081226/S", "new_day"),
+    ("Ajmer", date(2026, 12, 3), "/Ajmer/2026/DEC/03 Dec/S", "day"),
+    ("Pratapgarh", date(2026, 12, 8), "/Pratapgarh/Dec 26/08/S", "new_day"),
+    ("Jhalawad", date(2026, 12, 8), "/Jhalawad/DECEMBER -2026/8-12-26/S", "new_day"),
+    ("JALORE", date(2026, 12, 1), "/JALORE/2026/December/01-12-26/S", "new_month"),
+])
+def test_real_folder_shapes(real, district, when, folder, how):
+    p = place(real, district, when, "S")
+    assert (p.folder, p.how) == (folder, how)
+
+
+def test_a_district_folder_not_on_the_ftp_is_never_made(real):
+    p = place(real, "Jaipr", date(2026, 12, 3), "S")  # a typo in the district's folder name
+    assert (p.folder, p.how) == ("/Vartamaan_DND/S", "fallback")
+
+
+class WindowsTree(Tree):
+    """The newsroom's Windows FTP: a folder answers to any letter case."""
+
+    def scan(self, path):
+        path = ftp.clean_path(path) or "/"
+        if path == "/":
+            return super().scan(path)
+        found = {k.lower(): v for k, v in TREE.items()}.get(path.lower(), [])
+        return [ftp.Entry(name, True) for name in found]
+
+
+def test_the_district_folder_is_found_in_any_letter_case(monkeypatch, caplog):
+    from app.services import footage
+    footage.clear_cache()
+    monkeypatch.setattr(sys.modules[__name__], "TREE", {**TREE, "/Jhalawad": ["DEC"], "/Jhalawad/DEC": ["031226"]})
+    with caplog.at_level("WARNING", logger="save_place"):
+        p = place(Lister(WindowsTree(), ttl=0), "JHALAWAD", date(2026, 12, 3), "S")
+    # the table's spelling is kept (the upload's write root uses it too); the Windows server takes either
+    assert (p.folder, p.how) == ("/JHALAWAD/DEC/031226/S", "day")
+    assert not caplog.records
+
+
+def test_a_missing_district_folder_is_logged(real, caplog):
+    with caplog.at_level("WARNING", logger="save_place"):
+        assert place(real, "Jaipr", date(2026, 12, 3), "031226_JPR_X").how == "fallback"
+    assert any("'Jaipr'" in r.getMessage() and "031226_JPR_X" in r.getMessage() for r in caplog.records)
+
+
+def test_day_folders_with_other_folders_are_not_a_tehsil_district(real, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "TREE", {**TREE, "/KOTA": ["DECEMBER"],
+                                                         "/KOTA/DECEMBER": ["031226", "VIDEO"]})
+    p = place(Lister(Tree(), ttl=0), "KOTA", date(2027, 1, 2), "S", slug_words="020127_KOTA_VIDEO_X")
+    assert (p.folder, p.how) == ("/KOTA/JANUARY/020127/S", "new_month")
+
+
+def test_jaipur_rural_new_month_stays_by_tehsil(real):
+    assert place(real, "JAIPUR RULAR", date(2027, 1, 2), "S", slug_words="020127_CHOMU_X").folder == \
+        "/JAIPUR RULAR/January/CHOMU(JAIPUR)/S"
+    assert place(real, "JAIPUR RULAR", date(2027, 1, 2), "S", slug_words="020127_SANGANER_X").folder == \
+        "/Vartamaan_DND/S"
 
 
 @pytest.mark.parametrize("example, was, want, out", [

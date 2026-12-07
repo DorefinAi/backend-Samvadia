@@ -1,7 +1,9 @@
 """One interface over FTP, FTPS and SFTP; FTP_PROTOCOL picks which.
 
-Uploads go to "<name>.part" first and are renamed only after the size matches,
-so nobody on the newsroom side ever opens a half-written file.
+Story files are written once, straight under their final name (write_once): the newsroom FTP lets Samvadia create
+folders, write new files, read sizes and append, but not read, overwrite, rename or delete (permission check, 7 Dec
+2026). A transfer cut half-way is finished by appending the rest. Footage previews still use upload_verified (".part"
+then rename), which needs a server that allows rename and delete.
 
 FTP servers differ (IIS, Pure-FTPd, vsftpd, FileZilla): some refuse SIZE, some answer MKD on an
 existing folder with 521 or 553 instead of 550, some need OPTS UTF8 ON before Hindi names work.
@@ -18,6 +20,7 @@ import ftplib
 import os
 import shutil
 import posixpath
+import re
 import stat
 import time
 from collections.abc import Iterator
@@ -32,6 +35,19 @@ from app.config import Settings, get_settings
 
 class FtpWriteRefused(PermissionError):
     """A write, rename or delete outside FTP_WRITE_ROOT."""
+
+
+class BrokenCopy(IOError):
+    """write_once could not make the file whole: its size is wrong and Samvadia may not remove it. The caller writes a
+    fresh copy under another name and tells the desk which file to remove by hand."""
+
+    def __init__(self, path: str, detail: str):
+        super().__init__(f"{path}: {detail}")
+        self.path = path
+
+
+class NameTaken(FileExistsError):
+    """write_once: the server refused a new file because one of that name appeared after the folder was listed."""
 
 
 class TooBig(IOError):
@@ -108,18 +124,46 @@ def preview_writes() -> Iterator[None]:
 # local folder (connect_upload), laid out as the FTP; any folder in it is writable there, only inside the block
 # (LocalDirRemote keeps every path inside the folder).
 _local_story_writes: contextvars.ContextVar[bool] = contextvars.ContextVar("ftp_local_story_writes", default=False)
+# On the real FTP, with FTP_DISTRICT_WRITES on: the story's own district top folder (Location.ftp_folder), writable for
+# its upload only, inside the block. It is a root: the story's folder may be made inside it, the top folder itself is
+# never made or written over.
+_district_top: contextvars.ContextVar[str | None] = contextvars.ContextVar("ftp_district_top", default=None)
+# The story's own folder (item.ftp_folder) while its files are written: files go straight into it, and only it and the
+# folders above it may be made, so an upload never writes into a sibling day folder or another story's folder.
+_story_folder: contextvars.ContextVar[str | None] = contextvars.ContextVar("ftp_story_folder", default=None)
 
 
 @contextmanager
-def story_writes() -> Iterator[None]:
-    if not get_settings().ftp_upload_dir:
-        yield
-        return
-    token = _local_story_writes.set(True)
+def story_writes(district_folder: str | None = None, story_folder: str | None = None) -> Iterator[None]:
+    local = bool(get_settings().ftp_upload_dir)
+    top = _write_root_for(district_folder) if not local and get_settings().ftp_district_writes else None
+    tokens = (_local_story_writes.set(local), _district_top.set(top),
+              _story_folder.set(clean_path(story_folder) if story_folder else None))
     try:
         yield
     finally:
-        _local_story_writes.reset(token)
+        for var, token in zip((_local_story_writes, _district_top, _story_folder), tokens):
+            var.reset(token)
+
+
+# One folder name as Windows allows it: no control characters, no \ / : * ? " < > |, no trailing dot or space
+_FOLDER_NAME = re.compile(r'[^\x00-\x1f\\/:*?"<>|]*[^\x00-\x1f\\/:*?"<>|. ]')
+# Device names Windows keeps for itself, with or without an extension (CON, NUL.txt, COM1)
+_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def _write_root_for(folder: str | None) -> str | None:
+    """A district's top folder name as a write root ("Jaipur" -> "/Jaipur"). Anything but one plain folder name ("..",
+    "Jaipur/DEC", "C:", "Jaipur ", a newline, CON) is refused (None), never cleaned into some other folder."""
+    name = (folder or "").strip("/")
+    if name != name.strip() or not _FOLDER_NAME.fullmatch(name) or name.split(".")[0].rstrip().upper() in _RESERVED:
+        return None
+    return "/" + name
+
+
+def district_writes_allowed() -> bool:
+    """Story files may go to the districts' own folders: the local test folder, or FTP_DISTRICT_WRITES on."""
+    return bool(get_settings().ftp_upload_dir) or get_settings().ftp_district_writes
 
 
 def write_roots() -> list[str]:
@@ -128,6 +172,8 @@ def write_roots() -> list[str]:
         roots.append(preview_root())
     if _local_story_writes.get():  # a local test folder laid out as the FTP: district folders included
         roots.append("/")
+    if _district_top.get() and _story_folder.get():  # a district folder only ever for one story's folder in it
+        roots.append(_district_top.get())
     return roots
 
 
@@ -144,6 +190,12 @@ def is_writable(path: str, strict: bool = False) -> bool:
     target = clean_path(path)
     if not target.startswith("/"):
         return False
+    story = _story_folder.get()
+    if story is not None:  # a story upload: its own folder and the folders above it, files only straight inside it
+        if strict and posixpath.dirname(target) != story:
+            return False
+        if not strict and target != story and not story.startswith(target.rstrip("/") + "/"):
+            return False
     return any(_inside(root, target, strict) for root in write_roots())
 
 
@@ -178,6 +230,7 @@ class Remote(Protocol):
     def listdir(self, path: str) -> list[str]: ...
     def scan(self, path: str) -> list[Entry]: ...  # name, dir flag, size, modified; [] when missing
     def put(self, local_path: str, remote_path: str) -> None: ...
+    def append(self, local_path: str, remote_path: str, offset: int) -> None: ...  # local bytes from offset on
     def size(self, path: str) -> int | None: ...  # None: the server cannot tell us
     def rename(self, src: str, dst: str, replace: bool = False) -> None: ...  # FileExistsError unless replace
     def delete(self, path: str) -> None: ...
@@ -200,6 +253,7 @@ class FtpRemote:
             self.ftp.prot_p()  # encrypt the data channel too
         self.ftp.set_pasv(s.ftp_passive)
         self.ftp.voidcmd("TYPE I")
+        self._binary = True  # False after a listing: ftplib sends TYPE A for NLST and MLSD
 
     def exists(self, path: str) -> bool:
         parent, name = posixpath.split(path.rstrip("/"))
@@ -210,7 +264,7 @@ class FtpRemote:
         current = ""
         for part in clean_path(path).strip("/").split("/"):
             current += "/" + part
-            if _above_root(current):
+            if _above_root(current) or current == _district_top.get():  # a district's own folder is never made
                 continue
             try:
                 self.ftp.mkd(current)
@@ -223,6 +277,7 @@ class FtpRemote:
                     raise e from None
 
     def listdir(self, path: str) -> list[str]:
+        self._binary = False
         try:
             return [posixpath.basename(n) for n in self.ftp.nlst(path)]
         except (ftplib.error_perm, ftplib.error_temp) as e:
@@ -236,6 +291,7 @@ class FtpRemote:
             self.ftp.cwd(path)
         except ftplib.error_perm:
             return []
+        self._binary = False
         try:
             rows = list(self.ftp.mlsd("", facts=["type", "size", "modify"]))
         except ftplib.error_perm as e:
@@ -260,9 +316,20 @@ class FtpRemote:
         check_writable(remote_path, strict=True)
         with open(local_path, "rb") as f:
             self.ftp.storbinary(f"STOR {remote_path}", f, blocksize=1024 * 1024)
+        self._binary = True
+
+    def append(self, local_path: str, remote_path: str, offset: int) -> None:
+        check_writable(remote_path, strict=True)
+        with open(local_path, "rb") as f:
+            f.seek(offset)
+            self.ftp.storbinary(f"APPE {remote_path}", f, blocksize=1024 * 1024)
+        self._binary = True
 
     def size(self, path: str) -> int | None:
         try:
+            if not self._binary:  # many servers (vsftpd, pyftpdlib) refuse SIZE in the ASCII mode a listing leaves on
+                self.ftp.voidcmd("TYPE I")
+                self._binary = True
             got = self.ftp.size(path)
         except ftplib.error_perm:
             return None  # SIZE refused or not implemented
@@ -322,7 +389,7 @@ class SftpRemote:
         current = ""
         for part in clean_path(path).strip("/").split("/"):
             current += "/" + part
-            if _above_root(current):
+            if _above_root(current) or current == _district_top.get():  # a district's own folder is never made
                 continue
             if not self.exists(current):
                 self.sftp.mkdir(current)
@@ -345,8 +412,18 @@ class SftpRemote:
         check_writable(remote_path, strict=True)
         self.sftp.put(local_path, remote_path)
 
+    def append(self, local_path: str, remote_path: str, offset: int) -> None:
+        check_writable(remote_path, strict=True)
+        with open(local_path, "rb") as src, self.sftp.open(remote_path, "ab") as dst:
+            src.seek(offset)
+            while chunk := src.read(1024 * 1024):
+                dst.write(chunk)
+
     def size(self, path: str) -> int | None:
-        return self.sftp.stat(path).st_size
+        try:
+            return self.sftp.stat(path).st_size
+        except FileNotFoundError:
+            return None
 
     def rename(self, src: str, dst: str, replace: bool = False) -> None:
         check_writable(src, dst, strict=True)
@@ -418,6 +495,12 @@ class LocalDirRemote:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(local_path, target)
 
+    def append(self, local_path: str, remote_path: str, offset: int) -> None:
+        check_writable(remote_path, strict=True)
+        with open(local_path, "rb") as src, open(self._local(remote_path), "ab") as dst:
+            src.seek(offset)
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+
     def size(self, path: str) -> int | None:
         target = self._local(path)
         return target.stat().st_size if target.is_file() else None
@@ -477,6 +560,47 @@ def upload_verified(remote: Remote, local_path: str, remote_path: str, expected_
         except Exception:
             pass  # the connection may be gone; the next upload overwrites the .part
         raise
+
+
+def write_once(remote: Remote, local_path: str, remote_path: str, expected_size: int, present: bool) -> str:
+    """Write a story file under its final name, never over another file, with no rename and no delete (the newsroom
+    FTP allows neither). present: the name was already in the folder's listing and an earlier attempt of this same
+    upload began it there (the caller records the path right before the first byte, under the folder lock). One small
+    window stays open: a job that dies between recording the path and its STOR, while someone else writes that very
+    name, would take their file as its own. Closing it needs RETR (to compare contents), which the newsroom refuses.
+    Returns "written", "resumed" (an earlier cut-off copy was finished by appending the rest) or "already" (an earlier
+    attempt finished it). BrokenCopy when the file cannot be made whole; it stays on the server.
+    A server that refuses SIZE gets no size check: the upload's own 226 reply is all we have."""
+    how = "written"
+    if present:
+        have = remote.size(remote_path)
+        if have is None:
+            raise BrokenCopy(remote_path, "an earlier attempt began this file and the server does not tell its size")
+        if have == expected_size:
+            return "already"
+        if have > expected_size:
+            raise BrokenCopy(remote_path, f"{have} bytes on the FTP, expected {expected_size}")
+        remote.append(local_path, remote_path, have)
+        how = "resumed"
+    else:
+        if remote.size(remote_path) is not None:  # SFTP and the local test folder would write over it silently
+            raise NameTaken(remote_path)
+        try:  # the server's 550 is the second guard (a file that lands after the size check, or SIZE refused)
+            remote.put(local_path, remote_path)
+        except ftplib.error_perm as e:
+            parent, name = posixpath.split(remote_path)
+            # Case-insensitive, as the newsroom's Windows server is: Photo.jpg there refuses photo.jpg
+            if str(e)[:3] == "550" and name.lower() in {n.lower() for n in remote.listdir(parent)}:
+                raise NameTaken(remote_path) from e  # someone else's file: never append to it, never use it
+            raise
+    got = remote.size(remote_path)
+    if got is not None and got < expected_size:  # cut short without an error: append the rest once
+        remote.append(local_path, remote_path, got)
+        how = "resumed"
+        got = remote.size(remote_path)
+    if got is not None and got != expected_size:
+        raise BrokenCopy(remote_path, f"{got} bytes on the FTP, expected {expected_size}")
+    return how
 
 
 def folder_for(slug: str) -> str:

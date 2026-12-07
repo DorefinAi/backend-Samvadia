@@ -175,6 +175,7 @@ class Item(Base):
         Index("items_kind_received_idx", "kind", "received_at"),
         Index("items_slug_key_idx", "slug_key"),
         Index("items_slug_lower_idx", text("lower(slug)")),  # same_slug_ci: one folder per slug, any case
+        Index("items_ftp_folder_lower_idx", text("lower(ftp_folder)")),  # stories sharing an FTP folder (0018)
         Index("items_footage_due_idx", "footage_checked_at",
               postgresql_where=text("footage_status IN ('waiting', 'found')")),
         Index("items_event_key_idx", "event_key", postgresql_where=text("event_key IS NOT NULL")),
@@ -307,6 +308,9 @@ class Media(Base):
     storage_key: Mapped[str | None] = mapped_column(Text)
     state: Mapped[str] = mapped_column(String(24), nullable=False)
     ftp_path: Mapped[str | None] = mapped_column(Text)
+    # The full FTP path a write of this file was begun at, recorded right before its first byte (0018): only a file
+    # at this very path is taken as ours on a retry (finished by appending), never one under a name recorded elsewhere.
+    ftp_write_path: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
     storage_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Desk chat view (0010, app/services/previews.py): what the file is, and derived copies kept in Storage under

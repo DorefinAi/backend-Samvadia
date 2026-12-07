@@ -12,10 +12,17 @@ DEC/031226_BHL 4_...), Jaipur Rural sorts by tehsil (December/CHOMU(JAIPUR)/...)
                 else a new day folder in the month for the date, named like that month's other day folders;
                 else a new month folder (named like the district's latest month folder) and a day folder in it;
                 straight into the month when the district keeps no day folders there (Bhilwara, Barmer);
-                Jaipur Rural style (tehsil folders in the month): the tehsil the slug names, else Vartamaan_DND.
+                Jaipur Rural style (tehsil folders in the month): the tehsil the slug names, else Vartamaan_DND;
+                  a new month of such a district keeps the tehsil layout.
               A day folder with a wrong date in its name (Alwar's 031126 for 3 Dec) is not used: the right one is made.
+              Checked against the live FTP's folders of 28 Nov - 7 Dec 2026 (7 Dec 2026):
+                Jhunjhunu keeps everything one level down, in a folder named like the district (Jhunjhunu/Jhunjhunu/2026);
+                a new month in a district with year folders goes into the new year's folder (2026 -> 2027), made
+                  when missing;
+                a new day folder takes the style most of that month's day folders have (Ajmer: 071226, not 07 Dec).
     like()    renames an example folder for another date, keeping its separators, letter case and spelling style.
 """
+import logging
 import posixpath
 import re
 from dataclasses import dataclass
@@ -23,6 +30,8 @@ from datetime import date
 
 from app.services import ftp
 from app.services.footage import Lister, _month_of, folder_roles
+
+log = logging.getLogger("save_place")
 
 MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
           "november", "december")
@@ -143,8 +152,86 @@ def _story_like(name: str) -> bool:
     return bool(re.match(r"\d{4,8}[_\- ]", name)) and not folder_roles(name)
 
 
+# Folder names that are not places, seen or likely inside a month folder
+_NOT_TEHSILS = {"video", "videos", "photo", "photos", "pic", "pics", "byte", "bytes", "visual", "visuals", "newfolder",
+                "misc", "other", "others", "old", "new", "temp", "feed", "script", "scripts", "story", "stories"}
+
+
 def _tehsils(lister: Lister, month_path: str) -> list[str]:
-    return [e.name for e in _entries(lister, month_path) if not re.search(r"\d", e.name) and not folder_roles(e.name)]
+    return [e.name for e in _entries(lister, month_path) if not re.search(r"\d", e.name) and not folder_roles(e.name)
+            and _letters(e.name) not in _NOT_TEHSILS]
+
+
+def _letters(name: str) -> str:
+    return re.sub(r"[^a-z]", "", name.lower())
+
+
+def _district_root(lister: Lister, root: str) -> str:
+    """Jhunjhunu keeps its folders one level down, in a folder named like the district (/Jhunjhunu/Jhunjhunu/2026):
+    that inner folder is the district's root when the top folder holds no year or month folder of its own."""
+    for _ in range(2):  # never deeper than that
+        entries = _entries(lister, root)
+        if any(r.kind in ("year", "month") for e in entries for r in folder_roles(e.name)):
+            return root
+        inner = [e.name for e in entries if _letters(e.name) and _letters(e.name) == _letters(posixpath.basename(root))]
+        if not inner:
+            return root
+        root = posixpath.join(root, inner[0])
+    return root
+
+
+def _year_parent(lister: Lister, month_path: str, was: date, want: date) -> str:
+    """The folder a new month goes in. The example month's own parent, unless that parent is a year folder of another
+    year (Bikaner 2026/DECEMBER -> January goes in 2027/): then the district's folder for the wanted year, existing or
+    named like the old one."""
+    parent = posixpath.dirname(month_path)
+    years = [r.year for r in folder_roles(posixpath.basename(parent)) if r.kind == "year"]
+    if not years or years[0] == want.year:
+        return parent
+    grand = posixpath.dirname(parent)
+    for e in _entries(lister, grand):
+        if any(r.kind == "year" and r.year == want.year for r in folder_roles(e.name)):
+            return posixpath.join(grand, e.name)
+    name = like(posixpath.basename(parent), date(was.year, 1, 1), date(want.year, 1, 1)) or str(want.year)
+    return posixpath.join(grand, name)
+
+
+def _shape(name: str) -> str:
+    """The look of a day folder's name: 071226 -> 999999, 07 Dec -> 99 a."""
+    return re.sub(r"[A-Za-z]+", "a", re.sub(r"\d", "9", name))
+
+
+def _usual_day(days: list[tuple[date, str]]) -> tuple[date, str] | None:
+    """The newest day folder in the style most of them have (Ajmer's December: 011226 ... 061226 with a few 03 Dec,
+    5-Dec among them: a new day is 081226). A tie goes to the newest one's style."""
+    if not days:
+        return None
+    counts: dict[str, int] = {}
+    for _, name in days:
+        counts[_shape(name)] = counts.get(_shape(name), 0) + 1
+    newest = max(days)
+    best = max(counts, key=lambda k: (counts[k], k == _shape(newest[1])))
+    return max(d for d in days if _shape(d[1]) == best)
+
+
+def _by_tehsil(lister: Lister, month_path: str) -> list[str] | None:
+    """The month's tehsil folders when the district sorts by tehsil (Jaipur Rural), else None."""
+    names = [e.name for e in _entries(lister, month_path)]
+    if any(r.kind == "day" for n in names for r in folder_roles(n)):  # any day folder, whatever date it names
+        return None
+    tehsils = _tehsils(lister, month_path)
+    if tehsils and len(tehsils) >= len(names) / 2:
+        return tehsils
+    return None
+
+
+def _tehsil_for(tehsils: list[str], slug_words: str) -> str | None:
+    words = re.sub(r"[^a-z]", " ", slug_words.lower()).split()
+    for t in tehsils:
+        key = re.sub(r"\(.*?\)|[^a-z]", "", t.lower())
+        if key and any(w == key or (len(w) >= 4 and key.startswith(w)) for w in words):
+            return t
+    return None
 
 
 def place(lister: Lister, district_folder: str | None, want: date, slug: str, slug_words: str = "",
@@ -153,37 +240,48 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
     the FTP (Location.ftp_folder), None when the district is unknown. slug_words: the slug and city, to find a tehsil."""
     if not district_folder:
         return Place(posixpath.join(fallback_root, slug), "fallback")
-    root = "/" + district_folder.strip("/")
-    month_path, before = _month_for(lister, root, date(want.year, want.month, 1))
+    top = "/" + district_folder.strip("/")
+    # Letter case aside, as on the newsroom's Windows FTP (JHALAWAD in the table, Jhalawad on the server). The path keeps
+    # the table's spelling, which the upload's write root comes from too; the server takes either.
+    name = posixpath.basename(top).casefold()
+    if not any(e.name.casefold() == name for e in _entries(lister, posixpath.dirname(top))):
+        # a district folder name that is not on the FTP (a typo, a renamed folder): never make a new top folder there
+        log.warning("district folder %r is not on the FTP; slug %s goes to %s", district_folder, slug, fallback_root)
+        return Place(posixpath.join(fallback_root, slug), "fallback")
+    root = _district_root(lister, top)
+    month_of = date(want.year, want.month, 1)
+    month_path, before = _month_for(lister, root, month_of)
     created_month = False
     if month_path is None:
         if before is None:  # nothing to copy a style from
             month_path = posixpath.join(root, want.strftime("%b").upper())
         else:
-            name = like(posixpath.basename(before[1]), before[0], date(want.year, want.month, 1))
-            month_path = posixpath.join(posixpath.dirname(before[1]), name or want.strftime("%b").upper())
+            name = like(posixpath.basename(before[1]), before[0], month_of)
+            parent = _year_parent(lister, before[1], before[0], want)
+            month_path = posixpath.join(parent, name or want.strftime("%b").upper())
+            tehsils = _by_tehsil(lister, before[1])
+            if tehsils is not None:  # Jaipur Rural's new month: still by tehsil
+                t = _tehsil_for(tehsils, slug_words)
+                if t:
+                    return Place(posixpath.join(month_path, t, slug), "tehsil")
+                return Place(posixpath.join(fallback_root, slug), "fallback")
         created_month = True
-    month_of = date(want.year, want.month, 1)
     days = [] if created_month else _days(lister, month_path, month_of)
     for d, name in days:
         if d == want:
             return Place(posixpath.join(month_path, name, slug), "day")
     if not created_month and not days:
-        names = [e.name for e in _entries(lister, month_path)]
-        tehsils = _tehsils(lister, month_path)
-        if tehsils and len(tehsils) >= len(names) / 2:  # Jaipur Rural: sorted by tehsil
-            words = re.sub(r"[^a-z]", " ", slug_words.lower()).split()
-            for t in tehsils:
-                key = re.sub(r"\(.*?\)|[^a-z]", "", t.lower())
-                if key and any(w == key or (len(w) >= 4 and key.startswith(w)) for w in words):
-                    return Place(posixpath.join(month_path, t, slug), "tehsil")
+        tehsils = _by_tehsil(lister, month_path)
+        if tehsils is not None:  # Jaipur Rural: sorted by tehsil
+            t = _tehsil_for(tehsils, slug_words)
+            if t:
+                return Place(posixpath.join(month_path, t, slug), "tehsil")
             return Place(posixpath.join(fallback_root, slug), "fallback")
-        if any(_story_like(n) for n in names):  # Bhilwara, Barmer: stories straight in the month
+        if any(_story_like(e.name) for e in _entries(lister, month_path)):  # Bhilwara, Barmer: straight in the month
             return Place(posixpath.join(month_path, slug), "month")
-    # a new day folder, named like the newest day folder of this month (or of the month before)
-    example = max(days) if days else None
+    # a new day folder, in the usual style of this month's day folders (or of the month before)
+    example = _usual_day(days)
     if example is None and before is not None:
-        prev = _days(lister, before[1], before[0])
-        example = max(prev) if prev else None
+        example = _usual_day(_days(lister, before[1], before[0]))
     day_name = (like(example[1], example[0], want) if example else None) or want.strftime("%d%m%y")
     return Place(posixpath.join(month_path, day_name, slug), "new_month" if created_month else "new_day")

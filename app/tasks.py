@@ -29,7 +29,7 @@ from app.db import engine
 from app.events import emit, item_changed
 from app.intake import WAITING_STATES, add_media, add_message, find_reporter, finalize, record_fetch, schedule_finalize
 from app.jobs import GiveUp, RetryLater, enqueue, now
-from app.models import KV, Event, FeedLog, Item, Job, LoginEvent, Media, Message, OpsHeartbeat, OpsLog
+from app.models import KV, Event, FeedLog, Item, Job, Location, LoginEvent, Media, Message, OpsHeartbeat, OpsLog
 from app.services import footage, footage_previews, ftp, mail, missed, previews, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
 from app.services.slug import IST
@@ -57,9 +57,31 @@ def finalize_item(db: Session, payload: dict) -> None:
 
 # --- FTP --------------------------------------------------------------------------------------
 
+# Names one story file may try in one upload (a name taken meanwhile, one broken copy) before it waits for a retry
+_NAME_TRIES = 3
+
+
 def ftp_upload(db: Session, payload: dict) -> None:
-    with ftp.story_writes():  # FTP_UPLOAD_DIR (testing): to that local folder instead of the FTP
+    # FTP_UPLOAD_DIR (testing): to that local folder instead of the FTP. The story's own district folder is opened
+    # later, once its folder is known (_ftp_upload).
+    with ftp.story_writes():
         _ftp_upload(db, payload)
+
+
+def _district_top(db: Session, folder: str | None) -> str | None:
+    """The district top folder a story's FTP folder sits in: the folder's first part, when it is some district's
+    Location.ftp_folder (any letter case, as on the Windows FTP) and a valid write root. The folder's own spelling is
+    returned, so the root always equals what the path starts with: a district changed after the folder was placed, or
+    a Location's letter case edited since, never blocks the upload. No matching Location: None (no district root).
+    The one district folder the upload may write in; None for FTP_BASE_DIR or any other folder."""
+    first = ftp.clean_path(folder).strip("/").split("/")[0]
+    if not first or ftp._write_root_for(first) is None:
+        return None
+    for name in db.scalars(select(Location.ftp_folder).where(Location.ftp_folder.is_not(None))):
+        root = ftp._write_root_for(name)
+        if root and root[1:].casefold() == first.casefold():
+            return first
+    return None
 
 
 def _ftp_upload(db: Session, payload: dict) -> None:
@@ -75,26 +97,48 @@ def _ftp_upload(db: Session, payload: dict) -> None:
         else:
             item.ftp_folder = ftp.folder_for(item.slug)  # one slug, one folder: a slug sent again joins it
         db.commit()
-    folder = item.ftp_folder
-    with _folder_lock(folder):  # other stories with this slug may be writing to the same folder
+    folder = ftp.clean_path(item.ftp_folder)  # exactly the path the write check sees goes on the wire
+    # Other stories with this slug may be writing to the same folder: one writer at a time. Writes go only into this
+    # story's folder (and the month/day folders above it, inside its own district's folder).
+    with _folder_lock(folder), ftp.story_writes(_district_top(db, folder), story_folder=folder):
         db.refresh(item)
-        if item.ftp_folder != folder:
+        if ftp.clean_path(item.ftp_folder) != folder:
             raise RetryLater(5, "the FTP folder was renamed while this upload waited")
         files = db.scalars(select(Media).where(Media.item_id == item.id, Media.state == "in_storage")
                            .order_by(Media.received_at, Media.created_at)).all()
         workdir = tempfile.mkdtemp(prefix="vai-")
         remote = ftp.connect_upload()
         try:
-            remote.makedirs(item.ftp_folder)
-            taken = set(remote.listdir(item.ftp_folder))
+            remote.makedirs(folder)
+            listed = set(remote.listdir(folder))
+            # Names other stories in this folder have recorded are taken too, written or not (a slug sent again shares
+            # the folder): a file is never written under, appended to or blamed on another story's name.
+            others = db.scalars(select(Media.file_name).join(Item, Item.id == Media.item_id).where(
+                func.lower(Item.ftp_folder) == folder.lower(), Media.item_id != item.id,
+                Media.file_name.is_not(None))).all()
+            taken = listed | set(others)
+            on_server = {n.lower() for n in listed}  # the Windows FTP: Photo.jpg and photo.jpg are one file
             for index, media in enumerate(files, start=1):
+                local = storage.download(media.storage_key, os.path.join(workdir, str(media.id)))
                 if not media.file_name:
                     base = safe_name(media.original_name) or generated_name(media.received_at, index, media.content_type)
                     media.file_name = unique_name(base, taken)
+                    db.commit()
+                # A file on the server is ours only when this media began writing it at this very path (ftp_write_path
+                # is recorded right before the first byte): it is finished, not started again. A recorded name for
+                # another folder, or one whose write never began, may be someone else's file there: a new name. (One
+                # tiny window stays: see ftp.write_once; it cannot be closed without RETR, which the newsroom refuses.)
+                present = media.file_name.lower() in on_server
+                began = (media.ftp_write_path or "").lower() == posixpath.join(folder, media.file_name).lower()
+                if present and not began:
+                    left = posixpath.join(folder, media.file_name)
+                    if media.ftp_write_path is None:  # recorded before 0018 kept write paths: perhaps our cut copy
+                        _desk_note(db, item, f"Remove by hand on the FTP if it is a broken copy: {left}")
+                    media.file_name = unique_name(media.file_name, taken)
+                    db.commit()
+                    present = False
                 taken.add(media.file_name)
-                local = storage.download(media.storage_key, os.path.join(workdir, str(media.id)))
-                target = posixpath.join(item.ftp_folder, media.file_name)
-                ftp.upload_verified(remote, local.path, target, local.size)
+                target = _save_file(db, item, folder, remote, media, local, taken, present=present)
                 os.remove(local.path)
                 media.state, media.ftp_path, media.size_bytes, media.error = "on_ftp", target, local.size, None
                 media.sha256 = media.sha256 or local.sha256
@@ -121,6 +165,50 @@ def _ftp_upload(db: Session, payload: dict) -> None:
              extra={"slug": item.slug, "item_id": str(item.id)})
     release_waiting(db, item)  # approved stories enter the feed only once their files are on FTP
     item_changed(db, item)
+
+
+def _save_file(db: Session, item: Item, folder: str, remote: ftp.Remote, media: Media, local: storage.LocalCopy,
+               taken: set[str], present: bool) -> str:
+    """Write one story file into the item's folder (ftp.write_once); returns its path. A name someone else took in the
+    meantime: the next free name. A broken copy (wrong size, and the newsroom FTP allows no delete): it stays, the desk
+    is told, one fresh copy goes under another name; a second broken copy fails the upload for the desk to look at,
+    so a retry loop never leaves a trail of files nobody can remove."""
+    broken = False
+    for _ in range(_NAME_TRIES):
+        target = ftp.clean_path(posixpath.join(folder, media.file_name))  # what is checked is what is sent
+        if media.ftp_write_path != target:  # recorded before the first byte: a retry knows this file is ours
+            media.ftp_write_path = target
+            db.commit()
+        try:
+            ftp.write_once(remote, local.path, target, local.size, present=present)
+            return target
+        except ftp.NameTaken:
+            log.info("slug %s: %s appeared on the FTP before our write; taking another name", item.slug, target,
+                     extra={"slug": item.slug, "item_id": str(item.id)})
+        except ftp.BrokenCopy as e:
+            _broken_copy(db, item, e)
+            if broken:
+                raise GiveUp(f"Two broken copies of {media.file_name} on the FTP; the upload stopped.") from e
+            broken = True
+        media.file_name = unique_name(media.file_name, taken)
+        taken.add(media.file_name)
+        db.commit()
+        present = False
+    raise RetryLater(60, f"no free name for {media.file_name} in {folder}")
+
+
+def _broken_copy(db: Session, item: Item, e: ftp.BrokenCopy) -> None:
+    """A file Samvadia wrote is the wrong size and may not be deleted (the newsroom FTP allows no delete): the desk sees
+    which one to remove by hand. The newest note comes first, so a long note never loses its path."""
+    _desk_note(db, item, f"Remove by hand on the FTP (a broken copy, Samvadia may not delete it): {e.path}")
+
+
+def _desk_note(db: Session, item: Item, note: str) -> None:
+    """A file left on the FTP that only a person can remove: the desk sees it in the intake note, newest first."""
+    item.intake_note = (f"{note}\n{item.intake_note}" if item.intake_note else note)[:500]
+    log.warning("slug %s: %s", item.slug, note, extra={"slug": item.slug, "item_id": str(item.id)})
+    item_changed(db, item)
+    db.commit()
 
 
 @contextmanager
@@ -174,10 +262,12 @@ def _story_day(item: Item):
 
 
 def _where_to_save(db: Session, item: Item) -> bool:
-    """At approve (FTP_UPLOAD_ON=approve), owner's rule of 3 Dec 2026. The reporter's own footage on the FTP (found by
-    the search, picked by hand, or found by one more look now): save nothing, the story enters the feed with its FTP
-    line on that folder; returns False. Otherwise set item.ftp_folder to the district's folder for the story's day, in
-    the district's own naming (save_place), or Vartamaan_DND/<slug> when the district is unknown; returns True."""
+    """At approve (FTP_UPLOAD_ON=approve). Owner, 3 Dec 2026, and 7 Dec 2026 ("the WhatsApp files are always saved"):
+    set item.ftp_folder to the district's folder for the story's day, in the district's own naming (save_place), or
+    FTP_BASE_DIR/<slug> when the district is unknown (or district folders may not be written); returns True.
+    The reporter's own footage on the FTP (found by the search, picked by hand, or found by one more look now): the
+    story enters the feed at once with its FTP line on that folder, and the story's own files are saved as well; only
+    a story with no files of its own saves nothing (returns False)."""
     from app.services import save_place
 
     lister = None
@@ -190,13 +280,25 @@ def _where_to_save(db: Session, item: Item) -> bool:
         if lister is not None and item.footage_status not in ("found", "manual") and footage.eligible(item):
             footage.apply(item, footage.compute(lister, item), now())  # one more look before saving anything
         if item.footage_status in ("found", "manual") and item.footage_path:
-            item.intake_state, item.intake_note = "on_ftp", None
-            log.info("slug %s: the reporter's footage is on the FTP (%s); nothing saved", item.slug, item.footage_path,
-                     extra={"slug": item.slug, "item_id": str(item.id)})
-            release_waiting(db, item)
-            item_changed(db, item)
-            return False
-        district = item.district.ftp_folder if item.district is not None and lister is not None else None
+            release_waiting(db, item)  # the footage is there already: the story goes into the feed now
+            own = db.scalar(select(func.count()).select_from(Media).where(
+                Media.item_id == item.id, Media.state.in_(("in_storage", *WAITING_STATES))))
+            if not own:
+                item.intake_state, item.intake_note = "on_ftp", None
+                log.info("slug %s: the reporter's footage is on the FTP (%s); no files of its own to save", item.slug,
+                         item.footage_path, extra={"slug": item.slug, "item_id": str(item.id)})
+                item_changed(db, item)
+                return False
+            log.info("slug %s: the reporter's footage is on the FTP (%s); saving the story's own %s file(s) too",
+                     item.slug, item.footage_path, own, extra={"slug": item.slug, "item_id": str(item.id)})
+        district = item.district.ftp_folder if item.district is not None and lister is not None \
+            and ftp.district_writes_allowed() else None
+        if district and ftp._write_root_for(district) is None:  # the upload could never write there: Vartamaan_DND
+            log.warning("slug %s: district folder %r is not one plain folder name; saving in %s", item.slug, district,
+                        get_settings().ftp_base_dir, extra={"slug": item.slug, "item_id": str(item.id)})
+            district = None
+        elif district:  # the very spelling the upload's write root will have (_district_top)
+            district = ftp._write_root_for(district)[1:]
         words = " ".join(x for x in (item.reporter_slug, item.slug, (item.parsed or {}).get("city_token")) if x)
         spot = save_place.place(lister, district, _story_day(item), item.slug, slug_words=words,
                                 fallback_root=get_settings().ftp_base_dir)

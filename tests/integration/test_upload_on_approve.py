@@ -163,7 +163,7 @@ class _NewsroomFtp:
     """The newsroom FTP, read only: Jaipur's December day folders."""
     def scan(self, path):
         from app.services import ftp as f
-        tree = {"/Jaipur": ["DEC"], "/Jaipur/DEC": ["021226", "031226"]}
+        tree = {"/": ["Jaipur"], "/Jaipur": ["DEC"], "/Jaipur/DEC": ["021226", "031226"]}
         return [f.Entry(n, True) for n in tree.get(f.clean_path(path), [])]
 
     def close(self):

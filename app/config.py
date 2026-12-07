@@ -47,6 +47,10 @@ class Settings(BaseSettings):
     # When story files go to FTP_BASE_DIR/<slug>: "close" (as soon as the story closes, before the desk decides) or
     # "approve" (only once the desk approves; until then the story waits in intake state "ready").
     ftp_upload_on: str = "close"
+    # Story files may be saved in the districts' own folders on the real FTP (save_place: <District>/<Month>/<Day>/<SLUG>).
+    # Off: only FTP_WRITE_ROOT is written, and an approved story's files go to FTP_BASE_DIR/<slug>. The local test
+    # folder (FTP_UPLOAD_DIR) always lays them out by district.
+    ftp_district_writes: bool = False
     # Testing: story uploads and folder renames go to this local folder instead of the FTP, laid out as on the FTP
     # (FTP_UPLOAD_DIR/Vartamaan_DND/<slug>/...). The newsroom FTP is still read for footage. Empty = the FTP.
     ftp_upload_dir: str = ""
