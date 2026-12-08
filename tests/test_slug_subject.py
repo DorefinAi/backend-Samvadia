@@ -197,3 +197,72 @@ def test_labelled_fields_are_paperwork(line):
 
 def test_english_filler_the_slug_builder_drops_is_never_picked():
     assert not {"ARE", "AT", "BY", "AN", "ON", "IS"} & set(ss.pick("we are at the court by noon on this issue").words)
+
+
+# ---------------------------------------------------------------- 7 Dec: cleaning, word links, ranker, reporter habits
+@pytest.mark.parametrize("line", [
+    "Join the Conversation at First India Rajasthan: http://firstindianews.com/assets/images/facebook.png",
+    "ftp2.animedia.in USERNAME = jaipur PASSWORD = jaipur",
+    "Feed in ftp Jaisalmer Folder Path Is As Below",
+    "खबर के वीजुअल इसी खबर के नाम से वाट्सएप पर भेजे गए है",
+    "चूरू से संजय प्रजापत",
+    "जयपुर के चौमूं से खबर",
+])
+def test_mail_and_feed_paperwork_is_dropped(line):
+    assert ss.clean_lines(line + "\nदौसा में मतदान से पहले पुलिस लाइन में तैयारी की गई") == ["दौसा में मतदान से पहले पुलिस लाइन में तैयारी की गई"]
+
+
+def test_a_news_line_that_starts_with_a_place_and_se_is_kept():
+    line = "जयपुर से दिल्ली जाने वाली उड़ान में तकनीकी खराबी आने से यात्री परेशान रहे"
+    assert ss.clean_lines(line) == [line]
+
+
+def _stories(n=7):
+    # the reporter writes ACCIDENT for हादसा, and the word list has to learn that link (7 stories: not yet a "never" word)
+    return [(f"सड़क पर हादसा हुआ और दो लोग घायल हुए मामला {i}", "ACCIDENT", "RAJ", "") for i in range(n)]
+
+
+def _temple_stories(n=40):
+    return [(f"मंदिर में चोरी की घटना सामने आई थाना{i}", "MANDIR", "RAJ", "") for i in range(n)]
+
+
+def test_a_word_reporters_slug_instead_is_learned_and_written():
+    lex, _ = ss.learn(_stories())
+    assert lex.assoc.get("HADS", ("",))[0] == "ACCIDENT"
+    assert "ACCIDENT" in ss.pick("सड़क पर हादसा हुआ और दो लोग घायल हुए", words=lex).words
+
+
+def test_the_word_list_round_trips_with_links_ranker_and_reporters():
+    keys = ["a@x.in"] * 8
+    lex, _ = ss.learn(_stories(8), None, keys)
+    lex = ss.Lexicon(lex.seen, lex.slugged, lex.spelling, lex.assoc, {"bias": 0.5, "rate": 1.0}, lex.reporters)
+    back = ss.Lexicon.from_json(json.loads(json.dumps(lex.to_json(8))))
+    assert back.assoc == lex.assoc and back.ranker == lex.ranker and set(back.reporters) == {"a@x.in"}
+
+
+def test_the_ranker_learns_from_stories_and_picks_without_error():
+    stories = _temple_stories(240)
+    weights = ss.learn_ranker(stories, SKIP)
+    assert set(weights) == set(ss.FEATURES) and weights["rate"] > 0  # a word reporters slug more is picked first
+    lex = ss.Lexicon.from_json({"words": {}, "ranker": weights})
+    assert ss.pick("मंदिर में चोरी की घटना सामने आई", skip=SKIP, words=lex).words
+
+
+def test_recent_stories_can_count_for_more_than_old_ones():
+    old = [("आग लगी और दुकान जल गई सब कुछ राख हुआ", "AAG", "R", "")] * 6
+    recent = [("आग लगी और दुकान जल गई सब कुछ राख हुआ", "FIRE", "R", "")] * 6
+    lex, _ = ss.learn(old + recent, [1] * 6 + [4] * 6)
+    assert lex.assoc["AAG"][0] == "FIRE" if "AAG" in lex.assoc else lex.assoc[next(iter(lex.assoc))][0] == "FIRE"
+    assert lex.seen[next(iter(lex.seen))] == 30  # 6 old + 6 recent counted 4 times
+
+
+def test_reporter_key_is_the_first_known_address_in_any_case():
+    lex, _ = ss.learn(_stories(10), None, [ss.habit_key("raj@mail.com")] * 10)
+    assert ss.reporter_key(lex, None, "RAJ@mail.com", "other@x.in") == ss.habit_key("raj@mail.com")
+    assert "@" not in ss.habit_key("raj@mail.com")
+    assert ss.reporter_key(lex, "nobody@x.in") is None
+
+
+def test_a_reporter_needs_enough_stories_before_their_habits_count():
+    lex, _ = ss.learn(_stories(3), None, ["few@x.in"] * 3)
+    assert lex.reporters == {}

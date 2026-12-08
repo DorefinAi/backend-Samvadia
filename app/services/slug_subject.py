@@ -9,8 +9,10 @@ text, which on WhatsApp gives ENKAR_..., the reporter's name or the district. Th
    opening line four times out of five);
 3. never takes district names, the reporter's name, numbers, connecting words or verbs, nor a word reporters
    almost never put in a slug although it is common in the text (पुलिस, जिले, बताया ...);
-4. ranks the rest by how often reporters do put that word in their slug when it is in the text (हंगामा, आग,
-   तस्करी, पदभार, प्रधान ...), with a small bonus for a word that comes up again further down;
+4. ranks the rest by how likely reporters are to put that word in their slug: how often they do when it is in the text
+   (हंगामा, आग, तस्करी ...), the word they write instead (हादसा -> ACCIDENT), and where the word stands (opening
+   sentence, early, English or an acronym, after a title ...). The weights are learned with the word list (learn_ranker);
+   without them a hand-made score is used;
 5. keeps the top three in text order, in the spelling reporters use (बैठक -> BAITHAK).
 
 The word statistics (slug_words.json) are learned from stories whose reporters typed a slug:
@@ -21,6 +23,7 @@ SubjectPick.llm_hint() is the brief for a later AI step: the cleaned opening, th
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -61,6 +64,14 @@ _PAPER_LINE = re.compile(  # paperwork whatever follows
     r"^\s*[*#\-•]*\s*(?:स्लग|slug|रिपोर्टर|reporter|लोकेशन|location|visuals?|विजुअल्?स?|विजुवल|फीड|"
     r"regards|thanks|धन्यवाद|sent from|get outlook|on .* wrote)"
     + _LABEL_END + r"|^\s*(?:from|to|cc|subject)\s*:", re.I)
+# Mail and feed paperwork anywhere in a line: links, ftp folders and logins, sign-offs, "visuals sent on WhatsApp".
+_NOISE = re.compile(r"https?:|www\.|ftp|@|username|password|folder path|\bregards?\b|join the conversation|finassignment"
+                    r"|sent from|animedia", re.I)
+_WHATSAPP = re.compile(r"व्?हाट्?सएप|वाट्?सएप|वॉट्?सएप|whats\s?app", re.I)
+_VISUALS = re.compile(r"भेज|फीड|वी?जु?अल|विज़ुअल|वीज़ुअल|visual|feed|विडियो|वीडियो|फोटो", re.I)
+# "चूरू से संजय प्रजापत", "भीलवाड़ा से जहाजपुर की खबर", "खबर जयपुर से है": who sent it and from where, not news
+_BYLINE = re.compile(r"^\s*\S+\s+से\s+(?:(?!(?:है|हैं|ने|को|में|पर)(?:\s|$))\S+\s*){1,3}$")
+_NEWS_FROM = re.compile(r"^(?=.*\sसे\s)(?=.*खबर(?:\s|$)).*$")
 _LABEL_PREFIX = re.compile(
     r"^\s*[*#\-•]*\s*(?:(?:एंकर|ऐंकर|anchor|हैडर|हेडर|हेडलाइन|header|headline|वीओ|वी\.ओ\.?|vo\d*|ब्रेकिंग|breaking)"
     + _LABEL_END + r"\s*\d*\s*[-:ः–—.।]*"
@@ -89,8 +100,19 @@ _STOP = frozenset({
 # less than NEVER_RATE of the time.
 NEVER_MIN_SEEN, NEVER_RATE = 8, 0.04
 # Score of a word: (slugged + PRIOR * WEIGHT) / (seen + WEIGHT); an unknown word scores PRIOR.
-PRIOR, WEIGHT = 0.12, 3.0
+PRIOR, WEIGHT = 0.08, 3.0
 SENTENCE_WEIGHTS = (1.0, 0.7, 0.5)
+RANK_ON, RIDGE = 3000, 1.0  # the ranker is fitted on the latest RANK_ON stories
+RECENT_STORIES = 1500  # the "this week" word list is learned from this many of the latest stories
+REPORTER_MIN_STORIES = 8  # a reporter needs this many stories before their own habits count
+REPORTER_WEIGHT = 3.0  # their rate leans on everyone's rate like this many stories
+CANDIDATES = 8  # how many ranked words SubjectPick keeps (for the AI brief)
+ACRONYM_BONUS = 1.8
+
+_ACRONYM = re.compile(r"[A-Z]{2,6}")
+# A text word is linked to another word reporters slug it as when it is in ASSOC_MIN_SEEN stories, and in at least
+# ASSOC_MIN_STORIES of them (ASSOC_MIN_RATE or more) the reporter's slug has that other word.
+ASSOC_MIN_SEEN, ASSOC_MIN_STORIES, ASSOC_MIN_RATE = 3, 3, 0.25
 
 
 def clean_lines(text: str | None, received: date | None = None) -> list[str]:
@@ -104,6 +126,11 @@ def clean_lines(text: str | None, received: date | None = None) -> list[str]:
             continue
         if (_PHONE_LABEL.match(line) or _FIELD_LABEL.match(line) or _PAPER_LINE.match(line)
                 or (_FIELD_NUMBER.match(line) and len(line.split()) <= 4)):
+            continue
+        if _NOISE.search(line) or (_WHATSAPP.search(line) and _VISUALS.search(line)):
+            continue
+        if len(line.split()) <= 6 and (_NEWS_FROM.match(line) or (len(line.split()) <= 5 and _BYLINE.match(line)
+                                                                  and line.split()[0] in _PLACES)):
             continue
         line = _LABEL_PREFIX.sub("", line)
         line = _DATELINE.sub(_no_dateline, line, count=1)
@@ -127,9 +154,12 @@ def _no_phone(m: re.Match) -> str:
     return " " if sum(c.isdigit() for c in run) >= 10 and re.search(r"\d{5}", run) else run
 
 
-def opening(lines: list[str], n: int = len(SENTENCE_WEIGHTS)) -> list[str]:
-    """The first n sentences of three words or more."""
-    return [s.strip() for line in lines for s in _SENTENCE.split(line) if len(s.split()) >= 3][:n]
+OPENING_SENTENCES = 8  # how many sentences of the story the words are picked from
+
+
+def opening(lines: list[str], n: int | None = None) -> list[str]:
+    """The first n (OPENING_SENTENCES) sentences of three words or more."""
+    return [s.strip() for line in lines for s in _SENTENCE.split(line) if len(s.split()) >= 3][:n or OPENING_SENTENCES]
 
 
 def words_of(text: str):
@@ -175,9 +205,24 @@ class Lexicon:
     seen: dict[str, int] = field(default_factory=dict)  # stem -> stories with it in the text
     slugged: dict[str, int] = field(default_factory=dict)  # stem -> of those, stories whose slug had it
     spelling: dict[str, str] = field(default_factory=dict)  # stem -> the spelling reporters use
+    assoc: dict[str, tuple[str, int]] = field(default_factory=dict)  # stem -> (the word reporters slug it as, stories)
+    ranker: dict[str, float] = field(default_factory=dict)  # feature weights learned by learn_ranker(); empty = hand rule
+    reporters: dict[str, "Lexicon"] = field(default_factory=dict)  # reporter key -> that reporter's own word habits
+    recent: "Lexicon | None" = None  # the same learned from the latest stories only: the words in the news this week
 
     def score(self, s: str) -> float:
         return (self.slugged.get(s, 0) + PRIOR * WEIGHT) / (self.seen.get(s, 0) + WEIGHT)
+
+    def best(self, s: str) -> tuple[float, str | None]:
+        """(score, word to write) for a text word: its own score, or the word reporters slug the story as when that
+        is surer (हादसा -> ACCIDENT, आग -> FIRE: words reporters write in English or their own way)."""
+        own = self.score(s)
+        hit = self.assoc.get(s)
+        if hit:
+            alt = (hit[1] + PRIOR * WEIGHT) / (self.seen.get(s, 0) + WEIGHT)
+            if alt > own:
+                return alt, hit[0]
+        return own, None
 
     def never(self, s: str) -> bool:
         seen = self.seen.get(s, 0)
@@ -187,13 +232,20 @@ class Lexicon:
         words = {s: [self.seen[s], self.slugged.get(s, 0), self.spelling.get(s, "")]
                  for s in sorted(self.seen) if self.seen[s] >= 2 or self.slugged.get(s)}
         return {"learned_from": learned_from, "learned_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "words": words}
+                "words": words, "assoc": {s: [w, n] for s, (w, n) in sorted(self.assoc.items())},
+                "ranker": self.ranker,
+                "reporters": {k: v.to_json(0) for k, v in sorted(self.reporters.items())},
+                "recent": self.recent.to_json(0) if self.recent is not None else None}
 
     @classmethod
     def from_json(cls, data: dict) -> "Lexicon":
         words = data.get("words") or {}
+        assoc = {s: (v[0], int(v[1])) for s, v in (data.get("assoc") or {}).items()}
         return cls({s: int(v[0]) for s, v in words.items()}, {s: int(v[1]) for s, v in words.items() if v[1]},
-                   {s: v[2] for s, v in words.items() if v[2]})
+                   {s: v[2] for s, v in words.items() if v[2]}, assoc,
+                   {k: float(v) for k, v in (data.get("ranker") or {}).items()},
+                   {k: cls.from_json(v) for k, v in (data.get("reporters") or {}).items()},
+                   cls.from_json(data["recent"]) if data.get("recent") else None)
 
 
 def word_list_path() -> Path:
@@ -221,6 +273,136 @@ def _load(path: str, stamp: int | None) -> Lexicon:
         return Lexicon.from_json(json.loads(Path(path).read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError):
         return Lexicon()
+
+
+# ---------------------------------------------------------------- the ranker
+FEATURES = ("bias", "rate", "seen", "first", "second", "pos", "count", "acronym", "latin", "length", "known", "alias",
+            "unknown", "before_particle", "after_particle", "short_sentence", "early", "unknown_early", "late",
+            "slugged", "after_title", "after_title_unknown", "mine_rate", "mine_seen", "mine_slugged", "mine_none", "week_rate", "week_slugged", "week_none", "third", "later", "sentence_no", "never")
+_TITLES = frozenset({"SHRI", "SHRIMATI", "DOKTAR", "DR", "MANTRI", "VIDHAYAK", "SANSAD", "SANSADH", "COLLECTOR", "KALEKTAR",
+                     "PRADHAN", "PRAMUKH", "ADHYAKSH", "SARPANCH", "NETA", "MUKHYAMANTRI", "PARSHAD", "MAHAPAUR", "SABHAPATI",
+                     "MAHARAJ", "BABA", "SANT", "CHACHA", "THANEDAR", "SHAHID", "SWAMI"})
+# Hindi particles: the word in front of one is a noun phrase's head (बायपास पर, हादसे में), the word after one starts a new phrase
+_PARTICLES = frozenset({"NE", "KA", "KI", "KE", "ME", "MEN", "PAR", "SE", "KO", "TAK", "KE LIYE", "MEIN"})
+
+
+def _mine(mine: "Lexicon | None", s: str, base: float) -> list[float]:
+    """The reporter's own habit with this word: their rate (leaning on everyone's), how often they had it in a story and
+    slugged it; [0, 0, 0, 1] when there is no reporter or they have not had it."""
+    seen = mine.seen.get(s, 0) if mine is not None else 0
+    if not seen:
+        return [0.0, 0.0, 0.0, 1.0]
+    sl = mine.slugged.get(s, 0)
+    return [math.log((sl + REPORTER_WEIGHT * base) / (seen + REPORTER_WEIGHT)) - math.log(base), math.log1p(seen),
+            math.log1p(sl), 0.0]
+
+
+def _features(lex: Lexicon, s: str, word: str, raw: str, si: int, wi: int, count: int, base: float,
+              alias: str | None, before: str = "", after: str = "", n_words: int = 10,
+              mine: "Lexicon | None" = None, week: "Lexicon | None" = None) -> list[float]:
+    """What says a word will be in the reporter's slug, as numbers (same order as FEATURES). before / after: the
+    neighbouring words (Latin uppercase) in the sentence."""
+    seen = lex.seen.get(s, 0)
+    return [1.0, math.log(base), math.log1p(seen), float(si == 0), float(si == 1), min(wi, 15) / 15, math.log(max(count, 1)),
+            float(bool(_ACRONYM.fullmatch(raw))), float(raw.isascii()), min(len(word), 12) / 12,
+            float(s in lex.slugged), float(alias is not None), float(seen == 0),
+            float(after in _PARTICLES), float(before in _PARTICLES), float(n_words <= 12), float(wi < 4),
+            float(seen == 0 and wi < 4), float(n_words - wi <= 3), math.log1p(lex.slugged.get(s, 0)),
+            float(before in _TITLES), float(before in _TITLES and seen == 0), *_mine(mine, s, base), *_mine(week, s, base)[:2], _mine(week, s, base)[3],
+            float(si == 2), float(si >= 3), min(si, 10) / 10, float(lex.never(s))]
+
+
+def _rank(weights: dict[str, float], f: list[float]) -> float:
+    return sum(weights.get(name, 0.0) * v for name, v in zip(FEATURES, f))
+
+
+def _labelled(stories, lex: Lexicon, skip: frozenset[str], keys=None):
+    """(features, 1 if a reporter's slug has the word else 0) for every candidate word of every story."""
+    keys = keys if keys is not None else [None] * len(stories)
+    for (text, subject, reporter_name, reporter_slug), key in zip(stories, keys):
+        mine = lex.reporters.get(key) if key else None
+        week = getattr(lex, "recent", None)
+        ref = reporter_words(subject, reporter_name)
+        if not ref:
+            continue
+        lines = clean_lines(hide_slug(text, reporter_slug))
+        sentences = opening(lines)
+        if not sentences:
+            continue
+        skip_all = skip | name_words(reporter_name)
+        counts = Counter(stem(w) for line in lines for _, w in words_of(line))
+        done = set()
+        for si, sentence in enumerate(sentences):
+            toks = list(words_of(sentence))
+            for wi, (raw, word) in enumerate(toks):
+                s = stem(word)
+                if (s in done or len(word) < 3 or word[0].isdigit() or word in _STOP or s in _STOP
+                        or word in skip_all or s in skip_all):
+                    continue
+                done.add(s)
+                base, alias = lex.best(s)
+                out = alias or lex.spelling.get(s) or word
+                yield (_features(lex, s, word, raw, si, wi, counts[s], base, alias, toks[wi - 1][1] if wi else "",
+                                 toks[wi + 1][1] if wi + 1 < len(toks) else "", len(toks), mine, week),
+                       int(any(same_word(r, out) or same_word(r, word) for r in ref)))
+
+
+def _solve(a: list[list[float]], b: list[float]) -> list[float]:
+    """Solve a x = b (Gaussian elimination, a is small and positive definite)."""
+    n = len(b)
+    m = [row[:] + [b[i]] for i, row in enumerate(a)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(m[r][c]))
+        m[c], m[p] = m[p], m[c]
+        for r in range(n):
+            if r != c and m[c][c]:
+                f = m[r][c] / m[c][c]
+                m[r] = [x - f * y for x, y in zip(m[r], m[c])]
+    return [m[i][n] / m[i][i] if m[i][i] else 0.0 for i in range(n)]
+
+
+def learn_ranker(stories, skip: frozenset[str] = frozenset(), weights=None, keys=None, folds: int = 4,
+                 rounds: int = 12, ridge: float | None = None, rank_on: int | None = None) -> dict[str, float]:
+    """Feature weights (logistic regression, Newton steps) that rank a story's words by how likely the reporter
+    slugs them. stories are oldest first. The latest rank_on stories are cut into `folds` blocks in time; each block's
+    features come from word lists learned only from the stories BEFORE it, as in real use (tomorrow's stories are
+    scored with what was learned up to today), so the weights do not trust the word lists more than they deserve."""
+    stories = list(stories)
+    ridge = RIDGE if ridge is None else ridge
+    rank_on = RANK_ON if rank_on is None else rank_on
+    weights = list(weights) if weights is not None else [1] * len(stories)
+    n = len(stories)
+    first = max(n - rank_on, n // 2)  # never fit on the oldest half: it has little before it to learn from
+    edges = [first + (n - first) * k // folds for k in range(folds + 1)]
+    rows = []
+    for k in range(folds):
+        lo, hi = edges[k], edges[k + 1]
+        if lo < 50 or hi <= lo:
+            continue
+        lex, _ = learn(stories[:lo], weights[:lo], keys[:lo] if keys else None, recent=RECENT_STORIES)
+        rows += list(_labelled(stories[lo:hi], lex, skip, keys[lo:hi] if keys else None))
+    if not rows:
+        return {}
+    d = len(FEATURES)
+    w = [0.0] * d
+    for _ in range(rounds):
+        grad = [ridge * wj for wj in w]
+        hess = [[ridge if i == j else 0.0 for j in range(d)] for i in range(d)]
+        for f, y in rows:
+            z = sum(a * b for a, b in zip(w, f))
+            p = 1 / (1 + math.exp(-max(min(z, 30), -30)))
+            wgt = p * (1 - p) + 1e-6
+            for i, fi in enumerate(f):
+                grad[i] += (p - y) * fi
+                if fi:
+                    row = hess[i]
+                    for j, fj in enumerate(f):
+                        row[j] += wgt * fi * fj
+        step = _solve(hess, grad)
+        w = [wj - sj for wj, sj in zip(w, step)]
+        if max(abs(sj) for sj in step) < 1e-4:
+            break
+    return {name: round(v, 4) for name, v in zip(FEATURES, w)}
 
 
 # ---------------------------------------------------------------- picking
@@ -252,9 +434,10 @@ class SubjectPick:
 
 def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int = 3,
          max_chars: int = SUBJECT_MAX_CHARS, received: date | None = None,
-         words: Lexicon | None = None) -> SubjectPick:
+         words: Lexicon | None = None, reporter: str | None = None) -> SubjectPick:
     """Subject words for the story text. skip: district_words() | name_words(reporter). Never raises on any text."""
     lex = words if words is not None else lexicon()
+    mine = lex.reporters.get(reporter) if reporter else None
     lines = clean_lines(text, received)
     sentences = opening(lines)
     if not sentences:
@@ -262,14 +445,28 @@ def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int
     counts = Counter(stem(w) for line in lines for _, w in words_of(line))
     found: dict[str, tuple] = {}
     for si, sentence in enumerate(sentences):
-        for wi, (raw, word) in enumerate(words_of(sentence)):
+        toks = list(words_of(sentence))
+        for wi, (raw, word) in enumerate(toks):
             s = stem(word)
             if (s in found or len(word) < 3 or word[0].isdigit() or word in _STOP or s in _STOP
-                    or word in skip or s in skip or lex.never(s)):
+                    or word in skip or s in skip or (lex.never(s) and not lex.ranker)):
                 continue
-            score = lex.score(s) * SENTENCE_WEIGHTS[si] * (1 + 0.15 * math.log(max(counts[s], 1)))
-            found[s] = (score, si, wi, lex.spelling.get(s) or word, raw, s in lex.slugged)
-    ranked = sorted(found.values(), key=lambda t: (-t[0], t[1], t[2]))
+            base, alias = lex.best(s)
+            if lex.ranker:
+                score = _rank(lex.ranker, _features(lex, s, word, raw, si, wi, counts[s], base, alias,
+                                                    toks[wi - 1][1] if wi else "", toks[wi + 1][1] if wi + 1 < len(toks) else "",
+                                                    len(toks), mine, getattr(lex, "recent", None)))
+            else:
+                if _ACRONYM.fullmatch(raw):  # GST, NHAI, PTI, OBC: reporters keep these as they are
+                    base *= ACRONYM_BONUS
+                score = base * SENTENCE_WEIGHTS[min(si, len(SENTENCE_WEIGHTS) - 1)] * (1 + 0.15 * math.log(max(counts[s], 1)))
+            found[s] = (score, si, wi, alias or lex.spelling.get(s) or word, raw, s in lex.slugged or alias is not None)
+    ranked, seen_words = [], set()
+    for t in sorted(found.values(), key=lambda t: (-t[0], t[1], t[2])):  # best first, one entry per slug word
+        key = _skeleton(t[3])  # PRADHAN and PRDHAN are one word: do not use two of the three places on it
+        if t[3] not in seen_words and key not in seen_words:
+            seen_words.update((t[3], key))
+            ranked.append(t)
     picked = []
     for score, si, wi, word, raw, known in sorted(ranked[:max_words], key=lambda t: (t[1], t[2])):  # text order
         if word in picked:
@@ -277,7 +474,7 @@ def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int
         if len("_".join(picked + [word])) > max_chars:
             break
         picked.append(word)
-    return SubjectPick(picked, [Candidate(w, raw, sc, si, k) for sc, si, wi, w, raw, k in ranked[:8]], sentences)
+    return SubjectPick(picked, [Candidate(w, raw, sc, si, k) for sc, si, wi, w, raw, k in ranked[:CANDIDATES]], sentences)
 
 
 # ---------------------------------------------------------------- learning from reporters' own slugs
@@ -320,12 +517,15 @@ def hide_slug(text: str, reporter_slug: str | None) -> str:
     return "\n".join(line for line in (text or "").splitlines() if not (key and key in line.lower()))
 
 
-def learn(stories) -> tuple[Lexicon, int]:
+def learn(stories, weights=None, keys=None, recent: int = 0) -> tuple[Lexicon, int]:
     """stories: (text, slug subject, reporter name, reporter slug). Counts, per word of the cleaned text, how often
     it is there and how often the reporter's slug has it, and the spelling reporters use (at least twice and at
     least half the time, else the transliteration stays)."""
     seen, slugged, spellings, used = Counter(), Counter(), defaultdict(Counter), 0
-    for text, subject, reporter_name, reporter_slug in stories:
+    co: dict[str, dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))  # stem -> skeleton -> spellings
+    stories = list(stories)
+    weights = list(weights) if weights is not None else [1] * len(stories)  # a recent story can count for several
+    for (text, subject, reporter_name, reporter_slug), w in zip(stories, weights):
         ref = reporter_words(subject, reporter_name)
         if not ref:
             continue
@@ -337,28 +537,66 @@ def learn(stories) -> tuple[Lexicon, int]:
                 if s in done:
                     continue
                 done.add(s)
-                seen[s] += 1
+                seen[s] += w
                 match = next((r for r in ref if same_word(r, word)), None)
                 if match:
-                    slugged[s] += 1
-                    spellings[s][match] += 1
+                    slugged[s] += w
+                    spellings[s][match] += w
+                for r in ref:
+                    if r != match and len(r) >= 3:
+                        co[s][_skeleton(r)][r] += w
     spelling = {}
     for s, counter in spellings.items():
         best, n = counter.most_common(1)[0]
         if n >= 2 and n * 2 >= slugged[s]:
             spelling[s] = best
-    return Lexicon(dict(seen), dict(slugged), spelling), used
+    assoc = {}
+    for s, by_skeleton in co.items():
+        if seen[s] < ASSOC_MIN_SEEN:
+            continue
+        key, spellings_of = max(by_skeleton.items(), key=lambda kv: sum(kv[1].values()))
+        n = sum(spellings_of.values())
+        if n >= ASSOC_MIN_STORIES and n / seen[s] >= ASSOC_MIN_RATE:
+            assoc[s] = (spellings_of.most_common(1)[0][0], n)
+    reporters = {}
+    if keys is not None:
+        groups = defaultdict(list)
+        for story, w, key in zip(stories, weights, keys):
+            if key:
+                groups[key].append((story, w))
+        reporters = {k: learn([x for x, _ in g], [w for _, w in g])[0] for k, g in groups.items()
+                     if len(g) >= REPORTER_MIN_STORIES}
+    week = learn(stories[-recent:])[0] if recent and len(stories) > recent else None
+    return Lexicon(dict(seen), dict(slugged), spelling, assoc, reporters=reporters, recent=week), used
+
+
+def habit_key(address: str | None) -> str | None:
+    """The word list's key for one reporter: a short hash of the email address (any case), so the list that is
+    kept in git and shipped in the image holds no personal email addresses. None for a blank address."""
+    key = (address or "").strip().lower()
+    return "h" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16] if "@" in key else None
+
+
+def reporter_key(lex: Lexicon, *addresses: str | None) -> str | None:
+    """The first of the reporter's email addresses (any case) the word list has habits for, else None."""
+    for address in addresses:
+        key = habit_key(address)
+        if key and key in lex.reporters:
+            return key
+    return None
 
 
 def evaluate(stories, words: Lexicon, skip: frozenset[str] = frozenset()) -> dict:
     """How often the pick shares a word with the reporter's own slug (that slug hidden from the text).
+    stories: (text, subject, reporter name, reporter slug) and optionally the reporter key as a fifth item.
     skip: district_words(), as in real use."""
     n = one = two = 0
-    for text, subject, reporter_name, reporter_slug in stories:
+    for text, subject, reporter_name, reporter_slug, *rest in stories:
         ref = reporter_words(subject, reporter_name)
         if not ref:
             continue
-        got = pick(hide_slug(text, reporter_slug), skip=skip | name_words(reporter_name), words=words).words
+        got = pick(hide_slug(text, reporter_slug), skip=skip | name_words(reporter_name), words=words,
+                   reporter=rest[0] if rest else None).words
         hits = sum(1 for r in ref if any(same_word(r, g) for g in got))
         n, one, two = n + 1, one + (hits > 0), two + (hits >= min(2, len(ref)))
     return {"stories": n, "one_word": one, "two_words": two}

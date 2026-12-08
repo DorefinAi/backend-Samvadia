@@ -306,8 +306,10 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter) -> str | None:
         text = f"{item.headline}\n{text}"
     try:  # a picker bug must not stop the upload: the old rule still builds a slug
         skip = _district_words(db) | slug_subject.name_words(reporter.name)
+        lex = slug_subject.lexicon()
+        who = slug_subject.reporter_key(lex, item.sender_contact, *reporter.email_list)  # the reporter's own habits
         words = slug_subject.pick(text, skip=skip, max_words=get_settings().slug_subject_max_words,
-                                  received=item.received_at.astimezone(IST).date()).words
+                                  received=item.received_at.astimezone(IST).date(), words=lex, reporter=who).words
     except Exception:
         log.exception("slug subject pick failed for item %s", item.id, extra={"item_id": str(item.id)})
         return None

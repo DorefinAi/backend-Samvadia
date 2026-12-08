@@ -222,6 +222,7 @@ def learn_slug_words(args) -> None:
     """Learn the slug subject word list (app/services/slug_words.json) from the stories whose reporters typed a
     slug, and print how well it does on the latest --test-days of them, which it is not learned from. Reads the
     database only; writes the word list file (unless --dry-run)."""
+    import dataclasses
     import json
     from datetime import timedelta
     from pathlib import Path
@@ -235,28 +236,49 @@ def learn_slug_words(args) -> None:
         sys.exit("--test-days must be 0 or more")
     with session_scope() as db:
         skip = slug_subject.district_words(district_service.load(db))
-        rows = db.execute(select(Item.body, Item.parsed, Item.reporter_slug, Item.received_at)
+        rows = db.execute(select(Item.body, Item.parsed, Item.reporter_slug, Item.received_at, Item.sender_contact)
                           .where(Item.reporter_slug.is_not(None), Item.source != "portal")
                           .order_by(Item.received_at)).all()
         db.rollback()
-    stories = [(body or "", (parsed or {}).get("subject") or "", (parsed or {}).get("reporter_name"), slug, at)
-               for body, parsed, slug, at in rows]
+    stories = [(body or "", (parsed or {}).get("subject") or "", (parsed or {}).get("reporter_name"), slug, at,
+                slug_subject.habit_key(who) or "")
+               for body, parsed, slug, at, who in rows]
+    if args.history:  # older mail, read from the mailbox: a JSON list of {text, subject, rname, slug, at, who}
+        from datetime import datetime, timezone
+        seen = {(s[3].lower(), s[0][:200]) for s in stories}
+        for h in json.loads(Path(args.history).read_text(encoding="utf-8")):
+            key = ((h.get("slug") or "").lower(), (h.get("text") or "")[:200])
+            if key in seen:
+                continue
+            seen.add(key)
+            at = datetime.fromisoformat(h["at"].replace("Z", "+00:00"))
+            if at.tzinfo is None:  # a date without a zone is UTC, so it sorts with the others
+                at = at.replace(tzinfo=timezone.utc)
+            stories.append((h.get("text") or "", h.get("subject") or "", h.get("rname"), h.get("slug"), at,
+                            slug_subject.habit_key(h.get("who")) or ""))
+        stories.sort(key=lambda s: s[4])
     if not stories:
         print("no stories with a typed slug: nothing learned")
         return
     last = stories[-1][4].astimezone(IST).date()
+    if args.window_days:  # mail from long ago is about other topics and other reporters: it makes the pick worse
+        stories = [s for s in stories if s[4].astimezone(IST).date() >= last - timedelta(days=args.window_days)]
     cut = last - timedelta(days=args.test_days - 1)
-    old = [s[:4] for s in stories if s[4].astimezone(IST).date() < cut]
-    new = [s[:4] for s in stories if s[4].astimezone(IST).date() >= cut]
+    old = [s for s in stories if s[4].astimezone(IST).date() < cut]
+    new = [s[:4] + (s[5] or None,) for s in stories if s[4].astimezone(IST).date() >= cut]
     if args.test_days and old and new:
-        held, _ = slug_subject.learn(old)
+        keys = [s[5] or None for s in old]
+        held, _ = slug_subject.learn([s[:4] for s in old], None, keys, recent=slug_subject.RECENT_STORIES)
+        held = dataclasses.replace(held, ranker=slug_subject.learn_ranker([s[:4] for s in old], skip, None, keys))
         empty = slug_subject.Lexicon()
         for name, words in (("word list", held), ("no word list", empty)):
             r = slug_subject.evaluate(new, words, skip)
             print(f"{name:>13}: {r['one_word']}/{r['stories']} ({r['one_word'] / max(r['stories'], 1):.0%}) share a word "
                   f"with the reporter's slug, {r['two_words']} ({r['two_words'] / max(r['stories'], 1):.0%}) two "
                   f"[learned before {cut}, tested on {cut} to {last}]")
-    words, used = slug_subject.learn([s[:4] for s in stories])
+    keys = [s[5] or None for s in stories]
+    words, used = slug_subject.learn([s[:4] for s in stories], None, keys, recent=slug_subject.RECENT_STORIES)
+    words = dataclasses.replace(words, ranker=slug_subject.learn_ranker([s[:4] for s in stories], skip, None, keys))
     data = words.to_json(used)
     print(f"learned from {used} stories: {len(data['words'])} words, {len(words.spelling)} spellings")
     if args.dry_run:
@@ -294,6 +316,8 @@ def main() -> None:
     p = sub.add_parser("learn-slug-words", help="learn the slug subject word list from reporters' own slugs")
     p.add_argument("--test-days", type=int, default=1, help="score on the latest N days, learned without them (0: skip)")
     p.add_argument("--dry-run", action="store_true", help="score and count only, write nothing")
+    p.add_argument("--history", help="JSON file of older mail read from the mailbox (text, subject, rname, slug, at, who)")
+    p.add_argument("--window-days", type=int, default=365, help="learn only from the last N days of stories (0: all)")
     p.add_argument("--out", help="write here instead of the word list the app reads (SLUG_WORDS_FILE or the shipped one)")
     p.set_defaults(fn=learn_slug_words)
     p = sub.add_parser("portal-login", help="cloud reporter portal logins, by slug code (portal_cloud/README.md)")
