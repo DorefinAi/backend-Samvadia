@@ -115,14 +115,20 @@ class Gazetteer:
         for surface, code, town in self.name_map:
             for m in re.finditer(re.escape(surface), text, flags=re.I):
                 s, e = m.start(), m.end()
-                if _boundary(text, s - 1) and _boundary(text, e) and not STREET_SUFFIX.match(text[e:e + 12]):
+                if boundary(text, s - 1) and boundary(text, e) and not STREET_SUFFIX.match(text[e:e + 12]):
                     if best is None or s < best[0]:
                         best = (s, code, town)
                     break
         return (best[1], best[2]) if best else (None, None)
 
 
-def _boundary(text: str, i: int) -> bool:
+# A character that is part of a word: a letter, digit or _ in any script, or a Devanagari letter or mark (the danda
+# and double danda are punctuation). Used as a regex lookaround by app/services/district_suggest.py.
+WORD_CHAR = r"[\wऀ-ॣ०-ॿ]"
+
+
+def boundary(text: str, i: int) -> bool:
+    """True when position i is outside text or not a word character (see WORD_CHAR)."""
     if i < 0 or i >= len(text):
         return True
     ch = text[i]

@@ -196,6 +196,14 @@ class Settings(BaseSettings):
     brain_embeddings_enabled: bool = False  # compute bge-m3 embeddings on the gpu queue (GPU machine only)
     brain_dedup_enabled: bool = False  # stage B suggestions (written and tested; not run on real stories in phase 1)
 
+    # A story's district at Approve (Part C2 + C3). Both off: the desk works exactly as before.
+    # DISTRICT_SUGGEST_ENABLED: work out a district suggestion for a story with none (app/services/district_suggest.py)
+    # and show it to the desk; it is never set by itself.
+    district_suggest_enabled: bool = False
+    # DISTRICT_AT_APPROVE: a story with no district is approved only once the desk picked one or chose "No district"
+    # (its files then go to Vartamaan_DND); otherwise approve answers 409 district_needed.
+    district_at_approve: bool = False
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

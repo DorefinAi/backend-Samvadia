@@ -94,6 +94,7 @@ def apply(db: Session, item: Item, values: dict, confirm: list[str] | None = Non
             item.district_code = code
             item.district = db.get(Location, code) if code else None
             _restart_footage(item)
+        item.district_suggestion = None  # the desk decided (a district, or none): nothing left to suggest
         touched.append("district")
     created = False
     if name:
@@ -128,7 +129,12 @@ def apply(db: Session, item: Item, values: dict, confirm: list[str] | None = Non
     if touched:
         # event_new changes only when an event was sent in this request; confirming keeps what it was
         sent_event = created or "event_id" in values
-        _mark(item, *touched, **({"event_new": created} if sent_event else {}))
+        extra = {"event_new": created} if sent_event else {}
+        if "district_code" in values:
+            # district_code null sent on purpose = the desk's "No district" (app/services/district_suggest.decided);
+            # a confirm alone never writes it
+            extra["district_none"] = item.district_code is None
+        _mark(item, *touched, **extra)
     if "event" in touched:
         db.flush()
         db.refresh(item, ["story_event"])  # the name the desk sees in the answer

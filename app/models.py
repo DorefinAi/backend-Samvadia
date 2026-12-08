@@ -186,6 +186,11 @@ class Item(Base):
         Index("ix_items_in_intake", "intake_state",
               postgresql_where=text("intake_state IN ('collecting', 'uploading')")),
         Index("ix_items_whatsapp_last", "last_message_at", postgresql_where=text("source = 'whatsapp'")),
+        # the sender's usual district (app/services/district_suggest.py, 0019): only stories that have a district
+        Index("items_reporter_district_idx", "reporter_id", "received_at",
+              postgresql_where=text("district_code IS NOT NULL")),
+        Index("items_sender_district_idx", "source", "sender_contact", "received_at",
+              postgresql_where=text("district_code IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -241,6 +246,9 @@ class Item(Base):
     parsed: Mapped[dict | None] = mapped_column(JSONB)  # {date, city_token, type, reporter_name}
     kind: Mapped[str] = mapped_column(String(16), nullable=False, server_default="story", default="story")
     district_code: Mapped[str | None] = mapped_column(ForeignKey("locations.code"))
+    # Shown to the desk, never applied by itself (0019): {code, name, name_hi, source, reason}; null once the story has
+    # a district or the desk decided it (app/services/district_suggest.py)
+    district_suggestion: Mapped[dict | None] = mapped_column(JSONB)
     # The reporter's own footage on the newsroom FTP (app/services/footage.py)
     footage_status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="not_checked",
                                                 default="not_checked")

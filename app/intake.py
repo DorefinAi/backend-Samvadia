@@ -23,7 +23,7 @@ from app.events import emit, item_changed
 from app.jobs import RetryLater, enqueue
 from app.models import Audit, FetchRun, Item, Location, Media, Message, Reporter, ReporterEmail
 from app.services import districts as district_service
-from app.services import duplicates, footage
+from app.services import district_suggest, duplicates, footage
 from app.services import slug_subject
 from app.services.filenames import kind_of
 from app.services.reporter_slug import folder_slug, parse
@@ -197,7 +197,8 @@ def safe_annotate(db: Session, item: Item, **kwargs) -> bool:
 def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, sender_address: str | None = None,
              sender_name: str | None = None, created: bool = True,
              districts: list[district_service.District] | None = None) -> None:
-    """Fill reporter_slug, slug_key, parsed, district and kind from one message, then start the footage search.
+    """Fill reporter_slug, slug_key, parsed, district (or the district suggestion) and kind from one message, then
+    start the footage search.
     The slug fields are set by the first message that carries a slug (WhatsApp: the slug may come after the photo)."""
     districts = districts if districts is not None else district_service.load(db)
     line = first_line(text or "")
@@ -212,6 +213,7 @@ def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, 
                 item.story_type = parsed.type
     if found_slug or item.district_code is None:
         assign_district(db, item, districts)
+    district_suggest.refresh(db, item, districts)  # only a story with no district gets one (switch on)
     if created or found_slug:
         item.kind = classify(source=item.source, subject=subject, first_line=line, sender_address=sender_address,
                              sender_name=sender_name, known_reporter=item.reporter_id is not None,
@@ -221,8 +223,9 @@ def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, 
 
 def assign_district(db: Session, item: Item, districts: list[district_service.District] | None = None) -> None:
     """The slug's city token first, then the reporter's district, then the reporter's (or the item's) city. A district
-    the desk set or confirmed (brain tag source "human") is never overwritten."""
-    if (item.tag_sources or {}).get("district") == "human":
+    the desk decided (set, confirmed, or a deliberate "No district") is never overwritten; a "tags are right" tick on
+    a story with no district is no decision, so the rules may still set one (the tag is then the rules' again)."""
+    if district_suggest.decided(item):
         return
     districts = districts if districts is not None else district_service.load(db)
     codes = {d.code for d in districts}
@@ -236,6 +239,8 @@ def assign_district(db: Session, item: Item, districts: list[district_service.Di
     if code and code != item.district_code:
         item.district_code = code
         item.district = db.get(Location, code)
+        if (item.tag_sources or {}).get("district") == "human":  # only confirmed while empty: not the desk's pick
+            item.tag_sources = {k: v for k, v in item.tag_sources.items() if k not in ("district", "district_none")}
 
 
 def reporter_linked(db: Session, item: Item) -> None:
@@ -244,6 +249,7 @@ def reporter_linked(db: Session, item: Item) -> None:
     if item.reporter_id and item.kind == "not_a_story":
         item.kind = "story"
     assign_district(db, item)
+    district_suggest.refresh(db, item)
     footage.start(item)
 
 

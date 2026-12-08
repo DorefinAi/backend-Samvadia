@@ -24,6 +24,7 @@ from app.models import (
 )
 from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
 from app.serialize import district_out, item_out, reporter_out, story_out
+from app.services import district_suggest
 from app.services import districts as district_service
 from app.services import duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
@@ -337,6 +338,15 @@ class RejectIn(DecisionIn):
 class ApproveIn(DecisionIn):
     approve_reason: str | None = None  # an approve_reasons code
     importance: int | None = Field(default=None, ge=1, le=5)
+    # The story's district, picked at Approve (DISTRICT_AT_APPROVE). district_code is applied whenever sent, with
+    # the switch on or off; no_district (the files go to Vartamaan_DND) counts only with the switch on (ignored when
+    # off), and is a 422 for a story that already has a district.
+    district_code: str | None = Field(default=None, max_length=8)
+    no_district: bool = False
+
+
+class DistrictIn(BaseModel):
+    code: str | None = Field(max_length=8)  # required; null = "No district" (Vartamaan_DND)
 
 
 class DuplicateIn(DecisionIn):
@@ -432,7 +442,34 @@ def meta(caller: Caller = Depends(require("desk.view", ("page.inbox",))), db: Se
     return {"actions": [a for a in rows(DecisionAction, "target") if a["code"] in on], "reject_reasons": rows(RejectReason, "owner"),
             "approve_reasons": rows(ApproveReason), "review_states": list(REVIEW_STATES),
             "story_types": list(STORY_TYPES), "categories": list(CATEGORIES), "priorities": list(PRIORITIES),
-            "max_seconds_on_item": MAX_SECONDS_ON_ITEM, "brain": _brain_meta()}
+            "max_seconds_on_item": MAX_SECONDS_ON_ITEM, "brain": _brain_meta(),
+            "district": {"suggest": get_settings().district_suggest_enabled,
+                         "at_approve": get_settings().district_at_approve}}
+
+
+DISTRICT_NEEDED = "Pick the story's district, or choose No district (Vartamaan_DND)."
+
+
+def _district_code(db: Session, value: str | None) -> str | None:
+    """A district code the desk sent: upper case, 422 unless an active location. Blank = none."""
+    code = (value or "").strip().upper() or None
+    if code and not db.scalar(select(Location.code).where(Location.code == code, Location.active)):
+        raise HTTPException(422, f"Unknown district {code}.")
+    return code
+
+
+def _decide_district(db: Session, caller: Caller, item: Item, code: str | None) -> None:
+    """The desk's district decision: code = that district, None = "No district" (the files go to Vartamaan_DND).
+    Either way the district tag becomes human (assign_district never overwrites it) and the suggestion is cleared.
+    The slug is not touched (it is frozen once a story exists). Audited as item.district. The same decision made
+    again changes nothing (no version bump, no audit row)."""
+    if code == item.district_code and district_suggest.decided(item):
+        return
+    before = _edit_snapshot(item)
+    brain_tags.apply(db, item, {"district_code": code})
+    item.version += 1
+    db.add(Audit(actor_id=caller.user.id, action="item.district", target_type="item", target_id=str(item.id),
+                 before=before, after=_edit_snapshot(item)))
 
 
 def _brain_meta() -> dict | None:
@@ -456,13 +493,27 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
     _switched_on("approve")
     body = body or ApproveIn()
     _known(db, ApproveReason, body.approve_reason, "approve_reason")
+    district_code = _district_code(db, body.district_code)
+    if district_code and body.no_district:
+        raise HTTPException(422, "Send district_code or no_district, not both.")
     item = _item(db, item_id, lock=True)
     _from(item, UNDECIDED, "approved")
     if not item.slug:
         raise HTTPException(409, item.intake_note or "The story has no slug yet.")
     if not item.body.strip():
         raise HTTPException(409, "The story has no text.")
-    snapshot = _snapshot(item)
+    if get_settings().district_at_approve and body.no_district and item.district_code is not None:
+        raise HTTPException(422, f"This story's district is {item.district_code}: no_district is only for a story "
+                                 "with no district. Send district_code to change it.")
+    at_approve = get_settings().district_at_approve and item.district_code is None
+    if at_approve and not district_code and not body.no_district and not district_suggest.decided(item):
+        raise HTTPException(409, {"code": "district_needed", "message": DISTRICT_NEEDED,
+                                  "suggestion": district_suggest.shown(item)})
+    snapshot = _snapshot(item)  # as the desk saw it: the district picked now is part of the label, not its input
+    if district_code:
+        _decide_district(db, caller, item, district_code)
+    elif at_approve and body.no_district and not district_suggest.decided(item):
+        _decide_district(db, caller, item, None)
     item.review_state, item.reject_reason, item.reject_note, item.duplicate_of = "approved", None, None, None
     story = create_story(db, item, caller.user, "original")
     # FTP_UPLOAD_ON=approve: the files go now, and the story follows once they land. A story whose earlier upload failed
@@ -471,6 +522,20 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
         start_upload(db, item)
     return _decide(db, caller, item, "approve", snapshot, body, approve_reason=body.approve_reason,
                    importance=body.importance, story=story)
+
+
+@router.post("/items/{item_id}/district")
+def set_district(item_id: uuid.UUID, body: DistrictIn, caller: Caller = Depends(require("desk.review")),
+                 db: Session = Depends(get_db)):
+    """The desk decides an undecided story's district: {"code": "BUN"}, or {"code": null} for "No district" (its
+    files go to Vartamaan_DND at Approve). 422 on an unknown or inactive code, 409 once the story is decided."""
+    code = _district_code(db, body.code)
+    item = _item(db, item_id, lock=True)
+    _from(item, UNDECIDED, "given a district")
+    _decide_district(db, caller, item, code)
+    item_changed(db, item)
+    db.commit()
+    return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
 
 
 @router.post("/items/{item_id}/reject")

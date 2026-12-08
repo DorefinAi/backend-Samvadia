@@ -112,6 +112,9 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
         out["reviewed_by"] = item.reviewer.name if item.reviewer else None
         out["reviewed_at"] = item.reviewed_at.isoformat() if item.reviewed_at else None
         out["brain_tags"] = brain_tags_out(item)
+        from app.services import district_suggest  # here, like brain_tags_out: no brain import at load
+        out["district_suggestion"] = district_suggest.shown(item)  # null unless DISTRICT_SUGGEST_ENABLED
+        out["district_decided"] = district_suggest.decided(item)  # the desk picked a district, or "No district"
         if full:
             out["desk_events"] = [decision_out(d) for d in item.decisions]
     return out
