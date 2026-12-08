@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
@@ -20,7 +21,7 @@ from app.brain import config as brain_config
 from app.brain import tags as brain_tags
 from app.models import (
     CATEGORIES, FOOTAGE_STATES, ITEM_KINDS, PRIORITIES, REVIEW_STATES, STORY_TYPES, ApproveReason, Audit, Decision,
-    DecisionAction, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, Story,
+    DecisionAction, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, ReporterPhone, Story,
 )
 from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
 from app.serialize import district_out, item_out, reporter_out, story_out
@@ -29,7 +30,7 @@ from app.services import districts as district_service
 from app.services import duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services.slug import SlugError, slug_error
-from app.services.whatsapp import digits
+from app.services.whatsapp import digits, phone_with_country
 from app.stories import collected_at_subquery, create_story, latest_story
 
 log = logging.getLogger("desk")
@@ -709,6 +710,7 @@ class ReporterIn(BaseModel):
     district_code: str | None = Field(default=None, max_length=8)
     district: str | None = Field(default=None, max_length=120)
     phone: str | None = Field(default=None, max_length=40)
+    phones: list[str] | None = Field(default=None, max_length=20)
     email: str | None = Field(default=None, max_length=200)
     emails: list[str] | None = Field(default=None, max_length=20)
     active: bool = True
@@ -722,6 +724,7 @@ class ReporterPatch(BaseModel):
     district_code: str | None = Field(default=None, max_length=8)
     district: str | None = Field(default=None, max_length=120)
     phone: str | None = Field(default=None, max_length=40)
+    phones: list[str] | None = Field(default=None, max_length=20)
     email: str | None = Field(default=None, max_length=200)
     emails: list[str] | None = Field(default=None, max_length=20)
     active: bool | None = None
@@ -740,7 +743,9 @@ def list_reporters(q: str | None = None, all: bool = Query(False, description="i
     if q:
         like = f"%{q}%"
         listed = select(ReporterEmail.reporter_id).where(ReporterEmail.email.ilike(like))
+        listed_phones = select(ReporterPhone.reporter_id).where(ReporterPhone.phone.ilike(f"%{digits(q) or q}%"))
         stmt = stmt.where(or_(Reporter.name.ilike(like), Reporter.phone.ilike(f"%{digits(q) or q}%"),
+                              Reporter.id.in_(listed_phones),
                               Reporter.email.ilike(like), Reporter.id.in_(listed), Reporter.district.ilike(like),
                               Reporter.slug_code.ilike(like), Reporter.district_code.ilike(like)))
     return {"reporters": [reporter_out(r) for r in db.scalars(stmt.order_by(Reporter.name).limit(limit))]}
@@ -782,6 +787,41 @@ def _set_emails(db: Session, reporter: Reporter, emails: list[str]) -> None:
     db.flush()
 
 
+def _clean_phones(values: list[str]) -> list[str]:
+    """Digits with the country code (phone_with_country): a 10-digit Indian mobile gets 91 in front; a number typed
+    with a leading + is kept as it is."""
+    out: list[str] = []
+    for raw in values:
+        if not digits(raw):
+            continue
+        number = phone_with_country(raw)
+        if not number:
+            raise HTTPException(422, f"Not a phone number: {raw}")
+        if number not in out:
+            out.append(number)
+    return out
+
+
+def _set_phones(db: Session, reporter: Reporter, phones: list[str]) -> None:
+    """Replace the reporter's numbers; 409 when another reporter already has one of them."""
+    if phones:
+        taken = db.scalars(select(Reporter.name).where(Reporter.id != reporter.id, or_(
+            Reporter.phone.in_(phones),
+            Reporter.id.in_(select(ReporterPhone.reporter_id).where(ReporterPhone.phone.in_(phones)))))).all()
+        if taken:
+            raise HTTPException(409, f"Another reporter ({taken[0]}) has that phone number.")
+    keep = {p.phone: p for p in reporter.phones}
+    reporter.phones[:] = [keep.get(number) or ReporterPhone(phone=number) for number in phones]
+    for position, row in enumerate(reporter.phones):
+        row.position = position
+    reporter.phone = phones[0] if phones else None
+    try:
+        db.flush()
+    except IntegrityError:  # another edit took a number between the check above and now
+        db.rollback()
+        raise HTTPException(409, "Another reporter has one of those phone numbers.")
+
+
 def _apply_reporter(db: Session, reporter: Reporter, values: dict) -> None:
     """values: the fields that were sent (ReporterIn / ReporterPatch .model_dump(exclude_unset=True))."""
     if "name" in values and values["name"] is not None:
@@ -799,11 +839,12 @@ def _apply_reporter(db: Session, reporter: Reporter, values: dict) -> None:
         reporter.city_code = reporter.district_code  # the slug's city defaults to the district
     if "district" in values:
         reporter.district = (values["district"] or "").strip() or None
-    if "phone" in values:
-        phone = digits(values["phone"]) or None
-        if phone and db.scalar(select(Reporter.id).where(Reporter.phone == phone, Reporter.id != reporter.id)):
-            raise HTTPException(409, "Another reporter has that phone number.")
-        reporter.phone = phone
+    if values.get("phones") is not None:
+        _set_phones(db, reporter, _clean_phones(values["phones"]))
+    elif "phone" in values:
+        # an older client sends one number: it replaces the first, the others stay (null drops only the first)
+        first = _clean_phones([values["phone"]]) if values["phone"] else []
+        _set_phones(db, reporter, first + [p for p in reporter.phone_list[1:] if p not in first])
     if values.get("emails") is not None:
         _set_emails(db, reporter, _clean_emails(values["emails"]))
     elif values.get("email"):

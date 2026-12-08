@@ -2,6 +2,7 @@
 
     python -m app.cli create-user --username vansh --name "Vansh Arora" --role super_admin
     python -m app.cli import-reporters reporters.csv [--dry-run]
+    python -m app.cli import-known-numbers numbers.csv [--dry-run]   # name, phone, kind, note: desk, offices, officials
     python -m app.cli reporter-login --phone 919876543210 --username sunita
     python -m app.cli backfill-items [--dry-run]     # reporter slug, district, kind for items from before build 1
 
@@ -9,8 +10,10 @@ The password is asked for on the terminal (or read from VAI_PASSWORD).
 reporters.csv columns (header row, any order; only name and slug_code are required):
     name, slug_code, district_code, city_code, district, phone, emails, active
 emails: one or more addresses separated by ; or spaces (the old single `email` column also works).
+phone (or phones): one or more numbers separated by ; or , (spaces inside a number are fine). 10-digit Indian mobiles get 91 in front. A row
+never takes a number that belongs to another reporter (that row is skipped and printed).
 city_code defaults to district_code. A row matches an existing reporter by phone, else by any of its emails,
-and updates it; emails are added to the ones the reporter already has. active: yes/no/true/false (default yes).
+and updates it, unless the names share no word (then the row is skipped); emails are added to the ones the reporter already has. active: yes/no/true/false (default yes).
 """
 import argparse
 import csv
@@ -23,9 +26,9 @@ from sqlalchemy import select
 
 from app.config import get_settings
 from app.db import session_scope
-from app.models import ROLES, Location, Reporter, ReporterEmail, User
+from app.models import ROLES, KnownNumber, Location, Reporter, ReporterEmail, ReporterPhone, User
 from app.security import hash_password
-from app.services.whatsapp import digits
+from app.services.whatsapp import digits, phone_with_country
 
 
 def _password() -> str:
@@ -58,6 +61,35 @@ def _row_emails(row: dict) -> list[str]:
     return out
 
 
+def _row_phones(row: dict) -> tuple[list[str], list[str]]:
+    """(the good numbers, the values that are not phone numbers) of one CSV row."""
+    out: list[str] = []
+    bad: list[str] = []
+    for raw in re.split(r"[;,/|\n]+", ";".join(row.get(k) or "" for k in ("phones", "phone"))):
+        if not digits(raw):
+            continue
+        number = phone_with_country(raw)
+        if not number:
+            bad.append(raw.strip())
+        elif number not in out:
+            out.append(number)
+    return out, bad
+
+
+_phone91 = phone_with_country
+
+
+def _same_person(a: str, b: str) -> bool:
+    """The two names share at least one word (so a row can fix spelling, but never turn one person into another)."""
+    words = lambda x: {w for w in re.sub(r"[^\w\s]", " ", x.lower()).split() if len(w) > 1}
+    return bool(words(a) & words(b))
+
+
+def _phone_owner(db, number: str):
+    listed = select(ReporterPhone.reporter_id).where(ReporterPhone.phone == number)
+    return db.scalar(select(Reporter).where((Reporter.phone == number) | Reporter.id.in_(listed)).limit(1))
+
+
 def _owner(db, email: str):
     listed = select(ReporterEmail.reporter_id).where(ReporterEmail.email == email)
     return db.scalar(select(Reporter).where((Reporter.email == email) | Reporter.id.in_(listed)).limit(1))
@@ -80,12 +112,22 @@ def import_reporters(args) -> None:
                 print(f"line {n}: unknown district_code {district_code}, left empty")
                 district_code = None
             city_code = row.get("city_code", "").upper() or district_code
-            phone = digits(row.get("phone")) or None
+            phones, bad_phones = _row_phones(row)
+            for bad in bad_phones:
+                print(f"line {n}: {bad!r} is not a phone number, left out")
             emails = _row_emails(row)
-            existing = db.scalar(select(Reporter).where(Reporter.phone == phone)) if phone else None
+            existing = None
+            for number in phones:
+                existing = existing or _phone_owner(db, number)
             for email in emails:
                 existing = existing or _owner(db, email)
+            if existing is not None and not (_same_person(existing.name, name) or any(
+                    e in existing.email_list for e in emails)):
+                print(f"line {n}: skipped, {name} is not {existing.name} (same phone, different name)")
+                skipped += 1
+                continue
             owners = {o.id for o in (_owner(db, e) for e in emails) if o is not None}
+            owners |= {o.id for o in (_phone_owner(db, n) for n in phones) if o is not None}
             if existing is not None:
                 owners.discard(existing.id)
             if owners:
@@ -98,9 +140,18 @@ def import_reporters(args) -> None:
             reporter.district_code = district_code or reporter.district_code
             reporter.city_code = city_code or reporter.city_code
             reporter.district = row.get("district") or reporter.district
-            reporter.phone = phone or reporter.phone
             if existing is None:
                 db.add(reporter)
+            have_phones = {p.phone for p in reporter.phones}
+            if reporter.phone and reporter.phone not in have_phones:  # saved before reporter_phones: keep it first
+                reporter.phones.insert(0, ReporterPhone(phone=reporter.phone))
+                have_phones.add(reporter.phone)
+            for number in phones:
+                if number not in have_phones:
+                    reporter.phones.append(ReporterPhone(phone=number))
+            for position, row_phone in enumerate(reporter.phones):
+                row_phone.position = position
+            reporter.phone = reporter.phone or (phones[0] if phones else None)
             all_emails = reporter.email_list + [e for e in emails if e not in reporter.email_list]
             have = {e.email for e in reporter.emails}
             for e in all_emails:
@@ -120,9 +171,40 @@ def import_reporters(args) -> None:
           + (" Dry run: nothing saved." if args.dry_run else ""))
 
 
+def import_known_numbers(args) -> None:
+    """Names for numbers that are not reporters. CSV columns: phone, name, kind (desk/office/official/source/other),
+    note. A number that already belongs to a reporter is skipped and printed."""
+    added = updated = skipped = 0
+    with session_scope() as db, open(args.csv, encoding="utf-8-sig", newline="") as f:
+        for n, row in enumerate(csv.DictReader(f), start=2):
+            row = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+            number, name = _phone91(row.get("phone", "")), row.get("name", "")
+            if not number or not name:
+                print(f"line {n}: skipped, needs a valid phone and a name")
+                skipped += 1
+                continue
+            if _phone_owner(db, number) is not None:
+                print(f"line {n}: skipped, {number} belongs to a reporter")
+                skipped += 1
+                continue
+            kind = row.get("kind", "").lower()[:16] or "other"
+            existing = db.scalar(select(KnownNumber).where(KnownNumber.phone == number))
+            if existing is None:
+                db.add(KnownNumber(phone=number, name=name, kind=kind, note=row.get("note") or None))
+                added += 1
+            else:
+                existing.name, existing.kind = name, kind
+                existing.note = row.get("note") or existing.note
+                updated += 1
+        if args.dry_run:
+            db.rollback()
+    print(f"Known numbers added: {added}, updated: {updated}, skipped: {skipped}."
+          + (" Dry run: nothing saved." if args.dry_run else ""))
+
+
 def reporter_login(args) -> None:
     with session_scope() as db:
-        reporter = db.scalar(select(Reporter).where(Reporter.phone == digits(args.phone)))
+        reporter = _phone_owner(db, phone_with_country(args.phone) or digits(args.phone))
         if reporter is None:
             sys.exit("No reporter with that phone. Import the reporter list first.")
         if reporter.user_id:
@@ -310,6 +392,10 @@ def main() -> None:
     p.add_argument("csv")
     p.add_argument("--dry-run", action="store_true", help="show what would change, save nothing")
     p.set_defaults(fn=import_reporters)
+    p = sub.add_parser("import-known-numbers", help="names for desk/office/official numbers that are not reporters")
+    p.add_argument("csv")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=import_known_numbers)
     p = sub.add_parser("backfill-items", help="reporter slug, district, kind for items from before build 1")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=backfill_items)

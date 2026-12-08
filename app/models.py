@@ -125,6 +125,8 @@ class Reporter(Base):
 
     emails: Mapped[list["ReporterEmail"]] = relationship(
         lazy="selectin", order_by="ReporterEmail.position", cascade="all, delete-orphan")
+    phones: Mapped[list["ReporterPhone"]] = relationship(
+        lazy="selectin", order_by="ReporterPhone.position", cascade="all, delete-orphan")
 
     @property
     def email_list(self) -> list[str]:
@@ -132,6 +134,14 @@ class Reporter(Base):
         out = [e.email for e in self.emails]
         if self.email and self.email not in out:
             out.insert(0, self.email)
+        return out
+
+    @property
+    def phone_list(self) -> list[str]:
+        """Every number (digits, country code), the first one first (a reporter created the old way may only have `phone`)."""
+        out = [p.phone for p in self.phones]
+        if self.phone and self.phone not in out:
+            out.insert(0, self.phone)
         return out
 
 
@@ -144,6 +154,31 @@ class ReporterEmail(Base):
                                                    index=True)
     email: Mapped[str] = mapped_column(Text, nullable=False, unique=True)  # stored lowercase
     position: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    created_at: Mapped[datetime] = _created()
+
+
+class ReporterPhone(Base):
+    """A reporter can message from several numbers; a WhatsApp message from any of them is that reporter's."""
+    __tablename__ = "reporter_phones"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    reporter_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("reporters.id", ondelete="CASCADE"), nullable=False,
+                                                   index=True)
+    phone: Mapped[str] = mapped_column(String(20), nullable=False, unique=True)  # digits only, with country code
+    position: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    created_at: Mapped[datetime] = _created()
+
+
+class KnownNumber(Base):
+    """A number the desk knows that is not a reporter (desk staff, offices, officials, sources): the name shows
+    instead of "Unknown sender", and nobody has to add them as reporters."""
+    __tablename__ = "known_numbers"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    phone: Mapped[str] = mapped_column(String(20), nullable=False, unique=True)  # digits only, with country code
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, server_default="other", default="other")
+    note: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _created()
 
 

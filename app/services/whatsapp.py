@@ -24,6 +24,20 @@ def digits(phone: str | None) -> str:
     return "".join(c for c in (phone or "") if c.isdigit())
 
 
+def phone_with_country(raw: str | None) -> str:
+    """A saved number: digits with the country code, or "" when it is not a phone number. A number typed with a
+    leading + is taken as it is (any country); without one, an Indian mobile: 10 digits get 91 in front and a leading
+    0 is dropped."""
+    text = (raw or "").strip()
+    number = digits(text)
+    if not text.startswith("+"):
+        if len(number) == 11 and number.startswith("0"):
+            number = number[1:]
+        if len(number) == 10:
+            number = "91" + number
+    return number if 11 <= len(number) <= 15 else ""
+
+
 @dataclass
 class IncomingMessage:
     id: str

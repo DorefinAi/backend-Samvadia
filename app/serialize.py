@@ -20,6 +20,7 @@ def reporter_out(r: Reporter | None) -> dict | None:
     emails = r.email_list
     return {"id": str(r.id), "name": r.name, "name_hi": r.name_hi, "slug_code": r.slug_code, "city_code": r.city_code,
             "district": r.district, "district_code": r.district_code, "phone": r.phone,
+            "phones": r.phone_list,
             "email": emails[0] if emails else None, "emails": emails, "active": r.active,
             "has_login": r.user_id is not None}
 

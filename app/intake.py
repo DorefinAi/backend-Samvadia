@@ -21,7 +21,9 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.events import emit, item_changed
 from app.jobs import RetryLater, enqueue
-from app.models import Audit, FetchRun, Item, Location, Media, Message, Reporter, ReporterEmail
+from app.models import (
+    Audit, FetchRun, Item, KnownNumber, Location, Media, Message, Reporter, ReporterEmail, ReporterPhone,
+)
 from app.services import districts as district_service
 from app.services import district_suggest, duplicates, footage
 from app.services import slug_subject
@@ -43,7 +45,10 @@ OPEN_REVIEW_STATES = ("pending", "held", "sent_back")
 
 def find_reporter(db: Session, *, phone: str | None = None, email: str | None = None) -> Reporter | None:
     if phone:
-        return db.scalar(select(Reporter).where(Reporter.phone == digits(phone), Reporter.active))
+        number = digits(phone)
+        listed = select(ReporterPhone.reporter_id).where(ReporterPhone.phone == number)
+        return db.scalar(select(Reporter).where(Reporter.active, or_(Reporter.phone == number, Reporter.id.in_(listed)))
+                         .order_by(Reporter.created_at).limit(1))
     if email:
         address = email.strip().lower()
         if not address:
@@ -59,9 +64,17 @@ def first_line(text: str) -> str:
     return line[:HEADLINE_MAX]
 
 
+def known_name(db: Session, phone: str | None) -> str | None:
+    """The name saved for a number that is not a reporter (desk, office, official), else None."""
+    number = digits(phone)
+    return db.scalar(select(KnownNumber.name).where(KnownNumber.phone == number)) if number else None
+
+
 def new_item(db: Session, *, source: str, reporter: Reporter | None, sender_name: str | None,
              sender_contact: str | None, conversation_key: str | None, received_at: datetime,
              headline: str = "", body: str = "") -> Item:
+    if reporter is None and source == "whatsapp":
+        sender_name = known_name(db, sender_contact) or sender_name
     item = Item(
         id=uuid.uuid4(), org_id=get_settings().org_id, source=source, reporter_id=reporter.id if reporter else None,
         sender_name=sender_name or (reporter.name if reporter else None), sender_contact=sender_contact,
