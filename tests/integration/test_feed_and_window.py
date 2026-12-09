@@ -1,5 +1,5 @@
 """The Octopus feed on the Vartamaan AI address (FEED_LINK_BASE, FEED_TITLE, FEED_SINCE for a move to a new address),
-and the WhatsApp story window (4 minutes of quiet closes a story; owner, 2 Dec 2026). Real migrations and Postgres."""
+and the WhatsApp story window (5 minutes from the story's first message; desk module B, 8 Dec 2026). Real migrations and Postgres."""
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -70,19 +70,103 @@ def _wa(text, at, wa_id="919800000001", n=[0]):
         return item.id, created
 
 
-def test_four_minutes_of_quiet_closes_a_whatsapp_story():
+def test_a_whatsapp_story_takes_five_minutes_from_its_first_message():
+    """Desk module B (8 Dec 2026): a fixed window of WHATSAPP_MERGE_SECONDS (300) from the story's FIRST message;
+    messages in a row never stretch it (it used to be 4 minutes of quiet since the last one)."""
     from app.config import get_settings
-    assert get_settings().whatsapp_merge_seconds == 240
+    assert get_settings().whatsapp_merge_seconds == 300
 
-    start = NOW - timedelta(minutes=30)
+    start = (NOW - timedelta(hours=2)).replace(minute=1, second=0, microsecond=0)  # hh:01:00
     first, created = _wa("बस हादसा", start)
     assert created
-    assert _wa("photo caption", start + timedelta(minutes=3)) == (first, False)  # within 4 min of the last one
-    assert _wa("more", start + timedelta(minutes=6, seconds=30)) == (first, False)  # 3.5 min after the last one
-    later, created = _wa("दूसरी खबर", start + timedelta(minutes=11))  # 4.5 min of quiet: a new story
+    # a chain, each message within a minute of the last: all inside 5 minutes of the first, all one story
+    for minute in (1, 2, 3, 4):
+        assert _wa(f"more {minute}", start + timedelta(minutes=minute)) == (first, False)
+    assert _wa("hh:05:59", start + timedelta(minutes=4, seconds=59)) == (first, False)
+    assert _wa("hh:06:00 exactly", start + timedelta(minutes=5)) == (first, False)  # the window's last second
+    later, created = _wa("hh:06:01", start + timedelta(minutes=5, seconds=1))  # the chain did not slide the window
     assert created and later != first
-    other, created = _wa("another number", start + timedelta(minutes=11), wa_id="919800000002")
+    assert _wa("hh:08", start + timedelta(minutes=7)) == (later, False)  # the new story's own 5 minutes
+    other, created = _wa("another number", start + timedelta(minutes=2), wa_id="919800000002")
     assert created and other not in (first, later)  # one chat per number
+
+
+def test_a_message_sent_before_the_open_story_but_delivered_second_joins_it():
+    """Review P2: WhatsApp delivers out of order; a message stamped before the story's first one still joins while
+    the story is open (within one window of it), and becomes its first message."""
+    from app.db import session_scope
+    from app.models import Item
+
+    start = NOW - timedelta(hours=3)
+    first, _ = _wa("first", start, wa_id="919800000003")
+    late, created = _wa("delivered late, sent before", start - timedelta(seconds=30), wa_id="919800000003")
+    assert not created and late == first
+    with session_scope() as db:
+        item = db.get(Item, first)
+        assert item.received_at == start - timedelta(seconds=30)  # the story starts at its earliest message
+        assert item.last_message_at == start
+        assert "delivered late, sent before" in item.body
+    # one stamped more than a window before the story is another story
+    older, created = _wa("an hour before", start - timedelta(hours=1), wa_id="919800000003")
+    assert created and older != first
+
+
+def test_finalize_waits_for_the_end_of_the_window_from_the_first_message():
+    from types import SimpleNamespace
+
+    from app.api.webhooks import finalize_delay
+
+    first = datetime(2026, 12, 8, 10, 1, tzinfo=timezone.utc)
+    item = SimpleNamespace(received_at=first, created_at=first + timedelta(seconds=2))  # we got it 2 s later
+    assert finalize_delay(item, at=first + timedelta(seconds=2)) == 300
+    assert finalize_delay(item, at=first + timedelta(minutes=4, seconds=59)) == 3  # a later message: not 300 more
+    assert finalize_delay(item, at=first + timedelta(minutes=5, seconds=2)) == 0
+    assert finalize_delay(item, at=first + timedelta(hours=1)) == 0
+
+
+def test_a_burst_delivered_late_gets_its_window_from_when_we_got_it():
+    """Review P3: the phone was offline for an hour; the burst arrives now. The window runs from our receipt of its
+    first message, so the rest of the burst still joins before the story closes (it used to close at once)."""
+    from types import SimpleNamespace
+
+    from app.api.webhooks import finalize_delay
+
+    sent = datetime(2026, 12, 8, 10, 1, tzinfo=timezone.utc)
+    got = sent + timedelta(hours=1)
+    item = SimpleNamespace(received_at=sent, created_at=got)
+    assert finalize_delay(item, at=got) == 300
+    assert finalize_delay(item, at=got + timedelta(seconds=10)) == 290
+    assert finalize_delay(item, at=got + timedelta(minutes=5)) == 0
+    # a phone clock ahead of ours: its own stamp is the later start, as before
+    ahead = SimpleNamespace(received_at=got + timedelta(seconds=60), created_at=got)
+    assert finalize_delay(ahead, at=got) == 360
+
+
+def test_the_webhook_schedules_finalize_at_the_end_of_the_window(monkeypatch):
+    from sqlalchemy import select
+
+    from app.api.webhooks import store_one
+    from app.db import session_scope
+    from app.models import Job
+    from app.services import whatsapp
+
+    sent = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=2)
+    msgs = [whatsapp.IncomingMessage(id=f"wamid.fin-{n}", wa_id="919800000004", sender_name="Ram", text=t,
+                                     received_at=at, raw={}) for n, (t, at) in
+            enumerate([("first", sent), ("second", sent + timedelta(minutes=1))])]
+    with session_scope() as db:
+        for m in msgs:
+            store_one(db, m)
+    from app.models import Item
+    with session_scope() as db:
+        runs = sorted(db.scalars(select(Job.run_after).where(Job.type == "finalize_item")))
+        got = db.scalar(select(Item.created_at))
+    assert len(runs) == 2
+    # both jobs at our receipt of the first message + 5 minutes, not at the last + 5 minutes; sent 2 minutes before
+    # it reached us, the window still runs its full 5 minutes from then (review P3)
+    end = got + timedelta(seconds=300)
+    assert all(abs((r - end).total_seconds()) < 5 for r in runs)
+    assert all(r > sent + timedelta(seconds=300) for r in runs)
 
 
 def test_a_bad_feed_since_stops_the_start_instead_of_the_feed():

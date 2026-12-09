@@ -42,7 +42,7 @@ BIGINT_MAX = 2**63 - 1
 LOGS_LIMIT, LOGS_LIMIT_MAX = 500, 1000
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 SEARCH_MAX = 100
-SLUG_MAX = 96  # items.slug is varchar(96)
+SLUG_MAX = 160  # items.slug is varchar(160) (0021)
 
 
 def is_owner_path(path: str) -> bool:

@@ -15,6 +15,10 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # free of the database. tests/test_slug.py checks the two match.
 STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF")
 SUBJECT_MAX_CHARS = 30
+# items.slug and stories.slug are varchar(160) (0021; 96 before). The slug is the FTP folder name and the Octopus title,
+# whole: it is never cut to fit (owner, 8 Dec 2026); a longer one is refused and the desk types a shorter one. A house
+# slug is at most 66 characters (6 date + 5 city + 30 subject + 5 type + 16 reporter code + 4 underscores).
+SLUG_MAX = 160
 
 SLUG_RE = re.compile(r"^\d{6}_[A-Z]{2,5}_[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:" + "|".join(STORY_TYPES)
                      + r")_[A-Z0-9]+(?:_\d+)?$")
@@ -92,4 +96,6 @@ def slug_error(slug: str) -> str | None:
     # pass here and then break the FTP commands that use the slug as the folder name.
     if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
         return "Slug must look like DDMMYY_CITY_SUBJECT_TYPE_REPORTER, e.g. 141026_UDR_PARYATAN_SEASON_AV_SUNITA."
+    if len(slug) > SLUG_MAX:
+        return f"Slug is {len(slug)} characters; at most {SLUG_MAX}. Use fewer subject words."
     return None

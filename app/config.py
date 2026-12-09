@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     # Testing: story uploads and folder renames go to this local folder instead of the FTP, laid out as on the FTP
     # (FTP_UPLOAD_DIR/Vartamaan_DND/<slug>/...). The newsroom FTP is still read for footage. Empty = the FTP.
     ftp_upload_dir: str = ""
+    # The Windows folder the FTP's "/" is on disk, and the longest full path a saved file may have there
+    # (FTP_DISK_ROOT\<District>\<Month>\<DDMMYY>\<SLUG>\<file>, 40 characters allowed for the file name). A story whose
+    # folder would go past it is parked for the desk to type a shorter slug, before anything is written
+    # (app/tasks.py _ftp_upload); Windows refuses paths near 260 characters.
+    ftp_disk_root: str = r"D:\SamvadiaFTP"
+    ftp_path_max: int = 240
     sftp_host_key: str = ""
     sftp_allow_any_host_key: bool = False
 
@@ -70,10 +76,11 @@ class Settings(BaseSettings):
     whatsapp_app_secret: str = ""
     whatsapp_token: str = ""
     graph_api_version: str = "v21.0"
-    # Messages from one number join the same story while each comes within this many seconds of the last one
-    # (and their photos, videos and voice notes are saved into it); after this much quiet the story closes and the
-    # next message starts a new story in the same chat.
-    whatsapp_merge_seconds: int = 240
+    # Messages from one number join the same story while they come within this many seconds of the story's FIRST
+    # message (and their photos, videos and voice notes are saved into it); a later message starts a new story in the
+    # same chat. A fixed window: messages in a row do not stretch it (desk module B, 8 Dec 2026; was 240 s of quiet
+    # since the last message). The story closes (finalize) when the window ends. The desk merges by hand beyond it.
+    whatsapp_merge_seconds: int = 300
 
     # The desk's decisions, comma-separated codes of decision_actions. Owner, 2 Dec 2026: only approve (send to
     # Octopus) and reject (with a reason); a duplicate is the reject reason "duplicate". The others (hold,

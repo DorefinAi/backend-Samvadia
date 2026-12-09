@@ -10,8 +10,9 @@ from app.services.reporter_slug import parsed_out
 
 # What the reporter portal shows for an item (news-portal Report.status).
 # The portal knows only these four; it can read review_state (and reject_note) for held / sent_back / duplicate.
+# merged: the story is part of another one the desk is reviewing (app/services/merge.py)
 REPORT_STATUS = {"pending": "reviewing", "approved": "published", "rejected": "rejected", "held": "reviewing",
-                 "sent_back": "reviewing", "duplicate": "rejected"}
+                 "sent_back": "reviewing", "duplicate": "rejected", "merged": "reviewing"}
 
 
 def reporter_out(r: Reporter | None) -> dict | None:
@@ -45,6 +46,8 @@ def media_out(m: Media) -> dict:
             "content_type": m.content_type, "size_bytes": m.size_bytes, "state": m.state, "ftp_path": m.ftp_path,
             "error": m.error, "received_at": m.received_at.isoformat(),
             "message_id": str(m.message_id) if m.message_id else None,
+            # set when a merge moved the file here: the story it came with (app/services/merge.py)
+            "origin_item_id": str(m.origin_item_id) if m.origin_item_id else None,
             "width": m.width, "height": m.height, "duration_seconds": m.duration_seconds,
             "thumb_url": f"/media/{m.id}/thumb" if m.thumb_key else None,
             "preview_url": f"/media/{m.id}/preview" if preview_live(m) else None}
@@ -54,7 +57,8 @@ def message_out(m: Message) -> dict:
     # text: the message as stored; body_text: only what this email added (quoted history cut), for the chat bubble
     return {"id": str(m.id), "source": m.source, "text": m.text, "sender_contact": m.sender_contact,
             "subject": (m.raw or {}).get("subject"), "received_at": m.received_at.isoformat(),
-            "body_text": strip_quoted(m.text) if m.source == "outlook" else m.text}
+            "body_text": strip_quoted(m.text) if m.source == "outlook" else m.text,
+            "origin_item_id": str(m.origin_item_id) if m.origin_item_id else None}  # moved here by a merge
 
 
 def story_out(s: Story, collected_at=None) -> dict:
@@ -84,10 +88,37 @@ def brain_tags_out(item: Item) -> dict:
     return tags_out(item)
 
 
-def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows: dict | None = None) -> dict:
+def merged_from_of(db, item_ids: list) -> dict:
+    """The stories merged into each of these items (oldest first), by item id: one query for a page of items."""
+    from sqlalchemy import select  # here: serialize otherwise needs no query building
+
+    if not item_ids or db is None:
+        return {}
+    out: dict = {}
+    for target, member in db.execute(select(Item.merged_into, Item.id).where(Item.merged_into.in_(item_ids))
+                                      .order_by(Item.received_at, Item.id)):
+        out.setdefault(target, []).append(str(member))
+    return out
+
+
+def report_status(item: Item) -> str:
+    """The reporter portal's status. A merged story is reviewed, approved or rejected as part of its target
+    (app/services/merge.py), so it shows the target's status."""
+    shown = item
+    if item.review_state == "merged" and item.merged_into is not None:
+        db = object_session(item)
+        shown = (db.get(Item, item.merged_into) if db is not None else None) or item
+    return "submitted" if shown.intake_state == "collecting" else REPORT_STATUS[shown.review_state]
+
+
+def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows: dict | None = None,
+             merged_from: dict | None = None, inbox: bool | None = None) -> dict:
     """desk=True adds who decided last and when; with full, also every decision (desk_events) for the chat and the
     FTP footage's thumbnails/previews. footage_rows: footage_previews.rows_for() of a whole page, fetched once by a
-    list caller; a single item fetches its own."""
+    list caller; a single item fetches its own. merged_from: merged_from_of() of a whole page, likewise.
+    inbox: the caller may open the inbox (page.inbox), so sees which stories were merged (merged_into, merged_from,
+    merged_count), as it sees text and files; default: full (callers pass full=caller.can("page.inbox")).
+    list_at: where the desk list places the story (received_at, or its newest merged piece); page with it."""
     out = {
         "id": str(item.id), "source": item.source, "headline": item.headline, "slug": item.slug,
         "slug_subject": item.slug_subject, "story_type": item.story_type, "slug_edited": item.slug_edited,
@@ -98,8 +129,9 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
         "reporter": reporter_out(item.reporter), "intake_state": item.intake_state, "intake_note": item.intake_note,
         "review_state": item.review_state, "reject_reason": item.reject_reason, "reject_note": item.reject_note,
         "ftp_folder": item.ftp_folder, "received_at": item.received_at.isoformat(),
+        "list_at": (item.last_piece_at or item.received_at).isoformat(),
         "last_message_at": item.last_message_at.isoformat(), "version": item.version, "blind": item.blind,
-        "status": "submitted" if item.intake_state == "collecting" else REPORT_STATUS[item.review_state],
+        "status": report_status(item),
         "reporter_slug": item.reporter_slug, "slug_key": item.slug_key if item.reporter_slug else None,
         "parsed": parsed_out(item.parsed), "district": district_out(item.district), "kind": item.kind,
         "footage": footage_out(item, _footage_rows(item, footage_rows) if full and desk else None),
@@ -116,6 +148,12 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
         from app.services import district_suggest  # here, like brain_tags_out: no brain import at load
         out["district_suggestion"] = district_suggest.shown(item)  # null unless DISTRICT_SUGGEST_ENABLED
         out["district_decided"] = district_suggest.decided(item)  # the desk picked a district, or "No district"
+        # Merge (app/services/merge.py): the story this one was merged into, and the stories merged into this one
+        if full if inbox is None else inbox:
+            absorbed = (merged_from if merged_from is not None else merged_from_of(object_session(item), [item.id]))
+            out["merged_into"] = str(item.merged_into) if item.merged_into else None
+            out["merged_from"] = absorbed.get(item.id, [])
+            out["merged_count"] = len(out["merged_from"])
         if full:
             out["desk_events"] = [decision_out(d) for d in item.decisions]
     return out

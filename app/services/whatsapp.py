@@ -20,6 +20,9 @@ def verify_signature(app_secret: str, raw_body: bytes, header: str | None) -> bo
     return hmac.compare_digest(expected, header[len("sha256="):])
 
 
+PHONE_TEXT_MAX = 20  # a phone number as typed (+, spaces, dashes): longer is not a number (desk API 422, CSV import)
+
+
 def digits(phone: str | None) -> str:
     return "".join(c for c in (phone or "") if c.isdigit())
 

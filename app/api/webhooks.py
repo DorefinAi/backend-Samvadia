@@ -6,6 +6,7 @@ Only a failure of the whole request (the database down) answers 500, and then Me
 """
 import json
 import logging
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
@@ -79,7 +80,19 @@ def store_one(db: Session, msg: whatsapp.IncomingMessage) -> str | None:
                           original_name=msg.filename, content_type=msg.mime_type, external_ref=msg.media_id,
                           received_at=msg.received_at)
         enqueue(db, "fetch_whatsapp_media", {"media_id": str(media.id)})
-    # Texts, photos and a voice note sent within the merge window become one item.
-    schedule_finalize(db, item, delay=get_settings().whatsapp_merge_seconds)
+    # Texts, photos and a voice note sent within the window from the story's first message become one item; it closes
+    # when that window ends (finalize_item's "after" skips this job if a later message scheduled its own).
+    schedule_finalize(db, item, delay=finalize_delay(item))
     item_changed(db, item, "item.created" if created else "item.updated")
     return (item.headline or msg.sender_name or msg.wa_id) if created else None
+
+
+def finalize_delay(item, at: datetime | None = None) -> float:
+    """Seconds until the story's window (WHATSAPP_MERGE_SECONDS) ends, counted from when WE got its first message
+    (items.created_at), not from WhatsApp's timestamp on it: a burst Meta delivers late (the phone was offline, a
+    webhook retry) still gets its full window for the rest of the burst, instead of closing at once. A timestamp later
+    than our own clock (a phone ahead of time) counts as the start instead. 0 once the window has passed."""
+    window = get_settings().whatsapp_merge_seconds
+    start = max(item.received_at, getattr(item, "created_at", None) or item.received_at)
+    elapsed = ((at or datetime.now(timezone.utc)) - start).total_seconds()
+    return max(0.0, window - elapsed)

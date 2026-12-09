@@ -47,8 +47,8 @@ def _item(db: Session, payload: dict) -> Item | None:
 
 def finalize_item(db: Session, payload: dict) -> None:
     item = _item(db, payload)
-    if item is None or item.intake_state not in ("collecting", "needs_desk"):
-        return
+    if item is None or item.intake_state not in ("collecting", "needs_desk") or item.merged_into is not None:
+        return  # a merged story's files went to the story it was merged into (app/services/merge.py)
     after = payload.get("after")
     if after and item.last_message_at > datetime.fromisoformat(after):
         return  # a newer message arrived; its own finalize job will run later
@@ -96,7 +96,11 @@ def _ftp_upload(db: Session, payload: dict) -> None:
                 return  # the reporter's footage is on the FTP: nothing saved, the story is in the feed
         else:
             item.ftp_folder = ftp.folder_for(item.slug)  # one slug, one folder: a slug sent again joins it
+        if _park_long_path(db, item):
+            return
         db.commit()
+    elif _park_long_path(db, item):
+        return
     folder = ftp.clean_path(item.ftp_folder)  # exactly the path the write check sees goes on the wire
     # Other stories with this slug may be writing to the same folder: one writer at a time. Writes go only into this
     # story's folder (and the month/day folders above it, inside its own district's folder).
@@ -165,6 +169,31 @@ def _ftp_upload(db: Session, payload: dict) -> None:
              extra={"slug": item.slug, "item_id": str(item.id)})
     release_waiting(db, item)  # approved stories enter the feed only once their files are on FTP
     item_changed(db, item)
+
+
+def _park_long_path(db: Session, item: Item) -> bool:
+    """A folder whose files' full path would pass FTP_PATH_MAX (a long slug in a deep district folder): the story goes
+    to the desk (needs_desk) with a note saying so, instead of failing at every upload try, and the folder is
+    forgotten, so the shorter slug the desk types picks its place again. True when parked.
+    Files already written in that folder (by this story or another with the same slug) show that paths there work:
+    the story is not parked, the desk only gets the note (once) and the upload goes on."""
+    note = ftp.path_too_long(item.ftp_folder, frozen=item.review_state == "approved")
+    if note is None:
+        return False
+    folder = ftp.clean_path(item.ftp_folder).lower()
+    written = db.scalar(select(func.count()).select_from(Media).where(
+        func.lower(Media.ftp_path).like(folder.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%")))
+    if written:
+        warning = f"Warning: {note.replace(' Nothing was saved.', '')}"
+        if warning not in (item.intake_note or ""):
+            _desk_note(db, item, warning)
+        return False
+    item.ftp_folder = None
+    item.intake_state, item.intake_note = "needs_desk", note
+    log.warning("slug %s: %s", item.slug, note, extra={"slug": item.slug, "item_id": str(item.id)})
+    item_changed(db, item)
+    db.commit()
+    return True
 
 
 def _save_file(db: Session, item: Item, folder: str, remote: ftp.Remote, media: Media, local: storage.LocalCopy,

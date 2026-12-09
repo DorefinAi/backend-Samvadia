@@ -32,7 +32,7 @@ portal / email / WhatsApp
   - If the sender is unknown, or the slug has no usable subject, the item waits as `needs_desk`, and `intake_note` says why.
   - Once the desk picks a reporter, the slug is built and the upload runs.
 - **Grouping messages**
-  - WhatsApp messages from one sender within `WHATSAPP_MERGE_SECONDS` (default 240, i.e. 4 minutes of quiet closes the story) become one item; the next message starts a new story in the same chat.
+  - WhatsApp messages from one sender within `WHATSAPP_MERGE_SECONDS` (default 300) of the story's first message become one item (a fixed window: messages in a row do not stretch it); the next message starts a new story in the same chat. The desk can merge stories by hand (`POST /desk/items/merge`).
   - Email replies in the same thread within 3 days join the same item.
 - **Email cleaning**
   - Quoted replies, "Sent from my iPhone", signatures and disclaimers are removed. The raw email is kept in `messages.raw`.

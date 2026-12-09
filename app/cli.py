@@ -28,7 +28,7 @@ from app.config import get_settings
 from app.db import session_scope
 from app.models import ROLES, KnownNumber, Location, Reporter, ReporterEmail, ReporterPhone, User
 from app.security import hash_password
-from app.services.whatsapp import digits, phone_with_country
+from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
 
 
 def _password() -> str:
@@ -68,7 +68,7 @@ def _row_phones(row: dict) -> tuple[list[str], list[str]]:
     for raw in re.split(r"[;,/|\n]+", ";".join(row.get(k) or "" for k in ("phones", "phone"))):
         if not digits(raw):
             continue
-        number = phone_with_country(raw)
+        number = phone_with_country(raw) if len(raw.strip()) <= PHONE_TEXT_MAX else ""
         if not number:
             bad.append(raw.strip())
         elif number not in out:

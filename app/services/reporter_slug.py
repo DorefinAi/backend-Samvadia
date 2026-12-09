@@ -30,7 +30,6 @@ from datetime import date, timedelta
 from app.services.districts import SEED_ALIASES, SEED_HINDI, WEAK_ALIASES, letters
 from app.services.translit import transliterate_word
 
-FOLDER_MAX = 96
 FOLDER_MIN = 12  # shorter than this ("271026_AV") is too thin to name a folder
 
 _A = re.ASCII
@@ -132,9 +131,9 @@ def slug_key(text: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def _ascii_folder(text: str, limit: int = FOLDER_MAX) -> str:
-    safe = re.sub(r"[^A-Za-z0-9]+", "_", _translit_runs(ascii_digits(text))).strip("_")
-    return safe[:limit].rstrip("_")
+def _ascii_folder(text: str) -> str:
+    """The whole text, folder-safe: never cut to a length (the slug is the folder name, whole: owner, 8 Dec 2026)."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", _translit_runs(ascii_digits(text))).strip("_")
 
 
 def _thin(safe: str) -> bool:
@@ -153,7 +152,7 @@ def slug_part(reporter_slug: str) -> str:
     while words and _DEVANAGARI.search(words[-1]) and not re.search(r"[A-Za-z0-9]", words[-1]):
         words.pop()
     trimmed = " ".join(words)
-    return trimmed if not _thin(_ascii_folder(trimmed, 10_000)) else text
+    return trimmed if not _thin(_ascii_folder(trimmed)) else text
 
 
 def match_key(reporter_slug: str | None) -> str:
@@ -162,9 +161,9 @@ def match_key(reporter_slug: str | None) -> str:
 
 
 def folder_safe(reporter_slug: str) -> str:
-    """ASCII letters and digits, everything else collapsed to _, at most 96 characters, the reporter's letter case
-    kept. A Hindi description after the slug is left out (slug_part); Hindi elsewhere is transliterated
-    (अंता -> anta)."""
+    """ASCII letters and digits, everything else collapsed to _, the reporter's letter case kept, never cut to a
+    length (the caller refuses one too long for items.slug). A Hindi description after the slug is left out
+    (slug_part); Hindi elsewhere is transliterated (अंता -> anta)."""
     return _ascii_folder(slug_part(reporter_slug))
 
 

@@ -117,6 +117,7 @@ class _Facts:
     upload_since: datetime | None = None
     upload_failed_at: datetime | None = None
     reviewer: str | None = None
+    merged_into_slug: str | None = None  # review_state merged: the target's slug (or headline, while it has none)
 
 
 def _load_facts(db: Session, items: list[Item]) -> dict[uuid.UUID, _Facts]:
@@ -155,6 +156,13 @@ def _load_facts(db: Session, items: list[Item]) -> dict[uuid.UUID, _Facts]:
         names = dict(db.execute(select(User.id, User.name).where(User.id.in_(reviewers))).all())
         for i in items:
             facts[i.id].reviewer = names.get(i.reviewed_by)
+    targets = {i.merged_into for i in items if i.merged_into}
+    if targets:
+        shown = {t: slug or (headline or "")[:60] or str(t) for t, slug, headline in
+                 db.execute(select(Item.id, Item.slug, Item.headline).where(Item.id.in_(targets)))}
+        for i in items:
+            if i.merged_into:
+                facts[i.id].merged_into_slug = shown.get(i.merged_into, str(i.merged_into))
     return facts
 
 
@@ -192,6 +200,9 @@ def _steps(item: Item, f: _Facts) -> list[Step]:
         ended = True
         desk = Step("desk", f"{'Rejected' if rs == 'rejected' else 'Marked duplicate'}{by}", API, "done",
                     item.reviewed_at, item.reject_reason)
+    elif rs == "merged":  # part of another story now: that one is reviewed, uploaded and published (merge.py)
+        ended = True
+        desk = Step("desk", f"Merged into {f.merged_into_slug or item.merged_into}", API, "done", item.updated_at)
     elif rs == "held":
         desk = Step("desk", f"Held{by}", API, "waiting", item.reviewed_at)
     elif rs == "sent_back":
@@ -207,7 +218,9 @@ def _steps(item: Item, f: _Facts) -> list[Step]:
         desk = Step("desk", "Waiting for the desk", API, "waiting", since, note, since=since)
 
     st = item.intake_state
-    if st == "on_ftp":
+    if rs == "merged":
+        ftp = Step("ftp", "Files moved to the story it was merged into", WORKER, "skipped")
+    elif st == "on_ftp":
         folder = item.ftp_folder or item.slug or ""
         ftp = Step("ftp", "Files on FTP" if f.ftp_files else "Nothing to upload", WORKER, "done", f.ftp_at,
                    f"{folder}, {f.ftp_files} file{'s' if f.ftp_files != 1 else ''}" if f.ftp_files else None)

@@ -608,3 +608,41 @@ def folder_for(slug: str) -> str:
     folder = posixpath.join(get_settings().ftp_base_dir, slug)
     check_writable(folder)
     return folder
+
+
+FILE_NAME_ALLOWANCE = 40  # a saved file's name, as the path check counts it (generated names are about 30)
+
+
+def disk_path_length(folder: str) -> int:
+    """How long the full Windows path of a file saved in this FTP folder is: FTP_DISK_ROOT, the folder, and a file name
+    of FILE_NAME_ALLOWANCE characters (D:\\SamvadiaFTP\\<District>\\<Month>\\<DDMMYY>\\<SLUG>\\<file>)."""
+    root = get_settings().ftp_disk_root.rstrip("\\/")
+    return len(root) + len(clean_path("/" + folder.lstrip("/"))) + 1 + FILE_NAME_ALLOWANCE
+
+
+def likely_folder(district_folder: str | None, slug: str, any_of: list[str] | None = None) -> str:
+    """Where the upload will most likely save a story, before it has a folder (for the path check when the slug is
+    built, while the desk can still change it): the district's day folder when district folders are written (the
+    longest month name, a DDMMYY day; app/services/save_place.py names them), else FTP_BASE_DIR/<slug>.
+    any_of: the story has no district yet but may get any of these (picked at Approve, DISTRICT_AT_APPROVE): the
+    longest one is measured, the worst case."""
+    writes = bool(get_settings().ftp_host) and district_writes_allowed()
+    if not district_folder and any_of and writes:
+        roots = [r for r in (_write_root_for(f) for f in any_of) if r]
+        district_folder = max(roots, key=len, default="").strip("/") or None
+    root = _write_root_for(district_folder) if district_folder and writes else None
+    if root:
+        return posixpath.join(root, "SEPTEMBER", "DDMMYY", slug)
+    return posixpath.join(get_settings().ftp_base_dir, slug)
+
+
+def path_too_long(folder: str, frozen: bool = False) -> str | None:
+    """The desk's note when files saved in this folder would pass FTP_PATH_MAX characters, else None. frozen: the
+    story is approved, so its slug can no longer change."""
+    length, most = disk_path_length(folder), get_settings().ftp_path_max
+    if length <= most:
+        return None
+    fix = ("The story is approved, so its slug cannot change: an admin saves these files by hand." if frozen
+           else "Type a shorter slug.")
+    return f"The FTP path would be {length} characters ({folder}/<file>); at most {most} can be saved. {fix} " \
+           "Nothing was saved."

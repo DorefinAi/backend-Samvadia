@@ -19,6 +19,8 @@ def item_changed(db: Session, item: Item, type_: str = "item.updated", *, report
     emit(db, "desk", type_, payload)
     if reporter and item.reporter_id:
         emit(db, "reporter", "report.status", payload)
-    if portal and item.source == "portal":
+    if portal:
         from app.services import portal_cloud  # late: keeps this module free of the portal's imports
-        portal_cloud.queue_push(db, item)  # a cloud-portal story: its status back to the reporter (when switched on)
+        # a cloud-portal story, or a story cloud-portal stories were merged into (any source): the status back to
+        # the reporter (when switched on)
+        portal_cloud.queue_push(db, item)

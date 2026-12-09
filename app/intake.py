@@ -14,7 +14,7 @@ import random
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -25,11 +25,11 @@ from app.models import (
     Audit, FetchRun, Item, KnownNumber, Location, Media, Message, Reporter, ReporterEmail, ReporterPhone,
 )
 from app.services import districts as district_service
-from app.services import district_suggest, duplicates, footage
+from app.services import district_suggest, duplicates, footage, ftp
 from app.services import slug_llm, slug_subject
 from app.services.filenames import kind_of
 from app.services.reporter_slug import folder_slug, parse
-from app.services.slug import IST, STORY_TYPES, SlugError, build_slug, subject_words
+from app.services.slug import IST, SLUG_MAX, STORY_TYPES, SlugError, build_slug, subject_words
 from app.services.triage import classify
 from app.services.whatsapp import digits
 
@@ -125,6 +125,14 @@ def add_message(db: Session, *, source: str, external_id: str, sender_contact: s
     if db.scalar(select(Message.id).where(Message.source == source, Message.external_id == external_id)):
         return None
     item = _open_item(db, source, conversation_key, received_at)
+    if item is not None and (source != "whatsapp" or item.review_state == "sent_back"):
+        # A reply may reopen a sent-back story, and the desk may decide or merge an email thread's story meanwhile
+        # (app/services/merge.py moves its messages and files): re-read the row under a lock before changing anything,
+        # so what the desk did is seen and never undone. An email story no longer open takes no reply: a new one starts.
+        db.flush()  # refresh would drop unflushed changes (e.g. an earlier message in the same webhook)
+        db.refresh(item, with_for_update=True)
+        if source != "whatsapp" and (item.merged_into is not None or item.review_state not in OPEN_REVIEW_STATES):
+            item = None
     created = item is None
     story_text = text if in_body else ""
     if created:
@@ -132,16 +140,13 @@ def add_message(db: Session, *, source: str, external_id: str, sender_contact: s
                         conversation_key=conversation_key, received_at=received_at,
                         headline=(subject or first_line(story_text))[:HEADLINE_MAX], body=story_text)
     else:
-        if item.review_state == "sent_back":
-            # This reply may reopen it: re-read the row under a lock before changing anything, so a desk decision
-            # made meanwhile is seen and never undone. Only here: other replies take no row lock.
-            db.flush()  # refresh would drop unflushed changes (e.g. an earlier message in the same webhook)
-            db.refresh(item, with_for_update=True)
         if story_text:
             item.body = f"{item.body}\n\n{story_text}".strip()
         if not item.headline:
             item.headline = (subject or first_line(story_text))[:HEADLINE_MAX]
         item.last_message_at = max(item.last_message_at, received_at)
+        if received_at < item.received_at and item.intake_state == "collecting":
+            item.received_at = received_at  # delivered second, sent first: the story starts at it (no slug yet)
         if item.intake_state in ("ready", "on_ftp", "ftp_failed"):
             item.intake_state = "collecting"  # a reply with more files: upload the new ones too
         if item.review_state == "sent_back":  # still, under the lock taken above
@@ -267,12 +272,20 @@ def reporter_linked(db: Session, item: Item) -> None:
 
 
 def _open_item(db: Session, source: str, conversation_key: str, received_at: datetime) -> Item | None:
-    q = select(Item).where(Item.source == source, Item.conversation_key == conversation_key)
+    q = select(Item).where(Item.source == source, Item.conversation_key == conversation_key, Item.merged_into.is_(None))
     if source == "whatsapp":
+        # A fixed window from the story's FIRST message (received_at): a chain of messages does not stretch it. A
+        # message stamped before the story's first one (WhatsApp delivers out of order) still joins while the story
+        # is open, if it is within one window of it; add_message then makes it the story's first message.
         window = timedelta(seconds=get_settings().whatsapp_merge_seconds)
-        q = q.where(Item.intake_state == "collecting", Item.last_message_at >= received_at - window)
-    else:  # email: replies in the same thread within 3 days, while the desk has not decided
-        q = q.where(Item.review_state.in_(OPEN_REVIEW_STATES), Item.received_at >= received_at - EMAIL_THREAD_WINDOW)
+        q = q.where(Item.intake_state == "collecting", Item.received_at >= received_at - window,
+                    Item.received_at <= received_at + window)
+        # Two open stories can both take it (one started just before it, one just after): the one whose window
+        # (received_at .. received_at + window) holds the message first, then the earliest
+        inside = case((Item.received_at <= received_at, 0), else_=1)
+        return db.scalar(q.order_by(inside, Item.received_at, Item.id).limit(1))
+    # email: replies in the same thread within 3 days, while the desk has not decided ('merged' is not open)
+    q = q.where(Item.review_state.in_(OPEN_REVIEW_STATES), Item.received_at >= received_at - EMAIL_THREAD_WINDOW)
     return db.scalar(q.order_by(Item.last_message_at.desc()).limit(1))
 
 
@@ -350,12 +363,17 @@ def _district_words(db: Session) -> frozenset[str]:
 
 def slug_for(db: Session, item: Item) -> str:
     """The folder-safe form of the slug the reporter typed (ASCII, no reporter needed); only without one, the
-    house slug built from the reporter, city, subject and type."""
+    house slug built from the reporter, city, subject and type. The slug is the FTP folder name and the Octopus title,
+    whole (owner, 8 Dec 2026): it is never cut. A reporter's slug longer than items.slug allows parks the story for the
+    desk to type a shorter one (SlugError), never a silently shortened folder."""
     base = folder_slug(item.reporter_slug) if item.reporter_slug else None
     # Review note (L7, left as is on purpose): this lets an email from an unknown sender whose subject looks like
     # a slug upload to FTP without a desk check. Whether to allow that is a product decision, not a bug fix.
     if base:
-        return same_slug_ci(db, item, base[:96].rstrip("_"))
+        if len(base) > SLUG_MAX:
+            raise SlugError(f"The reporter's slug is {len(base)} characters; a slug may have at most {SLUG_MAX}, "
+                            "and it is never cut. Type a shorter slug by hand.")
+        return same_slug_ci(db, item, base)
     reporter = item.reporter
     if reporter is None:
         raise SlugError("Unknown sender: pick a reporter to build the slug.")
@@ -383,6 +401,17 @@ def house_slug_key(db: Session, item: Item) -> None:
             item.footage_wait_until = max(item.received_at, datetime.now(timezone.utc)) + footage.wait_hours()
 
 
+def save_path_note(db: Session, item: Item, slug: str) -> str | None:
+    """The desk's note when files saved under this slug would pass FTP_PATH_MAX (ftp.path_too_long), measured where
+    the upload will most likely put them. A story with no district yet whose district is picked at Approve
+    (DISTRICT_AT_APPROVE) is measured with the longest district folder, the worst case."""
+    district = item.district.ftp_folder if item.district is not None else None
+    any_of = None
+    if district is None and get_settings().district_at_approve:
+        any_of = [d.ftp_folder for d in district_service.load(db) if d.ftp_folder]
+    return ftp.path_too_long(ftp.likely_folder(district, slug, any_of))
+
+
 def finalize(db: Session, item: Item) -> None:
     """Build the slug and queue the FTP upload, or park the item for the desk. Either way the story is closed, so
     the duplicate check runs on it (app/services/duplicates.py)."""
@@ -400,6 +429,14 @@ def finalize(db: Session, item: Item) -> None:
             item_changed(db, item)
             log.info("item %s needs the desk: %s", item.id, e, extra={"item_id": str(item.id)})
             return
+    too_long = None if item.ftp_folder or item.review_state == "approved" else save_path_note(db, item, item.slug)
+    if too_long:
+        # Files saved under this slug would pass FTP_PATH_MAX: parked while the desk can still type a shorter slug
+        # (once approved, a story's slug is frozen). No slug, so Approve waits for it; the upload checks again.
+        item.slug, item.intake_state, item.intake_note = None, "needs_desk", too_long
+        item_changed(db, item)
+        log.info("item %s needs the desk: %s", item.id, too_long, extra={"item_id": str(item.id)})
+        return
     house_slug_key(db, item)
     if get_settings().ftp_upload_on == "approve" and item.review_state != "approved":
         # The files stay here until the desk approves; approve() queues the upload (FTP_UPLOAD_ON=approve)

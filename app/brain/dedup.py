@@ -51,7 +51,7 @@ def suggest(db: Session, item: Item) -> list[DuplicateMatch]:
     if item.kind not in KINDS or item.received_at is None:
         return []
     window = timedelta(hours=s.dedup_window_hours)
-    near = (Item.id != item.id, Item.org_id == item.org_id, Item.kind.in_(KINDS),
+    near = (Item.id != item.id, Item.org_id == item.org_id, Item.kind.in_(KINDS), Item.merged_into.is_(None),
             Item.received_at.between(item.received_at - window, item.received_at + window))
     found: dict = {}
 

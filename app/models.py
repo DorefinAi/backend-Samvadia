@@ -33,7 +33,9 @@ STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "B
 # ready: slug built, files kept here until the desk approves (FTP_UPLOAD_ON=approve)
 INTAKE_STATES = ("collecting", "needs_desk", "ready", "uploading", "on_ftp", "ftp_failed")
 # held: parked by the desk · sent_back: back to the reporter for more · duplicate: items.duplicate_of says of what
-REVIEW_STATES = ("pending", "approved", "rejected", "held", "sent_back", "duplicate")
+# merged: the desk merged it into another story (items.merged_into, app/services/merge.py); its messages and files are
+# on that story until an un-merge (0021)
+REVIEW_STATES = ("pending", "approved", "rejected", "held", "sent_back", "duplicate", "merged")
 MEDIA_STATES = ("awaiting_upload", "downloading", "in_storage", "on_ftp", "failed", "skipped", "link_only")
 # The codes seeded in 0005 (decision_actions, reject_reasons, approve_reasons); the tables hold the labels.
 # reopen undoes a wrong decision and is left out of training (target 'exclude').
@@ -204,6 +206,9 @@ class Item(Base):
         CheckConstraint(_in("kind", ITEM_KINDS), name="items_kind_check"),
         CheckConstraint(_in("footage_status", FOOTAGE_STATES), name="items_footage_status_check"),
         CheckConstraint("duplicate_of IS NULL OR duplicate_of <> id", name="items_no_self_duplicate"),
+        CheckConstraint("merged_into IS NULL OR merged_into <> id", name="items_not_merged_into_self"),  # 0021
+        # a merged story always has its target, and only a merged one has one (0021)
+        CheckConstraint("(review_state = 'merged') = (merged_into IS NOT NULL)", name="items_merged_has_target"),
         CheckConstraint("cardinality(entities) <= 3", name="items_entities_max3"),  # 0016
         Index("items_received_idx", "received_at"),
         Index("items_conversation_idx", "source", "conversation_key"),
@@ -215,6 +220,8 @@ class Item(Base):
               postgresql_where=text("footage_status IN ('waiting', 'found')")),
         Index("items_event_key_idx", "event_key", postgresql_where=text("event_key IS NOT NULL")),
         Index("items_duplicate_of_idx", "duplicate_of", postgresql_where=text("duplicate_of IS NOT NULL")),
+        Index("items_merged_into_idx", "merged_into", postgresql_where=text("merged_into IS NOT NULL")),  # 0021
+        Index("items_list_at_idx", text("(COALESCE(last_piece_at, received_at)) DESC")),  # the desk list (0021)
         # ops status (0009)
         Index("ix_items_open_review", "review_state",
               postgresql_where=text("review_state IN ('pending', 'held', 'sent_back')")),
@@ -243,7 +250,7 @@ class Item(Base):
     priority: Mapped[str] = mapped_column(String(16), nullable=False, server_default="normal", default="normal")
     tags: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, server_default=text("'{}'"), default=list)
     city_code: Mapped[str | None] = mapped_column(String(8))  # overrides the reporter's city for this story
-    slug: Mapped[str | None] = mapped_column(String(96))  # not unique: one slug, one FTP folder
+    slug: Mapped[str | None] = mapped_column(String(160))  # not unique: one slug, one FTP folder (160 since 0021)
     slug_edited: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
     ftp_folder: Mapped[str | None] = mapped_column(Text)
     intake_state: Mapped[str] = mapped_column(String(24), nullable=False, server_default="collecting", default="collecting")
@@ -255,6 +262,9 @@ class Item(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_message_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # The received_at of the newest story merged into this one, when later than its own; NULL = received_at
+    # (app/services/merge.py). The desk list places a story at COALESCE(last_piece_at, received_at): list_at() (0021)
+    last_piece_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1", default=1)
     # True for a random 10%: the desk sees no AI panel or AI draft, so these decisions are clean labels.
     blind: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
@@ -275,6 +285,9 @@ class Item(Base):
     story_event: Mapped["StoryEvent | None"] = relationship(lazy="select", viewonly=True)
     # Set when the desk marks this item a duplicate, so the card can show of what
     duplicate_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
+    # Set when the desk merged this story into another (review_state merged): the story that now holds its messages
+    # and files (app/services/merge.py, 0021). RESTRICT: a target is never deleted while stories are merged into it.
+    merged_into: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="RESTRICT"))
     # The slug the reporter typed (subject, else first line), what it says, and what kind of message this is
     reporter_slug: Mapped[str | None] = mapped_column(Text)
     slug_key: Mapped[str | None] = mapped_column(Text)  # lowercase a-z 0-9 only: matching resends and FTP folders
@@ -297,9 +310,11 @@ class Item(Base):
 
     reporter: Mapped["Reporter | None"] = relationship(lazy="selectin")  # not "joined": rows are locked FOR UPDATE
     district: Mapped["Location | None"] = relationship(lazy="selectin")
-    media: Mapped[list["Media"]] = relationship(back_populates="item", order_by="Media.created_at")
+    media: Mapped[list["Media"]] = relationship(back_populates="item", order_by="Media.created_at",
+                                                foreign_keys="Media.item_id")
     # Oldest first (the desk chat reads them in this order); created_at breaks a tie of equal received_at
-    messages: Mapped[list["Message"]] = relationship(order_by="[Message.received_at, Message.created_at]")
+    messages: Mapped[list["Message"]] = relationship(order_by="[Message.received_at, Message.created_at]",
+                                                     foreign_keys="Message.item_id")
     # Who made the last decision, for "Rejected by ..." on the desk. Loaded on use (the desk list batches it with
     # selectinload), so the portal, the workers and intake's locked refresh don't pay for a users query
     reviewer: Mapped["User | None"] = relationship(foreign_keys=[reviewed_by], viewonly=True)
@@ -314,6 +329,8 @@ class Message(Base):
     __table_args__ = (
         UniqueConstraint("source", "external_id", name="messages_source_external_id_key"),
         CheckConstraint(_in("source", SOURCES), name="messages_source_check"),
+        # un-merge finds what a merge moved (0021): only moved rows
+        Index("ix_messages_origin_item", "origin_item_id", postgresql_where=text("origin_item_id IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -324,6 +341,8 @@ class Message(Base):
     text: Mapped[str] = mapped_column(Text, nullable=False, server_default="", default="")
     raw: Mapped[dict | None] = mapped_column(JSONB)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # A merge moved this message here from that story; an un-merge moves it back (0021). NULL: it came in here.
+    origin_item_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = _created()
 
 
@@ -335,6 +354,8 @@ class Media(Base):
         # purge_previews (0010): only rows still holding a derived file, so both stay small
         Index("ix_media_preview_expires", "preview_expires_at", postgresql_where=text("preview_key IS NOT NULL")),
         Index("ix_media_thumb_created", "created_at", postgresql_where=text("thumb_key IS NOT NULL")),
+        # un-merge finds what a merge moved (0021): only moved rows
+        Index("ix_media_origin_item", "origin_item_id", postgresql_where=text("origin_item_id IS NOT NULL")),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -355,6 +376,8 @@ class Media(Base):
     # at this very path is taken as ours on a retry (finished by appending), never one under a name recorded elsewhere.
     ftp_write_path: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
+    # A merge moved this file here from that story; an un-merge moves it back (0021). NULL: it came in here.
+    origin_item_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     storage_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Desk chat view (0010, app/services/previews.py): what the file is, and derived copies kept in Storage under
     # previews/<id>/ after the original has gone to FTP. The thumbnail goes THUMB_KEEP_DAYS after created_at.
@@ -368,7 +391,7 @@ class Media(Base):
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 
-    item: Mapped[Item] = relationship(back_populates="media")
+    item: Mapped[Item] = relationship(back_populates="media", foreign_keys=[item_id])
 
 
 class DecisionAction(Base):
@@ -557,7 +580,7 @@ class Story(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     replaces_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("stories.id"))
-    slug: Mapped[str] = mapped_column(String(96), nullable=False)
+    slug: Mapped[str] = mapped_column(String(160), nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)  # FLASH / UPDATE / KILL prefix + slug
     description: Mapped[str] = mapped_column(Text, nullable=False)  # city line, body, reporter line, (( )) block
     district: Mapped[str] = mapped_column(Text, nullable=False)  # the feed's first <category>

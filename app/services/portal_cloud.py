@@ -157,8 +157,26 @@ STATUS_OF = {"approved": "approved", "rejected": "rejected", "duplicate": "rejec
              "sent_back": "sent_back"}
 
 
+MERGED_NOTE = "The desk joined this with your other story."
+
+
+def _shown(db: Session, item: Item) -> Item:
+    """The story whose status the reporter sees: a merged story's target (it is reviewed, approved or rejected as part
+    of that one; app/services/merge.py), read fresh; else the story itself."""
+    if item.review_state == "merged" and item.merged_into is not None:
+        target = db.get(Item, item.merged_into, populate_existing=True)
+        if target is not None:
+            return target
+    return item
+
+
 def status_fields(db: Session, item: Item) -> dict:
-    """What the reporter sees of a story: status, the desk's note, the slug and the district's FTP folder."""
+    """What the reporter sees of a story: status, the desk's note, the slug and the district's FTP folder. A merged
+    story shows its target's (with a note saying so when the desk left none)."""
+    shown = _shown(db, item)
+    if shown is not item:
+        fields = status_fields(db, shown)
+        return {**fields, "status_note": fields["status_note"] or MERGED_NOTE}
     status = STATUS_OF.get(item.review_state)
     note = None
     if status is None:  # pending: received until the slug is built, then with the desk
@@ -175,8 +193,15 @@ def status_fields(db: Session, item: Item) -> dict:
             "status_at": now().isoformat()}
 
 
-def _fingerprint(item: Item) -> tuple:
+def _own_fingerprint(item: Item) -> tuple:
     return item.review_state, item.intake_state, item.slug, item.reject_reason, item.reject_note, item.district_code
+
+
+def _fingerprint(db: Session, item: Item) -> tuple:
+    """What the pushed status is made of: the story's fields, and for a merged story its target's too, so a decision
+    on the target pushes again."""
+    shown = _shown(db, item)
+    return (*_own_fingerprint(item), item.merged_into, _own_fingerprint(shown) if shown is not item else None)
 
 
 def _is_cloud_story(item: Item) -> bool:
@@ -190,25 +215,34 @@ def push(db: Session, item: Item) -> None:
     sub_id = item.conversation_key[len(KEY_PREFIX):]
     with _client() as client:
         for _ in range(3):
-            seen = _fingerprint(item)
+            seen = _fingerprint(db, item)
             update_submission(client, sub_id, status_fields(db, item))
             db.commit()
             db.refresh(item)
-            if _fingerprint(item) == seen:
+            if _fingerprint(db, item) == seen:
                 break
 
 
-def queue_push(db: Session, item: Item) -> None:
-    """Called on every change to a story; only cloud-portal stories, and only when the portal is switched on. While a
-    push for the story is running, a second key queues one more, so a change made during that push is not lost (the
-    queue skips a key that is pending or running)."""
-    if not (_is_cloud_story(item) and enabled()):
-        return
+def _queue_one(db: Session, item_id: uuid.UUID) -> None:
     from app.jobs import enqueue
-    key = f"portal_status:{item.id}"
+    key = f"portal_status:{item_id}"
     running = db.scalar(select(Job.id).where(Job.dedupe_key == key, Job.status == "running").limit(1))
-    enqueue(db, "portal_status", {"item_id": str(item.id)}, dedupe_key=f"{key}:again" if running else key,
+    enqueue(db, "portal_status", {"item_id": str(item_id)}, dedupe_key=f"{key}:again" if running else key,
             delay=5 if running else 2)
+
+
+def queue_push(db: Session, item: Item) -> None:
+    """Called on every change to a story (any source), only when the portal is switched on: the story's own push if it
+    is a cloud-portal story, and one for each cloud-portal story merged into it, whose reporter sees this story's
+    status (a decision on the target reaches them). While a push for a story is running, a second key queues one more,
+    so a change made during that push is not lost (the queue skips a key that is pending or running)."""
+    if not enabled():
+        return
+    if _is_cloud_story(item):
+        _queue_one(db, item.id)
+    for member_id in db.scalars(select(Item.id).where(Item.merged_into == item.id, Item.source == "portal",
+                                                      Item.conversation_key.startswith(KEY_PREFIX)).order_by(Item.id)):
+        _queue_one(db, member_id)
 
 
 # --- logins (python -m app.cli portal-login) ---------------------------------------------------------------------

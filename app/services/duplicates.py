@@ -168,6 +168,7 @@ def check(db: Session, item: Item) -> list[DuplicateMatch]:
         select(Item).options(load_only(Item.id, Item.slug_key, Item.reporter_slug, Item.headline, Item.body,
                                        Item.reporter_id))
         .where(Item.id != item.id, Item.org_id == item.org_id, Item.kind.in_(KINDS), who,
+               Item.merged_into.is_(None),  # a story merged into another is part of it, not a copy of it
                Item.received_at.between(item.received_at - window, item.received_at + window))
         .order_by(Item.received_at.desc()).limit(CANDIDATE_LIMIT)).all()
     mine = words(_story_text(item))
@@ -208,7 +209,9 @@ def matches_for(db: Session, item_ids: list[uuid.UUID], top: int = TOP) -> dict[
                 if theirs not in seen or _strength(seen[theirs]) < _strength(r):
                     seen[theirs] = r
     other_ids = {o for d in pairs.values() for o in d}
-    others = {i.id: i for i in db.scalars(select(Item).where(Item.id.in_(other_ids)))} if other_ids else {}
+    # stories merged into another are left out: they are part of it now (app/services/merge.py)
+    others = {i.id: i for i in db.scalars(select(Item).where(Item.id.in_(other_ids), Item.merged_into.is_(None)))} \
+        if other_ids else {}
     out: dict[uuid.UUID, list[dict]] = {}
     for mine, d in pairs.items():
         best = sorted(d.items(), key=lambda kv: _strength(kv[1]), reverse=True)[:top]

@@ -373,7 +373,7 @@ def test_stories_long_query(owner):
 def test_story_unknown_slug(owner):
     r = owner.get("/owner/ops/story/NO_SUCH_SLUG")
     assert r.status_code == 404 and r.json()["error"] == "not_found"
-    assert owner.get("/owner/ops/story/" + "X" * 97).status_code == 404
+    assert owner.get("/owner/ops/story/" + "X" * 161).status_code == 404  # longer than items.slug (160)
 
 
 def test_story_done(owner, rows):

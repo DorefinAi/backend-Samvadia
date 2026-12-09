@@ -1,9 +1,11 @@
 """Assignment desk: inbox, edit, reporter picker, approve / reject / reopen, retries, districts,
 FTP footage (recheck, set by hand, read-only browse)."""
 import logging
+import posixpath
 import re
 import uuid
 from datetime import datetime, timezone
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -14,8 +16,8 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import get_db
 from app.events import item_changed
-from app.intake import (clean_tags, reporter_copy, reporter_linked, same_slug_ci, schedule_finalize, slug_for,
-                         start_upload)
+from app.intake import (clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
+                         slug_for, start_upload)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
 from app.brain import tags as brain_tags
@@ -24,13 +26,14 @@ from app.models import (
     DecisionAction, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, ReporterPhone, Story,
 )
 from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
-from app.serialize import district_out, item_out, reporter_out, story_out
+from app.serialize import district_out, item_out, merged_from_of, reporter_out, story_out
 from app.services import district_suggest
 from app.services import districts as district_service
 from app.services import duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
+from app.services import merge as merge_service
 from app.services.slug import SlugError, slug_error
-from app.services.whatsapp import digits, phone_with_country
+from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
 from app.stories import collected_at_subquery, create_story, latest_story
 
 log = logging.getLogger("desk")
@@ -38,11 +41,27 @@ log = logging.getLogger("desk")
 router = APIRouter(prefix="/desk", tags=["assignment desk"])
 
 
-def _item(db: Session, item_id: uuid.UUID, lock: bool = False) -> Item:
+def _item(db: Session, item_id: uuid.UUID, lock: bool = False, caller: Caller | None = None) -> Item:
+    """The story; lock=True is for a change (every caller with the lock changes the story), so a merged story is
+    refused there (_refuse_merged)."""
     item = db.get(Item, item_id, with_for_update=lock)
     if item is None:
         raise HTTPException(404, "Item not found.")
+    if lock:
+        _refuse_merged(item, caller)
     return item
+
+
+def _refuse_merged(item: Item, caller: Caller | None = None) -> None:
+    """409 {"code": "merged"}: a story merged into another is part of that one (app/services/merge.py). Edits,
+    decisions, slugs, footage and FTP work go to the story it was merged into; un-merge that one to change this.
+    merged_into (which story) only for a caller who may open the inbox, like the merge fields of item_out."""
+    if item.review_state == "merged" or item.merged_into is not None:
+        detail = {"code": "merged", "message": "This story is merged into another one: change that story, or un-merge "
+                                               "it first."}
+        if caller is not None and caller.can("page.inbox"):
+            detail["merged_into"] = str(item.merged_into) if item.merged_into else None
+        raise HTTPException(409, detail)
 
 
 def _snapshot(item: Item) -> dict:
@@ -81,14 +100,23 @@ def _aware(dt: datetime | None, name: str) -> datetime | None:
     return dt
 
 
+# A story's place in the desk list (item_out's list_at): its own received_at, or the received_at of the newest story
+# merged into it when later (items.last_piece_at, kept by app/services/merge.py). A merge target keeps the earliest
+# story's received_at, so a reporter's last piece would otherwise drop out of a short window. Index items_list_at_idx.
+LIST_AT = func.coalesce(Item.last_piece_at, Item.received_at)
+# What the desk lists and counts: a merged story is shown inside the story it was merged into, never on its own
+DESK_STATES = tuple(s for s in REVIEW_STATES if s != "merged")
+
+
 @router.get("/items")
 def list_items(
     review_state: str | None = None, intake_state: str | None = None, source: str | None = None,
     q: str | None = None, before: datetime | None = None, limit: int = Query(50, ge=1, le=200), full: bool = False,
     kind: str | None = Query(None, description="comma list of story, press_release, day_plan, not_a_story, or all; "
                                                  "default story"),
-    from_: datetime | None = Query(None, alias="from", description="received_at >= from (ISO with offset)"),
-    to: datetime | None = Query(None, description="received_at < to (ISO with offset)"),
+    from_: datetime | None = Query(None, alias="from", description="list_at >= from (ISO with offset): received_at, "
+                                                                    "or a later story merged into it"),
+    to: datetime | None = Query(None, description="list_at < to (ISO with offset)"),
     district: str | None = Query(None, description="comma list of district codes"),
     footage_status: str | None = Query(None, alias="footage", description="comma list of footage statuses"),
     caller: Caller = Depends(require("desk.view", ITEM_PAGES)), db: Session = Depends(get_db),
@@ -96,6 +124,10 @@ def list_items(
     """full=true adds each item's text, files and messages, so the desk can open any of them without another call;
     it needs page.inbox (403 otherwise), and so does matching q against the story text (without it q skips the body).
     review_state is one state or a comma list (e.g. pending,held).
+    from, to, before and the order (newest first) use each item's list_at (LIST_AT): a merge target is placed by its
+    newest piece. Page with before = the last item's list_at (next_before gives exactly that), or a millisecond after
+    the oldest list_at seen, never received_at. Merged stories are never listed nor counted ('merged' is not a
+    review_state filter or count).
     counts (one per review state, plus all) use the same kind, from, to and district filters;
     kind_counts covers the from/to window only."""
     inbox = caller.can("page.inbox")
@@ -106,19 +138,21 @@ def list_items(
     footages = _csv(footage_status, FOOTAGE_STATES, "footage")
     _aware(from_, "from")
     _aware(to, "to")
-    review_states = _csv(review_state, REVIEW_STATES, "review_state")
+    review_states = _csv(review_state, DESK_STATES, "review_state")
 
-    base = [Item.intake_state != "collecting" if not intake_state else Item.intake_state == intake_state]
+    latest = LIST_AT
+    base = [Item.intake_state != "collecting" if not intake_state else Item.intake_state == intake_state,
+            Item.merged_into.is_(None)]  # a merged story is shown inside the story it was merged into
     if from_:
-        base.append(Item.received_at >= from_)
+        base.append(latest >= from_)
     if to:
-        base.append(Item.received_at < to)
+        base.append(latest < to)
     window = list(base)
     base.append(Item.kind.in_(kinds))
     if districts:
         base.append(Item.district_code.in_(districts))
 
-    stmt = select(Item).where(*base)
+    stmt = select(Item, latest.label("latest_at")).where(*base)
     if review_states:
         stmt = stmt.where(Item.review_state.in_(review_states))
     if footages:
@@ -130,22 +164,25 @@ def list_items(
         fields = [Item.headline, Item.slug, Item.sender_name, Item.reporter_slug] + ([Item.body] if inbox else [])
         stmt = stmt.where(or_(*(f.ilike(like) for f in fields)))
     if before:
-        stmt = stmt.where(Item.received_at < before)
+        stmt = stmt.where(latest < before)
     stmt = stmt.options(selectinload(Item.reviewer), selectinload(Item.story_event))  # one query per page, not per row
     if full:
         stmt = stmt.options(selectinload(Item.media), selectinload(Item.messages), selectinload(Item.decisions))
-    items = db.scalars(stmt.order_by(Item.received_at.desc()).limit(limit)).all()
+    page = db.execute(stmt.order_by(latest.desc(), Item.id.desc()).limit(limit)).all()
+    items = [row[0] for row in page]
 
     by_state = dict(db.execute(select(Item.review_state, func.count()).where(*base).group_by(Item.review_state)).all())
     by_kind = dict(db.execute(select(Item.kind, func.count()).where(*window).group_by(Item.kind)).all())
     rows = footage_previews.rows_for(db, items) if full else None  # one query for the page's footage previews
     unread = reads.unread_counts(db, caller.user.id, [i.id for i in items])  # one query, the caller's own
     dupes = duplicates.matches_for(db, [i.id for i in items])  # one query: possible duplicates, best first
-    return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows), "unread_count": unread.get(i.id, 0),
+    merged = merged_from_of(db, [i.id for i in items]) if inbox else {}  # one query: the stories merged into each
+    return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows, merged_from=merged, inbox=inbox),
+                       "unread_count": unread.get(i.id, 0),
                        "duplicates": dupes.get(i.id, [])}
                       for i in items],
-            "next_before": items[-1].received_at.isoformat() if len(items) == limit else None,
-            "counts": {**{s: by_state.get(s, 0) for s in REVIEW_STATES}, "all": sum(by_state.values())},
+            "next_before": page[-1].latest_at.isoformat() if len(items) == limit else None,
+            "counts": {**{s: by_state.get(s, 0) for s in DESK_STATES}, "all": sum(by_state.values())},
             "kind_counts": {k: by_kind.get(k, 0) for k in ITEM_KINDS}}
 
 
@@ -223,7 +260,7 @@ _NOT_NULL_FIELDS = ("headline", "body", "priority", "tags")
 def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(require("desk.review")),
               db: Session = Depends(get_db)):
     """Edit the draft. `version` must match, so two editors cannot overwrite each other (409)."""
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     if patch.version != item.version:
         raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
     nulls = [f for f in _NOT_NULL_FIELDS if f in patch.model_fields_set and getattr(patch, f) is None]
@@ -273,6 +310,13 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
         except SlugError as e:
             raise HTTPException(422, str(e))
     _refuse_slug_change(db, item, old_slug)
+    if item.slug and item.slug != old_slug:
+        # The new slug's files must fit FTP_PATH_MAX: in the renamed folder (its place kept), or where the upload will
+        # most likely save them; refused here, before a rename or an upload could fail on it
+        too_long = (ftp.path_too_long(posixpath.join(posixpath.dirname(ftp.clean_path(old_folder)), item.slug))
+                    if old_folder else save_path_note(db, item, item.slug))
+        if too_long:
+            raise HTTPException(422, too_long.replace(" Nothing was saved.", ""))
 
     # A reporter lets finalize build the slug; a hand-typed slug is enough on its own (unknown senders)
     if item.intake_state == "needs_desk" and (item.reporter_id or item.slug):
@@ -297,7 +341,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
 @router.post("/items/{item_id}/slug/reset")
 def reset_slug(item_id: uuid.UUID, caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
     """Drop a hand-typed slug and rebuild it from the reporter, city, subject and type."""
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     before, old_slug, old_folder = _snapshot(item), item.slug, item.ftp_folder
     item.slug_edited = False
     try:
@@ -306,6 +350,9 @@ def reset_slug(item_id: uuid.UUID, caller: Caller = Depends(require("desk.review
         raise HTTPException(422, str(e))
     _refuse_slug_change(db, item, old_slug)
     if old_folder and item.slug != old_slug:
+        too_long = ftp.path_too_long(posixpath.join(posixpath.dirname(ftp.clean_path(old_folder)), item.slug))
+        if too_long:  # the same check as a slug typed in edit_item
+            raise HTTPException(422, too_long.replace(" Nothing was saved.", ""))
         enqueue(db, "ftp_rename", {"item_id": str(item.id), "old_folder": old_folder})
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.slug_reset", target_type="item", target_id=str(item.id),
@@ -444,7 +491,7 @@ def meta(caller: Caller = Depends(require("desk.view", ("page.inbox",))), db: Se
                 for r in db.scalars(stmt)]
     on = set(get_settings().desk_action_list)
     return {"actions": [a for a in rows(DecisionAction, "target") if a["code"] in on], "reject_reasons": rows(RejectReason, "owner"),
-            "approve_reasons": rows(ApproveReason), "review_states": list(REVIEW_STATES),
+            "approve_reasons": rows(ApproveReason), "review_states": list(DESK_STATES),
             "story_types": list(STORY_TYPES), "categories": list(CATEGORIES), "priorities": list(PRIORITIES),
             "max_seconds_on_item": MAX_SECONDS_ON_ITEM, "brain": _brain_meta(),
             "district": {"suggest": get_settings().district_suggest_enabled,
@@ -500,7 +547,7 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
     district_code = _district_code(db, body.district_code)
     if district_code and body.no_district:
         raise HTTPException(422, "Send district_code or no_district, not both.")
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     _from(item, UNDECIDED, "approved")
     if not item.slug:
         raise HTTPException(409, item.intake_note or "The story has no slug yet.")
@@ -535,7 +582,7 @@ def set_district(item_id: uuid.UUID, body: DistrictIn, caller: Caller = Depends(
     files go to Vartamaan_DND at Approve). Optional "version": 409 when the story changed meanwhile (as PATCH).
     422 on an unknown or inactive code, 409 once the story is decided."""
     code = _district_code(db, body.code)
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     if body.version is not None and body.version != item.version:
         raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
     _from(item, UNDECIDED, "given a district")
@@ -553,11 +600,46 @@ def reject(item_id: uuid.UUID, body: RejectIn, caller: Caller = Depends(require(
     _known(db, RejectReason, body.reason, "reason")
     if body.reason == "other" and not _note(body):
         raise HTTPException(422, "Reason 'other' needs a note saying why.")
-    item = _item(db, item_id, lock=True)
+    # A merge target and the stories merged into it are locked together, in id order, as merge and un-merge lock them
+    # (no lock-order inversion): the members are read first, then every row locked, then read again under the locks.
+    members = merge_service.members_of(db, item_id)
+    if members:
+        rows = merge_service.lock(db, {item_id, *members}, caller.user.org_id)
+        if item_id not in rows:
+            raise HTTPException(404, "Item not found.")
+        if merge_service.members_of(db, item_id) != members:
+            raise HTTPException(409, {"code": "stale", "message": "The merged stories changed. Reload and try again."})
+        item = rows[item_id]
+        _refuse_merged(item, caller)
+    else:
+        item = _item(db, item_id, lock=True, caller=caller)
+        # A merge that committed between the read above and this lock: the story now holds others, which this path
+        # did not lock. A merge locks the target too, so none can land from here on; the desk tries again.
+        if merge_service.members_of(db, item_id):
+            raise HTTPException(409, {"code": "stale", "message": "Other stories were just merged into this one. "
+                                                                  "Reload and try again."})
     _from(item, UNDECIDED, "rejected")
+    message = None
+    if members and merge_service._on_ftp(db, item):
+        # What un-merge refuses (in the feed once, or files on the FTP or going there) cannot move back: rejected with
+        # the stories merged into it, which stay merged (their reporters see the reject)
+        message = merge_service.KEPT_MERGED
+    elif members:
+        # The stories merged into it are given back first (pending) and only this one is rejected
+        try:
+            item, _ = merge_service.unmerge(db, caller.user.id, item.id, None, to_pending=True,
+                                            org_id=caller.user.org_id)
+        except merge_service.MergeError as e:
+            raise HTTPException(e.status, e.detail())
+        message = merge_service.LOST_EDITS
+    # After the un-merge: the label is for this story's own text and files, not the others' it no longer holds. Its
+    # review state is still the one before the reject (an un-merge leaves the target's as it was).
     snapshot = _snapshot(item)
     item.review_state, item.reject_reason, item.reject_note = "rejected", body.reason, _note(body)
-    return _decide(db, caller, item, "reject", snapshot, body, reject_reason=body.reason)
+    out = _decide(db, caller, item, "reject", snapshot, body, reject_reason=body.reason)
+    if message:
+        out["message"] = message
+    return out
 
 
 @router.post("/items/{item_id}/hold")
@@ -565,7 +647,7 @@ def hold(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller = De
          db: Session = Depends(get_db)):
     """Park a pending story (review_state held). From there: approve, reject, send back, duplicate or reopen."""
     _switched_on("hold")
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     _from(item, ("pending",), "held")
     snapshot = _snapshot(item)
     item.review_state = "held"
@@ -578,7 +660,7 @@ def send_back(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller
     """Back to the reporter for more (action needs_more, review_state sent_back). note: what the reporter
     should add; it is kept on the item as reject_note, which the reporter portal shows."""
     _switched_on("needs_more")
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     _from(item, ("pending", "held"), "sent back")
     snapshot = _snapshot(item)
     item.review_state, item.reject_reason, item.reject_note = "sent_back", None, _note(body)
@@ -601,7 +683,20 @@ def duplicate(item_id: uuid.UUID, body: DuplicateIn, caller: Caller = Depends(re
         raise HTTPException(404, "Item not found.")
     if target is None or target.org_id != item.org_id:
         raise HTTPException(422, "duplicate_of is not a known story.")
+    _refuse_merged(item, caller)
     _from(item, ("pending", "held"), "marked a duplicate")
+    if target.review_state == "merged" or target.merged_into is not None:
+        detail = {"code": "target_merged", "message": "That story is merged into another one: mark this one a "
+                                                      "duplicate of the story it was merged into instead."}
+        if caller.can("page.inbox"):
+            detail["merged_into"] = str(target.merged_into)
+        raise HTTPException(409, detail)
+    # Stories merged into this one would be hidden inside a duplicate, which never reaches the feed: un-merge first.
+    # Both rows are locked, and a merge locks every story it takes, so none can be merged in meanwhile.
+    if db.scalar(select(Item.id).where(Item.merged_into == item.id).limit(1)) is not None:
+        raise HTTPException(409, {"code": "has_merged",
+                                  "message": "Other stories are merged into this one. Un-merge them first, then mark "
+                                             "it a duplicate."})
     if target.review_state == "duplicate" or target.duplicate_of is not None:
         root = f" of {target.duplicate_of}" if target.duplicate_of else ""
         raise HTTPException(409, f"That story is itself a duplicate{root}. Mark this one a duplicate of the "
@@ -646,13 +741,65 @@ def duplicate_outcome(item_id: uuid.UUID, other_id: uuid.UUID, body: DuplicateOu
     return {"item_id": str(item.id), "duplicates": duplicates.matches_for(db, [item.id]).get(item.id, [])}
 
 
+class MergeRef(BaseModel):
+    id: uuid.UUID
+    version: int
+
+
+class MergeIn(BaseModel):
+    items: list[MergeRef] = Field(max_length=20)
+
+
+class UnmergeIn(BaseModel):
+    version: int
+
+
+@router.post("/items/merge")
+def merge_items(body: MergeIn, caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
+    """Merge two or more pending stories of one sender into the earliest (app/services/merge.py): its body becomes
+    every story's text in time order, the others' messages and files move to it, the others are hidden (merged).
+    422: fewer than 2 stories, or one twice. 404: a story not found. 409 {code, message}, the first that applies:
+    stale, already_merged, decided, held, sent_back, collecting, on_ftp, different_sender."""
+    ids = [r.id for r in body.items]
+    if len(ids) < 2:
+        raise HTTPException(422, "Pick at least two stories to merge.")
+    if len(set(ids)) != len(ids):
+        raise HTTPException(422, "A story is listed twice.")
+    try:
+        target, merged = merge_service.merge(db, caller.user.id, [(r.id, r.version) for r in body.items],
+                                             org_id=caller.user.org_id)
+    except merge_service.MergeError as e:
+        raise HTTPException(e.status, e.detail())
+    db.commit()
+    db.refresh(target)
+    return {"item": item_out(target, full=caller.can("page.inbox"), desk=True), "merged": [str(m.id) for m in merged]}
+
+
+@router.post("/items/{item_id}/unmerge")
+def unmerge_item(item_id: uuid.UUID, body: UnmergeIn, caller: Caller = Depends(require("desk.review")),
+                 db: Session = Depends(get_db)):
+    """Give back every story merged into this one, as each was before the merge (their messages and files, their
+    review state); this story gets back its own headline, text and footage, and edits made after the merge are lost.
+    404: not found. 409 {code, message}: stale, not_merged, decided, on_ftp (in the feed, or uploading now)."""
+    try:
+        target, restored = merge_service.unmerge(db, caller.user.id, item_id, body.version,
+                                                 org_id=caller.user.org_id)
+    except merge_service.MergeError as e:
+        raise HTTPException(e.status, e.detail())
+    db.commit()
+    db.refresh(target)
+    return {"item": item_out(target, full=caller.can("page.inbox"), desk=True),
+            "restored": [{"id": str(m.id), "review_state": state} for m, state in restored],
+            "message": merge_service.LOST_EDITS}
+
+
 @router.post("/items/{item_id}/reopen")
 def reopen(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller = Depends(require("desk.review")),
            db: Session = Depends(get_db)):
     """Undo a reject, hold, send-back or duplicate: back to pending (left out of training).
     An approved story is already in the feed, so it cannot be reopened: update or kill it instead (409)."""
     _switched_on("reopen")
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     _from(item, ("rejected", "held", "sent_back", "duplicate"), "reopened")
     snapshot = _snapshot(item)
     item.review_state, item.reject_reason, item.reject_note, item.duplicate_of = "pending", None, None, None
@@ -663,7 +810,7 @@ def reopen(item_id: uuid.UUID, body: DecisionIn | None = None, caller: Caller = 
 
 @router.post("/items/{item_id}/retry-ftp")
 def retry_ftp(item_id: uuid.UUID, caller: Caller = Depends(require("ftp.manage")), db: Session = Depends(get_db)):
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     if not item.slug:
         raise HTTPException(409, item.intake_note or "The story has no slug yet.")
     item.intake_state, item.intake_note = "uploading", None
@@ -678,6 +825,7 @@ def retry_media(media_id: uuid.UUID, caller: Caller = Depends(require("desk.revi
     media = db.get(Media, media_id)
     if media is None:
         raise HTTPException(404, "File not found.")
+    _item(db, media.item_id, lock=True, caller=caller)  # 409 for a merged story (a merge moves its files to the target)
     if media.state != "failed" or media.source == "portal":
         raise HTTPException(409, "Only a failed WhatsApp or email download can be retried.")
     media.state, media.error = "downloading", None
@@ -706,6 +854,10 @@ def refresh(caller: Caller = Depends(require("desk.fetch")), db: Session = Depen
 EMAIL_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 
 
+# One entry of phones[]: a number as typed, spaces and + included; 20 characters is more than any real one (422 past it)
+PhoneText = Annotated[str, Field(max_length=PHONE_TEXT_MAX)]
+
+
 class ReporterIn(BaseModel):
     """POST and PUT. New fields: district_code, emails[] (several addresses). The old ones still work: city_code
     (defaults to district_code), email (one address). When both are sent, emails[] wins over email.
@@ -716,7 +868,7 @@ class ReporterIn(BaseModel):
     district_code: str | None = Field(default=None, max_length=8)
     district: str | None = Field(default=None, max_length=120)
     phone: str | None = Field(default=None, max_length=40)
-    phones: list[str] | None = Field(default=None, max_length=20)
+    phones: list[PhoneText] | None = Field(default=None, max_length=20)
     email: str | None = Field(default=None, max_length=200)
     emails: list[str] | None = Field(default=None, max_length=20)
     active: bool = True
@@ -730,7 +882,7 @@ class ReporterPatch(BaseModel):
     district_code: str | None = Field(default=None, max_length=8)
     district: str | None = Field(default=None, max_length=120)
     phone: str | None = Field(default=None, max_length=40)
-    phones: list[str] | None = Field(default=None, max_length=20)
+    phones: list[PhoneText] | None = Field(default=None, max_length=20)
     email: str | None = Field(default=None, max_length=200)
     emails: list[str] | None = Field(default=None, max_length=20)
     active: bool | None = None
@@ -948,7 +1100,7 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
                     db: Session = Depends(get_db)):
     """Run the matcher now, without the listing cache. A not_found story is reopened for another
     FOOTAGE_WAIT_HOURS. A manual pick is re-listed (files keep arriving)."""
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     if item.footage_status != "manual" and not footage.eligible(item):
         reason = ("it is not a story" if item.kind != "story" else "it has no district" if item.district is None
                   else "its district has no FTP folder" if not item.district.ftp_folder
@@ -966,6 +1118,7 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
     finally:
         remote.close()
     item = db.get(Item, item_id, with_for_update=True, populate_existing=True)
+    _refuse_merged(item, caller)  # merged while the FTP answered
     # No lock was held while the FTP answered: if the desk picked (or changed, or cleared) a manual path
     # meanwhile, this result belongs to the old state; drop it, as footage_scan does.
     if "manual" in (checked[0], item.footage_status) and (item.footage_status, item.footage_path) != checked:
@@ -982,7 +1135,7 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
 def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(require("desk.review")),
                 db: Session = Depends(get_db)):
     """The desk picks the footage by hand (status manual), or clears its pick (path null: back to waiting)."""
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     if body.version != item.version:
         raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
     before = _footage_snapshot(item)
@@ -1010,6 +1163,7 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
         if match is None:
             raise HTTPException(422, f"{path} is not on the FTP server.")
         item = db.get(Item, item_id, with_for_update=True, populate_existing=True)
+        _refuse_merged(item, caller)  # merged while the FTP answered
         if body.version != item.version:
             raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
         item.footage_status, item.footage_path = "manual", match.path
@@ -1124,7 +1278,7 @@ def _published(db: Session, item: Item) -> Story:
 def publish_update(item_id: uuid.UUID, caller: Caller = Depends(require("feed.manage")), db: Session = Depends(get_db)):
     """Send the item's current text as a correction: a new story, version + 1, UPDATE in the title,
     and a (( )) line naming the slug it replaces. The old story is never edited; Octopus would ignore it."""
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     _published(db, item)
     story = create_story(db, item, caller.user, "update")
     db.add(Audit(actor_id=caller.user.id, action="story.update", target_type="item", target_id=str(item.id),
@@ -1138,7 +1292,7 @@ def publish_update(item_id: uuid.UUID, caller: Caller = Depends(require("feed.ma
 def kill(item_id: uuid.UUID, caller: Caller = Depends(require("feed.manage")), db: Session = Depends(get_db)):
     """Withdraw a published story: a new version titled KILL <slug>. Octopus cannot delete a wire, so this
     is a message to the desk; it needs a wire rule ('Title contains KILL' -> colour grey, tag KILL)."""
-    item = _item(db, item_id, lock=True)
+    item = _item(db, item_id, lock=True, caller=caller)
     _published(db, item)
     story = create_story(db, item, caller.user, "kill")
     db.add(Audit(actor_id=caller.user.id, action="story.kill", target_type="item", target_id=str(item.id),
