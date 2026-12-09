@@ -6,17 +6,20 @@ names exactly one district wins, in this order:
 
     a. start_code   a district code typed in capitals as the message's very first word ("BUN लाखेरी में ...")
        dateline     the dateline, i.e. the words before the first danda / comma / colon / dash of the message's first
-                    line ("हिंडोली (बूंदी)। ...", "टोंक, 7 दिसंबर।"): a district or a town the gazetteer knows. A town
-                    it does not know (लाखेरी) gives no dateline suggestion. An email's subject is never the first line.
+                    line ("हिंडोली (बूंदी)। ...", "टोंक, 7 दिसंबर।"), or of the second line when the first is only the
+                    typed slug: a district or a town the gazetteer knows. A town it does not know (लाखेरी) gives no
+                    dateline suggestion. An email's subject is never the first line.
     b. slug         a district code in the slug the reporter typed, when the slug's city token did not already set one
                     (codes such as CTG -> CHI); short codes that are also words (RAJ, PAL) only in capitals, right
                     after the date
     c. sender_usual the district most of the sender's earlier stories had (same reporter, else the same sender
                     address on the same channel): at least 2 such stories and more than half of them. Only districts
-                    set by a typed slug, the reporter or the desk count; suggestions are never stored as a district.
+                    set by a typed slug or the reporter record count: not the desk's picks (a wrong "Use" would
+                    reinforce itself), and suggestions are never stored as a district.
     d. text         exactly one district named in the story (Hindi or English name, any letter case), and named in
-                    the first TEXT_EARLY_CHARS characters or at least twice. Not counted: several districts, a street
-                    (उदयपुर रोड), a referral ("जयपुर रेफर", "जयपुर के अस्पताल"), and कोटा / पाली (also everyday words).
+                    the first TEXT_EARLY_CHARS characters or at least twice. Not counted: several districts, a route
+                    (जयपुर-अजमेर हाईवे, जयपुर से अजमेर तक), a street (उदयपुर रोड), a referral ("जयपुर रेफर",
+                    "जयपुर के अस्पताल"), and कोटा / पाली / Kota / Pali (also everyday words: quota, shift).
 
 Never a scope (STATE / NATIONAL) and only active locations. Stored on items.district_suggestion (migration 0019) as
 {code, name, name_hi, source, reason}; cleared as soon as the story has a district or the desk decided it.
@@ -51,7 +54,11 @@ SENDER_LOOKBACK = 50  # the sender's latest stories with a district that are cou
 SENDER_MIN = 2
 TEXT_EARLY_CHARS = 200  # about the first two lines: a name there counts once, further down it must come twice
 # Everyday words that are also district names: never from the text signal (a dateline or start code still counts)
-TEXT_STOP_NAMES = frozenset({"कोटा", "पाली"})
+TEXT_STOP_NAMES = frozenset({"कोटा", "पाली", "kota", "pali"})  # compared case-folded: Kota, KOTA, Pali ...
+# Between two district names: a route or a road ("जयपुर-अजमेर हाईवे", "जयपुर से अजमेर तक"), not the story's place
+ROUTE_JOIN = re.compile(r"^\s*(?:[-–—/]|से|तक|से\s+लेकर|to)\s*$", re.I)
+# A first line that is only the typed slug (071226_JPR_..._AV_RAM): the dateline is on the next line
+SLUG_LINE = re.compile(r"^[A-Za-z0-9]+(?:[_\-][A-Za-z0-9 ]+){2,}$")
 # Right after the name: the patient was sent there (referred), not the story's place
 REFERRAL = re.compile(r"^\s*(?:को\s+|के\s+लिए\s+|के\s+|की\s+)?(?:रेफर|रैफर|रेफ़र|रैफ़र|रेफ़र|भेज|ले\s+जा|ले\s+गए|"
                       r"अस्पताल|हॉस्पिटल|एसएमएस|एम्स|refer|sms\b|hospital)", re.I)
@@ -120,7 +127,8 @@ def from_message(body: str, reporter_slug: str | None, active: dict[str, distric
     full_text: what is searched for district names (default body)."""
     gaz = gaz or gazetteer()
     body = _nfc(body)
-    hit = _start_code(body, active, gaz) or _dateline(body, active, gaz) or _slug_code(reporter_slug, active, gaz)
+    hit = (_start_code(body, active, gaz) or _dateline(body, active, gaz, reporter_slug)
+           or _slug_code(reporter_slug, active, gaz))
     if hit or not include_text:
         return hit
     return _named(_nfc(full_text) if full_text is not None else body, active, gaz)
@@ -163,8 +171,27 @@ def _start_code(body: str, active: dict, gaz: Gazetteer):
     return (code, "start_code", f"message starts with {token}") if code else None
 
 
-def _dateline(body: str, active: dict, gaz: Gazetteer):
-    line = _first_line(body)
+def _dateline_line(body: str, reporter_slug: str | None) -> str:
+    """The line that holds the dateline: the first one, unless it is only the typed slug (then the next one)."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    first = lines[0]
+    if len(lines) > 1 and ((reporter_slug and first == reporter_slug.strip()) or SLUG_LINE.match(first)):
+        return lines[1]
+    return first
+
+
+def _route(text: str, hits: list[tuple[int, str, str]]) -> bool:
+    """Two different districts joined by -, से or तक: a route or a road."""
+    for (s1, c1, n1), (s2, c2, _) in zip(hits, hits[1:]):
+        if c1 != c2 and ROUTE_JOIN.match(text[s1 + len(n1):s2]):
+            return True
+    return False
+
+
+def _dateline(body: str, active: dict, gaz: Gazetteer, reporter_slug: str | None = None):
+    line = _dateline_line(body, reporter_slug)
     end = DATELINE_END.search(line)
     if end is None:
         # no dateline punctuation: only a line of one or two words ("टोंक") is a dateline on its own
@@ -173,6 +200,8 @@ def _dateline(body: str, active: dict, gaz: Gazetteer):
         head = line[:end.start()].strip()
     if not head or len(head.split()) > DATELINE_MAX_WORDS:
         return None
+    if _route(head, _hits(head, active, gaz, towns=True, streets=True)):
+        return None  # "जयपुर-अजमेर हाईवे पर हादसा": a road between two districts
     hits = _hits(head, active, gaz, towns=True)
     codes = {code for _, code, _ in hits}
     if len(codes) != 1:
@@ -200,9 +229,11 @@ def _slug_code(reporter_slug: str | None, active: dict, gaz: Gazetteer):
 
 def _named(text: str, active: dict, gaz: Gazetteer):
     """Signal d: exactly one district named, early in the story or at least twice; referrals and stop words left
-    out."""
+    out; a route between two districts ("जयपुर-अजमेर हाईवे") gives nothing."""
+    if _route(text, _hits(text, active, gaz, towns=False, streets=True)):
+        return None
     hits = [h for h in _hits(text, active, gaz, towns=False)
-            if h[2] not in TEXT_STOP_NAMES and not REFERRAL.match(text[h[0] + len(h[2]):h[0] + len(h[2]) + 24])]
+            if h[2].casefold() not in TEXT_STOP_NAMES and not REFERRAL.match(text[h[0] + len(h[2]):h[0] + len(h[2]) + 24])]
     codes = {code for _, code, _ in hits}
     if len(codes) != 1:
         return None
@@ -211,15 +242,17 @@ def _named(text: str, active: dict, gaz: Gazetteer):
     return hits[0][1], "text", f"named in the text: {hits[0][2]}"
 
 
-def _hits(text: str, active: dict, gaz: Gazetteer, *, towns: bool) -> list[tuple[int, str, str]]:
+def _hits(text: str, active: dict, gaz: Gazetteer, *, towns: bool,
+          streets: bool = False) -> list[tuple[int, str, str]]:
     """Every (start, code, name as written) on word boundaries, longest name first ("जयपुर ग्रामीण" is not also
-    "जयपुर"); a name followed by रोड / मार्ग / ... is a street, not the place."""
+    "जयपुर"); a name followed by रोड / मार्ग / ... is a street, not the place (kept with streets=True, for the route
+    check)."""
     pattern, codes = _matcher(gaz, _active_key(active), towns)
     if pattern is None:
         return []
     out = []
     for m in pattern.finditer(text):
-        if STREET_SUFFIX.match(text[m.end():m.end() + 12]):
+        if not streets and STREET_SUFFIX.match(text[m.end():m.end() + 12]):
             continue
         out.append((m.start(), codes[m.group(0).casefold()], m.group(0)))
     return out
@@ -268,8 +301,9 @@ def sender_usual(db: Session, item: Item, active: dict, gaz: Gazetteer | None = 
     latest = (select(Item.district_code.label("code"))
               .where(*same, Item.district_code.is_not(None), Item.id != item.id,
                      Item.received_at < item.received_at,
-                     # "ai" never sets a district today; if it ever does, it is not the sender's own record
-                     func.coalesce(Item.tag_sources["district"].astext, "rule") != "ai")
+                     # only the sender's own record: a typed slug or the reporter (tag source rule). Not the desk's
+                     # picks (human: a wrong "Use" must not reinforce itself), nor a model's (ai)
+                     func.coalesce(Item.tag_sources["district"].astext, "rule") == "rule")
               .order_by(Item.received_at.desc()).limit(SENDER_LOOKBACK).subquery())
     rows = db.execute(select(latest.c.code, func.count()).group_by(latest.c.code)
                       .order_by(func.count().desc(), latest.c.code)).all()

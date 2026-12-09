@@ -492,3 +492,44 @@ def test_an_email_subject_is_not_the_first_line(suggest_on):
         iid = item.id
     _, suggestion, _ = _row(iid)
     assert (suggestion["code"], suggestion["source"]) == ("TNK", "dateline")
+
+
+# --- second review (8 Dec 2026) ------------------------------------------------------------------------------------
+
+def test_the_desks_own_picks_do_not_make_a_senders_usual_district(suggest_on):
+    _earlier("BUN", sources={"district": "human"})  # a "Use" the desk clicked: not the sender's own record
+    _earlier("BUN", sources={"district": "human"})
+    assert _row(_message("आज कुछ हुआ है यहाँ"))[1] is None
+    _earlier("TNK")  # typed slug / reporter record (tag source rule): these count
+    _earlier("TNK")
+    _, suggestion, _ = _row(_message("आज कुछ हुआ है यहाँ", phone="919800003333", minutes_ago=0))
+    assert suggestion["code"] == "TNK" and suggestion["reason"] == "sender's usual district (2 of 2 stories)"
+
+
+def test_a_slug_line_then_a_dateline(suggest_on):
+    _, suggestion, _ = _row(_message("071226_XYZ_BARISH_AV_RAM\nटोंक। जिले में बारिश हुई"))
+    assert (suggestion["code"], suggestion["source"]) == ("TNK", "dateline")
+
+
+def test_editing_the_text_redoes_the_suggestion(suggest_on, desk):  # noqa: F811
+    iid = _message("आज कुछ हुआ है यहाँ")
+    assert _row(iid)[1] is None
+    version = desk.get(f"/desk/items/{iid}").json()["item"]["version"]
+    r = desk.patch(f"/desk/items/{iid}", json={"version": version, "body": "टोंक। जिले में बारिश हुई"})
+    assert r.status_code == 200, r.text
+    assert r.json()["item"]["district_suggestion"]["code"] == "TNK"
+    # once the desk decided, an edit leaves it alone
+    item = desk.post(f"/desk/items/{iid}/district", json={"code": None}).json()["item"]
+    r = desk.patch(f"/desk/items/{iid}", json={"version": item["version"], "body": "बूंदी। जिले में बारिश"})
+    assert r.status_code == 200 and _row(iid)[1] is None and r.json()["item"]["district_suggestion"] is None
+
+
+def test_set_district_checks_the_version(desk):  # noqa: F811
+    iid = _message("आज कुछ हुआ है यहाँ")
+    version = desk.get(f"/desk/items/{iid}").json()["item"]["version"]
+    r = desk.post(f"/desk/items/{iid}/district", json={"code": "BUN", "version": version - 1})
+    assert r.status_code == 409 and r.json()["detail"] == "Someone else changed this story. Reload it and try again."
+    assert _row(iid)[0] is None
+    r = desk.post(f"/desk/items/{iid}/district", json={"code": "BUN", "version": version})
+    assert r.status_code == 200 and r.json()["item"]["version"] == version + 1
+    assert desk.post(f"/desk/items/{iid}/district", json={"code": "TNK"}).status_code == 200  # version optional

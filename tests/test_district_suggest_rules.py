@@ -117,3 +117,26 @@ def test_decomposed_nukta_matches():
 
 def test_a_street_name_in_the_dateline_is_not_the_district():
     assert suggest("उदयपुर रोड, 7 दिसंबर। जाम लगा रहा") is None
+
+
+# --- second review (8 Dec 2026) ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    "आज जयपुर-अजमेर हाईवे पर हादसा हुआ",  # a road between two districts
+    "आज जयपुर से अजमेर तक जाम लगा रहा",  # a route
+    "जयपुर-अजमेर हाईवे पर हादसा। दो घायल",  # also not a dateline
+])
+def test_a_route_between_two_districts_suggests_nothing(body):
+    assert suggest(body) is None
+
+
+@pytest.mark.parametrize("body", ["The panchayat did not get its Kota of seats", "Second PALI workers stopped work",
+                                  "night pali ended late"])
+def test_english_kota_and_pali_are_not_the_text_signal(body):
+    assert suggest(body) is None
+
+
+def test_a_slug_only_first_line_is_skipped_for_the_dateline():
+    slug = "071226_XYZ_BARISH_AV_RAM"
+    assert suggest(f"{slug}\nटोंक। जिले में बारिश हुई", slug) == ("TNK", "dateline", "dateline टोंक")
+    assert suggest("071226_XYZ_BARISH_AV_RAM\nटोंक। जिले में बारिश हुई") == ("TNK", "dateline", "dateline टोंक")

@@ -59,6 +59,12 @@ class Settings(BaseSettings):
 
     default_story_type: str = "AV"
     slug_subject_max_words: int = 3
+    # Slug subject words from the local LLM (app/services/slug_llm.py) for a story without a typed slug; the rules
+    # (slug_subject.py) answer whenever the LLM fails, is slower than the timeout or gives junk. Off: rules only.
+    slug_llm_enabled: bool = False
+    slug_llm_url: str = "http://localhost:11434"  # Ollama
+    slug_llm_model: str = "samvadia-model:latest"
+    slug_llm_timeout_seconds: float = 20
 
     whatsapp_verify_token: str = ""
     whatsapp_app_secret: str = ""

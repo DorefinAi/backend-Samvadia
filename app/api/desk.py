@@ -257,6 +257,8 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
         reporter_linked(db, item)  # kind (a known reporter's mail is a story), district, footage search
     if tag_values or patch.confirm_tags:  # after reporter_linked, so a district the desk sets is the one kept
         brain_tags.apply(db, item, tag_values, patch.confirm_tags)
+    if {"headline", "body"} & fields.keys():
+        district_suggest.refresh(db, item)  # the text changed: so may the suggestion (none once decided)
 
     old_slug, old_folder = item.slug, item.ftp_folder
     slug_inputs_changed = bool({"slug_subject", "story_type", "reporter_id", "city_code"} & fields.keys())
@@ -348,6 +350,7 @@ class ApproveIn(DecisionIn):
 
 class DistrictIn(BaseModel):
     code: str | None = Field(max_length=8)  # required; null = "No district" (Vartamaan_DND)
+    version: int | None = None  # the story's version as the desk has it: 409 when it moved on (as PATCH)
 
 
 class DuplicateIn(DecisionIn):
@@ -529,9 +532,12 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
 def set_district(item_id: uuid.UUID, body: DistrictIn, caller: Caller = Depends(require("desk.review")),
                  db: Session = Depends(get_db)):
     """The desk decides an undecided story's district: {"code": "BUN"}, or {"code": null} for "No district" (its
-    files go to Vartamaan_DND at Approve). 422 on an unknown or inactive code, 409 once the story is decided."""
+    files go to Vartamaan_DND at Approve). Optional "version": 409 when the story changed meanwhile (as PATCH).
+    422 on an unknown or inactive code, 409 once the story is decided."""
     code = _district_code(db, body.code)
     item = _item(db, item_id, lock=True)
+    if body.version is not None and body.version != item.version:
+        raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
     _from(item, UNDECIDED, "given a district")
     _decide_district(db, caller, item, code)
     item_changed(db, item)

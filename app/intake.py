@@ -26,7 +26,7 @@ from app.models import (
 )
 from app.services import districts as district_service
 from app.services import district_suggest, duplicates, footage
-from app.services import slug_subject
+from app.services import slug_llm, slug_subject
 from app.services.filenames import kind_of
 from app.services.reporter_slug import folder_slug, parse
 from app.services.slug import IST, STORY_TYPES, SlugError, build_slug, subject_words
@@ -321,8 +321,13 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter) -> str | None:
         skip = _district_words(db) | slug_subject.name_words(reporter.name)
         lex = slug_subject.lexicon()
         who = slug_subject.reporter_key(lex, item.sender_contact, *reporter.email_list)  # the reporter's own habits
-        words = slug_subject.pick(text, skip=skip, max_words=get_settings().slug_subject_max_words,
-                                  received=item.received_at.astimezone(IST).date(), words=lex, reporter=who).words
+        rules = slug_subject.pick(text, skip=skip, max_words=get_settings().slug_subject_max_words,
+                                  received=item.received_at.astimezone(IST).date(), words=lex, reporter=who)
+        words = rules.words
+        if get_settings().slug_llm_enabled:  # the local LLM's words first (slug_llm.py); the rules' when it gives none
+            words = slug_llm.pick(text, reporter.name, skip, get_settings().slug_subject_max_words,
+                                  received=item.received_at.astimezone(IST).date(),
+                                  hint=[c.word for c in rules.candidates]) or words
     except Exception:
         log.exception("slug subject pick failed for item %s", item.id, extra={"item_id": str(item.id)})
         return None
