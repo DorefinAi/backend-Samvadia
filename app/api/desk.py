@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import get_db
 from app.events import item_changed
-from app.intake import (clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
+from app.intake import (slug_choices, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
                          slug_for, start_upload)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
@@ -1175,6 +1175,21 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+
+
+@router.get("/items/{item_id}/slug-choices")
+def slug_choices_for(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", ("page.inbox",))),
+                     db: Session = Depends(get_db)):
+    """The slugs the desk can pick from for a story whose slug the house built: the mix the picker uses, the trained
+    model's own words and the rules' own (distinct only). Read-only: picking one is the usual PATCH with that slug.
+    Empty list when there is nothing to choose between (model off, no reporter yet, slug typed by the reporter or edited)."""
+    item = db.get(Item, item_id)
+    if item is None:
+        raise HTTPException(404, "Story not found.")
+    current = item.slug
+    choices = slug_choices(db, item, release=db.rollback)  # read-only: the connection goes back before the model is asked
+    db.rollback()
+    return {"choices": [{**c, "current": c["slug"] == current} for c in choices]}
 
 
 @router.get("/items/{item_id}/footage/search")

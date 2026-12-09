@@ -11,6 +11,7 @@ the reporter's own upload (app/services/footage.py).
 """
 import logging
 import random
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -374,6 +375,65 @@ def _reporter_usual(db: Session, reporter: Reporter, item: Item) -> list[str]:
             out.append(s)
         if len(out) >= slug_model.USUAL_N:
             break
+    return out
+
+
+_CHOICES: dict[tuple, list[dict]] = {}  # story + text + reporter + model files -> real choices (never an empty or failed answer)
+_CHOICES_MAX = 256
+_CHOICES_LOCK = threading.Lock()  # the endpoint runs in a thread pool
+
+
+def slug_choices(db: Session, item: Item, release=None) -> list[dict]:
+    """The slugs the desk can pick from for a story whose slug the house built (not typed by the reporter, not edited by
+    the desk): the MIX (what the picker uses: ranker's top word + the trained model's words), the model's own words and
+    the rules' own words, distinct only, each with the whole slug. [] when there is nothing to choose between (the model
+    is off or gave nothing, every way gives the same subject). Never raises: a failure gives [].
+    release: called once everything is read from the database and BEFORE the model is asked (up to the model timeout), so
+    a caller can give its connection back (db.rollback); nothing of the session is used after it."""
+    reporter = item.reporter
+    if reporter is None or item.reporter_slug or item.slug_edited or not get_settings().slug_model_enabled:
+        return []
+    text = item.body or ""
+    if item.headline and item.headline.strip() not in text:
+        text = f"{item.headline}\n{text}"
+    item_id, received_at, story_type = item.id, item.received_at, item.story_type or get_settings().default_story_type
+    city = item.city_code or reporter.city_code
+    slug_code, rname, sender, emails = reporter.slug_code, reporter.name, item.sender_contact, list(reporter.email_list)
+    stamp = (item_id, hash(text), story_type, city, reporter.id, slug_code, slug_model.context_stamp())
+    with _CHOICES_LOCK:
+        if stamp in _CHOICES:
+            return _CHOICES[stamp]
+    try:
+        skip = _district_words(db) | slug_subject.name_words(rname)
+        lex = slug_subject.lexicon()
+        who = slug_subject.reporter_key(lex, sender, *emails)
+        max_words = get_settings().slug_subject_max_words
+        rules = slug_subject.pick(text, skip=skip, max_words=max_words, words=lex, reporter=who,
+                                  received=received_at.astimezone(IST).date())
+        usual = _reporter_usual(db, reporter, item)
+        if release:
+            release()
+        words = slug_model.model_words(rules, reporter=slug_code or rname, city=city, reporter_key=who, db_usual=usual)
+        if not words:
+            return []  # the model is down or said nothing: nothing to choose between, and nothing remembered
+        ways = [("mix", "Suggested", slug_model.mix([c.word for c in rules.candidates], words, skip, max_words)),
+                ("model", "Model", [w for w in words if w not in skip][:max_words]),
+                ("rules", "Rules", rules.words)]
+        out: list[dict] = []
+        for key, label, ws in ways:
+            subject = " ".join(ws)
+            if not subject_words(subject) or any(o["subject"] == subject for o in out):
+                continue
+            out.append({"id": key, "label": label, "subject": subject,
+                        "slug": build_slug(received_at, city, subject, story_type, slug_code, max_words)})
+        out = out if len(out) > 1 else []
+    except Exception:
+        log.exception("slug choices failed for item %s", item_id, extra={"item_id": str(item_id)})
+        return []
+    with _CHOICES_LOCK:
+        _CHOICES[stamp] = out
+        while len(_CHOICES) > _CHOICES_MAX:
+            _CHOICES.pop(next(iter(_CHOICES)))
     return out
 
 
