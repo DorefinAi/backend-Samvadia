@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import get_db
 from app.events import item_changed
-from app.intake import (slug_choices, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
+from app.intake import (MagicBusy, _picked_subject, slug_choices, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
                          slug_for, start_upload)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
@@ -333,6 +333,59 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.edit", target_type="item", target_id=str(item.id),
                  before=before, after=_edit_snapshot(item)))
+    item_changed(db, item)
+    db.commit()
+    return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+
+
+class MagicIn(BaseModel):
+    # the slug on screen and the magic ones shown before
+    tried: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=60)
+
+
+@router.post("/items/{item_id}/slug/magic")
+def magic_slug(item_id: uuid.UUID, body: MagicIn, caller: Caller = Depends(require("desk.review")),
+               db: Session = Depends(get_db)):
+    """The magic button: a slug with different subject words (date, city, type and reporter stay). Nothing is saved:
+    the desk puts it in the Slug field, where it is edited and saved like a typed one. {"choice": null}: nothing new."""
+    item = _item(db, item_id)
+    if latest_story(db, item) is not None:  # in the Octopus feed: the slug is frozen (_refuse_slug_change)
+        db.rollback()
+        return {"choice": None, "locked": True}
+    try:
+        choice = slug_magic(db, item, body.tried, release=db.rollback)  # the connection goes back before the model is asked
+    except MagicBusy:  # two other magic requests are using the model: try again in a moment
+        db.rollback()
+        return {"choice": None, "busy": True}
+    db.rollback()
+    return {"choice": choice}
+
+
+@router.post("/items/{item_id}/slug/generate")
+def generate_slug(item_id: uuid.UUID, caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
+    """Opening a story that has a reporter but no slug yet: build it now (rules + trained model), as picking the reporter
+    does, and let the story move on (finalize). It stays an ordinary slug: editable, and the magic button changes it.
+    Does nothing for a story that already has a slug, has no reporter, or whose reporter typed the slug."""
+    item = _item(db, item_id, caller=caller)  # not locked yet: the model answers first, without holding the story or a connection
+    if item.slug or item.reporter_id is None or item.reporter_slug or latest_story(db, item) is not None:
+        return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+    picked = _picked_subject(db, item, item.reporter, release=db.rollback)  # the connection goes back before the model is asked
+    item = _item(db, item_id, lock=True, caller=caller)  # now lock, and look again: another tab or the worker may have been first
+    if item.slug or item.reporter_id is None or item.reporter_slug or latest_story(db, item) is not None:
+        return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+    before = _snapshot(item)
+    try:
+        item.slug = slug_for(db, item, picked)
+    except SlugError as e:
+        raise HTTPException(422, str(e))
+    too_long = save_path_note(db, item, item.slug)  # the same check as a slug typed in edit_item
+    if too_long:
+        raise HTTPException(422, too_long.replace(" Nothing was saved.", ""))
+    if item.intake_state == "needs_desk":
+        schedule_finalize(db, item)
+    item.version += 1
+    db.add(Audit(actor_id=caller.user.id, action="item.slug_generate", target_type="item", target_id=str(item.id),
+                 before=before, after=_snapshot(item)))
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}

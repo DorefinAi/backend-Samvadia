@@ -222,10 +222,10 @@ def context() -> Context | None:
 Call = Callable[[list[dict]], str]
 
 
-def ollama_call(messages: list[dict]) -> str:
+def ollama_call(messages: list[dict], temperature: float = 0) -> str:
     s = get_settings()
     payload = {"model": s.slug_model_name, "messages": messages, "stream": False, "think": False, "keep_alive": "30m",
-               "options": {"temperature": 0, "num_predict": NUM_PREDICT, "num_ctx": NUM_CTX,
+               "options": {"temperature": temperature, "num_predict": NUM_PREDICT, "num_ctx": NUM_CTX,
                            "repeat_penalty": REPETITION_PENALTY}}
     r = httpx.post(f"{s.slug_llm_url.rstrip('/')}/api/chat", json=payload, timeout=s.slug_llm_timeout_seconds)
     r.raise_for_status()
@@ -233,8 +233,9 @@ def ollama_call(messages: list[dict]) -> str:
 
 
 def model_words(rules: "S.SubjectPick", *, reporter: str | None, city: str | None, reporter_key: str | None,
-                db_usual: list[str] | None = None, call: Call | None = None) -> list[str]:
+                db_usual: list[str] | None = None, call: Call | None = None, temperature: float = 0) -> list[str]:
     """The model's own subject words (before the mix), [] when it fails or says nothing usable. Never raises.
+    temperature > 0 gives a different answer each time (the desk's magic button); 0 is the answer the slug is built from.
     rules: slug_subject.pick(...) for this story. db_usual: the reporter's latest subjects from the database, newest first."""
     if not rules.sentences or not rules.candidates:
         return []
@@ -249,7 +250,8 @@ def model_words(rules: "S.SubjectPick", *, reporter: str | None, city: str | Non
                          candidates=[(c.word, c.known) for c in rules.candidates[:CANDIDATES_SHOWN]], rule_pick=rules.words,
                          usual=usual[:USUAL_N], similar=ctx.similar(stems_of(rules.sentences)) if ctx else [])
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
-        return clean_answer((call or ollama_call)(messages))
+        send = call or (ollama_call if temperature == 0 else (lambda msgs: ollama_call(msgs, temperature)))
+        return clean_answer(send(messages))
     except httpx.TimeoutException:
         log.warning("slug model timed out after %.1fs", time.monotonic() - started)
     except Exception as e:  # noqa: BLE001  the model is down, a 4xx, bad JSON: the rules answer at once
