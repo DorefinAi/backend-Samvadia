@@ -380,6 +380,55 @@ def learn_slug_words(args) -> None:
     print(f"written: {out} (running apps read it again on their next slug)")
 
 
+def build_slug_context(args) -> None:
+    """Build the trained slug model's context file (app/services/slug_model.py): each reporter's latest subjects and an
+    index of the last --window-days of typed-slug stories (database + optional older-mail JSON), so the prompt can show
+    REPORTER_USUAL and SIMILAR_PAST. Reads only; writes the file (temp then rename)."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+
+    from app.models import Item
+    from app.services import slug_model, slug_subject
+    from app.services.slug import IST
+
+    with session_scope() as db:
+        rows = db.execute(select(Item.body, Item.parsed, Item.reporter_slug, Item.received_at, Item.sender_contact)
+                          .where(Item.reporter_slug.is_not(None), Item.source != "portal")
+                          .order_by(Item.received_at)).all()
+        db.rollback()
+    stories = [(body or "", (parsed or {}).get("subject") or "", (parsed or {}).get("reporter_name"), slug, at,
+                slug_subject.habit_key(who) or "") for body, parsed, slug, at, who in rows]
+    if args.history:
+        seen = {(s[3].lower(), s[0][:200]) for s in stories}
+        for h in json.loads(Path(args.history).read_text(encoding="utf-8")):
+            key = ((h.get("slug") or "").lower(), (h.get("text") or "")[:200])
+            if key in seen or not h.get("slug") or not h.get("at"):  # a record with no slug or no time is skipped
+                continue
+            seen.add(key)
+            at = datetime.fromisoformat(h["at"].replace("Z", "+00:00"))
+            stories.append((h.get("text") or "", h.get("subject") or "", h.get("rname"), h.get("slug"),
+                            at if at.tzinfo else at.replace(tzinfo=timezone.utc), slug_subject.habit_key(h.get("who")) or ""))
+    stories.sort(key=lambda s: s[4])
+    if not stories:
+        sys.exit("no stories with a typed slug")
+    last = stories[-1][4].astimezone(IST).date()
+    if args.window_days:  # 0 = all, as in learn-slug-words
+        stories = [s for s in stories if s[4].astimezone(IST).date() >= last - timedelta(days=args.window_days)]
+    items = []
+    for text, subject, rname, slug, _, key in stories:
+        words = slug_subject.reporter_words(subject, rname)
+        if words:
+            items.append((slug_subject.opening(slug_subject.clean_lines(slug_subject.hide_slug(text, slug))), words, key))
+    ctx, stem_lists = slug_model.build_context(items)
+    out = Path(args.out) if args.out else slug_model.DEFAULT_CONTEXT
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ctx.to_json(stem_lists), ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(out)
+    print(f"context written: {out}: {len(ctx.subjects)} stories indexed, {len(ctx.usual)} reporters")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     sub = parser.add_subparsers(required=True)
@@ -406,6 +455,11 @@ def main() -> None:
     p.add_argument("--window-days", type=int, default=365, help="learn only from the last N days of stories (0: all)")
     p.add_argument("--out", help="write here instead of the word list the app reads (SLUG_WORDS_FILE or the shipped one)")
     p.set_defaults(fn=learn_slug_words)
+    p = sub.add_parser("build-slug-context", help="the trained slug model's context file (reporter habits, similar stories)")
+    p.add_argument("--history", help="JSON file of older mail, as for learn-slug-words")
+    p.add_argument("--window-days", type=int, default=365)
+    p.add_argument("--out", help="default: slug_model.DEFAULT_CONTEXT (the slug-model cache folder)")
+    p.set_defaults(fn=build_slug_context)
     p = sub.add_parser("portal-login", help="cloud reporter portal logins, by slug code (portal_cloud/README.md)")
     p.add_argument("--code", action="append", required=True, help="a reporter's slug code; repeat for more")
     p.add_argument("--out", help="CSV the new passwords are added to (outside git); required unless --disable")

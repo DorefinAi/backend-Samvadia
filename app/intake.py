@@ -26,7 +26,7 @@ from app.models import (
 )
 from app.services import districts as district_service
 from app.services import district_suggest, duplicates, footage, ftp
-from app.services import slug_llm, slug_subject
+from app.services import slug_llm, slug_model, slug_subject
 from app.services.filenames import kind_of
 from app.services.reporter_slug import folder_slug, parse
 from app.services.slug import IST, SLUG_MAX, STORY_TYPES, SlugError, build_slug, subject_words
@@ -337,7 +337,12 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter) -> str | None:
         rules = slug_subject.pick(text, skip=skip, max_words=get_settings().slug_subject_max_words,
                                   received=item.received_at.astimezone(IST).date(), words=lex, reporter=who)
         words = rules.words
-        if get_settings().slug_llm_enabled:  # the local LLM's words first (slug_llm.py); the rules' when it gives none
+        if get_settings().slug_model_enabled:  # the trained model mixed with the rules (slug_model.py); the rules' when it gives none
+            words = slug_model.pick(rules, reporter=reporter.slug_code or reporter.name,
+                                    city=item.city_code or reporter.city_code, reporter_key=who,
+                                    db_usual=_reporter_usual(db, reporter, item), skip=skip,
+                                    max_words=get_settings().slug_subject_max_words) or words
+        elif get_settings().slug_llm_enabled:  # the local LLM's words first (slug_llm.py); the rules' when it gives none
             words = slug_llm.pick(text, reporter.name, skip, get_settings().slug_subject_max_words,
                                   received=item.received_at.astimezone(IST).date(),
                                   hint=[c.word for c in rules.candidates]) or words
@@ -347,6 +352,29 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter) -> str | None:
     subject = " ".join(words)
     # only words the slug builder keeps: else it would park the story instead of falling back to the headline
     return subject if subject_words(subject) else None
+
+
+def _reporter_usual(db: Session, reporter: Reporter, item: Item) -> list[str]:
+    """The reporter's latest typed slug subjects before this story (newest first, distinct, at most 6): the model's
+    REPORTER_USUAL line. A failed read gives [] (the context file's older subjects are used)."""
+    if not get_settings().slug_model_enabled:
+        return []
+    try:
+        with db.begin_nested():
+            rows = db.execute(select(Item.parsed).where(Item.sender_contact.in_(reporter.email_list or [""]),
+                                                        Item.reporter_slug.is_not(None), Item.id != item.id,
+                                                        Item.received_at < item.received_at)
+                              .order_by(Item.received_at.desc()).limit(40)).scalars().all()
+    except SQLAlchemyError:
+        return []
+    out: list[str] = []
+    for parsed in rows:
+        s = slug_model.subject_text(slug_subject.reporter_words((parsed or {}).get("subject"), reporter.name))
+        if s and s not in out:
+            out.append(s)
+        if len(out) >= slug_model.USUAL_N:
+            break
+    return out
 
 
 def _district_words(db: Session) -> frozenset[str]:

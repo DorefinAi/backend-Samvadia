@@ -71,6 +71,11 @@ class Settings(BaseSettings):
     slug_llm_url: str = "http://localhost:11434"  # Ollama
     slug_llm_model: str = "samvadia-model:latest"
     slug_llm_timeout_seconds: float = 20
+    # The TRAINED slug model (app/services/slug_model.py, Ollama model samvadia-slug) and its mix with the rules; asked
+    # before slug_llm_enabled's stock model. Off: rules (and the stock model if slug_llm_enabled) only.
+    slug_model_enabled: bool = False
+    slug_model_name: str = "samvadia-slug"
+    slug_model_context_file: str = ""  # default C:\vartmaan\data\samvadia-cache\slug-model\context.json
 
     whatsapp_verify_token: str = ""
     whatsapp_app_secret: str = ""
