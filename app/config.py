@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     # The newsroom share mounted on this PC (for example A:\), read in place of the FTP for listings and footage
     # downloads, because the FTP login cannot download. Writes stay limited to FTP_WRITE_ROOT / FOOTAGE_PREVIEW_DIR.
     newsroom_drive_dir: str = ""
+    # Where the separate WhatsApp receiver (app/webhook_receiver.py) keeps deliveries until the worker stores them.
+    # Receiver and worker must use the same folder.
+    whatsapp_spool_dir: str = ".local/whatsapp-spool"
     # Samvadia's own uploads go to FTP_BASE_DIR/<slug>/. Everything outside FTP_WRITE_ROOT is read-only:
     # makedirs, put, rename and delete there are refused in code (app/services/ftp.py).
     ftp_base_dir: str = "/Vartamaan_DND"
