@@ -59,7 +59,7 @@ _LOOSE = ("DDMM", "DD Mon")
 
 # Types as reporters write them -> the contract's types (AV, AVB, PKG, SPL, WT, 121, PTC, GFX, VOXPOP, BYTE,
 # LIVE, TEXT, BRIEF). Intake keeps the ones in slug.STORY_TYPES as the item's story type.
-_TYPES = {"AV": "AV", "AVB": "AVB", "PKG": "PKG", "PKJ": "PKG", "PACKAGE": "PKG", "SPL": "SPL", "SPECIAL": "SPL",
+_TYPES = {"AV": "AV", "AVB": "AVB", "SF": "SF", "PKG": "PKG", "PKJ": "PKG", "PACKAGE": "PKG", "SPL": "SPL", "SPECIAL": "SPL",
           "EXCLUSIVE": "SPL", "EXL": "SPL", "WT": "WT", "WALKTHROUGH": "WT", "121": "121", "PTC": "PTC",
           "GFX": "GFX", "VOXPOP": "VOXPOP", "WOXPOP": "VOXPOP",
           "BYTE": "BYTE", "BYTES": "BYTE", "LIVE": "LIVE", "TEXT": "TEXT", "BRIEF": "BRIEF", "BRIEFS": "BRIEF"}
