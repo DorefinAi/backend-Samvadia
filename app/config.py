@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     # uploads use FTP_USER / FTP_PASSWORD. Its login root may differ, so set FTP_BASE_DIR / FTP_WRITE_ROOT to match.
     ftp_write_user: str = ""
     ftp_write_password: str = ""
+    # The newsroom share mounted on this PC (for example A:\), read in place of the FTP for listings and footage
+    # downloads, because the FTP login cannot download. Writes stay limited to FTP_WRITE_ROOT / FOOTAGE_PREVIEW_DIR.
+    newsroom_drive_dir: str = ""
     # Samvadia's own uploads go to FTP_BASE_DIR/<slug>/. Everything outside FTP_WRITE_ROOT is read-only:
     # makedirs, put, rename and delete there are refused in code (app/services/ftp.py).
     ftp_base_dir: str = "/Vartamaan_DND"

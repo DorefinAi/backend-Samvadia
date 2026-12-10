@@ -539,7 +539,11 @@ def connect_upload() -> Remote:
 
 
 def connect(s: Settings | None = None) -> Remote:
-    s = s or get_settings()
+    if s is None:  # a read connection (listings, footage, previews); uploads pass their own settings
+        s = get_settings()
+        drive = s.newsroom_drive_dir.strip()
+        if drive:
+            return LocalDirRemote(drive)
     if s.ftp_protocol == "sftp":
         return SftpRemote(s)
     if s.ftp_protocol in ("ftp", "ftps"):
