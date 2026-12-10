@@ -529,12 +529,17 @@ class LocalDirRemote:
 
 def connect_upload() -> Remote:
     """Where story files are written: the local FTP_UPLOAD_DIR when set (testing), else the FTP."""
-    folder = get_settings().ftp_upload_dir.strip()
-    return LocalDirRemote(folder) if folder else connect()
-
-
-def connect() -> Remote:
     s = get_settings()
+    folder = s.ftp_upload_dir.strip()
+    if folder:
+        return LocalDirRemote(folder)
+    if s.ftp_write_user and s.ftp_write_password:  # the write login; reads and listings keep the read login
+        return connect(s.model_copy(update={"ftp_user": s.ftp_write_user, "ftp_password": s.ftp_write_password}))
+    return connect(s)
+
+
+def connect(s: Settings | None = None) -> Remote:
+    s = s or get_settings()
     if s.ftp_protocol == "sftp":
         return SftpRemote(s)
     if s.ftp_protocol in ("ftp", "ftps"):

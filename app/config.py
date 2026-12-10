@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     ftp_port: int = 21
     ftp_user: str = ""
     ftp_password: str = ""
+    # A separate login for story uploads, for servers where the read login (listings, footage) cannot write. Both empty:
+    # uploads use FTP_USER / FTP_PASSWORD. Its login root may differ, so set FTP_BASE_DIR / FTP_WRITE_ROOT to match.
+    ftp_write_user: str = ""
+    ftp_write_password: str = ""
     # Samvadia's own uploads go to FTP_BASE_DIR/<slug>/. Everything outside FTP_WRITE_ROOT is read-only:
     # makedirs, put, rename and delete there are refused in code (app/services/ftp.py).
     ftp_base_dir: str = "/Vartamaan_DND"
