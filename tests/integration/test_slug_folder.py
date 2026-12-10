@@ -1,3 +1,4 @@
+import pytest
 """Folder == slug, whole (owner, 8 Dec 2026): the slug the desk sees, items.ftp_folder's last part, the folder written
 under FTP_UPLOAD_DIR (D:\\SamvadiaFTP), the Octopus title and the RSS "FTP:" line all carry the same whole slug.
 Slugs that differ only in letter case share one folder. A slug too long for items.slug is never cut: the story waits
@@ -7,6 +8,8 @@ import uuid
 
 from tests.integration.test_desk_decisions import desk  # noqa: F401  (a fixture)
 from tests.integration.test_upload_on_approve import _closed_story, _feed_text, _run, _state, local_ftp  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("slug_date_always_trusted")
 
 # 92 characters, typed by the reporter: under the old rule anything past 96 was cut; this one must stay whole.
 # items.slug is varchar(160) since 0021: a slug up to 160 is whole, a longer one parks the story for the desk.

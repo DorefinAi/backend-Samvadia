@@ -1,3 +1,4 @@
+import pytest
 """Loaded before any test module imports the app.
 
 - The owner API (/owner/*) is mounted only when OWNER_API_KEY is set at start-up, so tests set a throwaway key here.
@@ -16,3 +17,10 @@ import app.config  # noqa: E402
 
 app.config.Settings.model_config["env_file"] = None
 app.config.get_settings.cache_clear()
+
+
+@pytest.fixture
+def slug_date_always_trusted(monkeypatch):
+    """Tests that keep a fixed date (031226) in the slug while the story arrives "now": trust the slug's date."""
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "slug_date_before_days", 100000)

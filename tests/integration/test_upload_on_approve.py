@@ -8,6 +8,8 @@ import pytest
 
 from tests.integration.test_desk_decisions import desk  # noqa: F401  (a fixture)
 
+pytestmark = pytest.mark.usefixtures("slug_date_always_trusted")
+
 NOW = datetime.now(timezone.utc)
 SLUG = "031226_JPR_CHOMU_BUS_HADSA_AV_RAM"
 

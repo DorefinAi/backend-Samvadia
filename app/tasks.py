@@ -279,15 +279,24 @@ def ftp_upload_failed(db: Session, payload: dict, error: str) -> None:
                   extra={"slug": item.slug, "item_id": str(item.id)})
 
 
+# A date typed in a slug is trusted only this close to the day the story came in (SLUG_DATE_BEFORE_DAYS / _AFTER_DAYS).
+# A reporter's typo (09012026 on 9 Dec, 041026 on 4 Dec) would otherwise make a bogus JAN_2026 or OCT folder on the FTP.
 def _story_day(item: Item):
-    """The day a story is filed under: the date in its slug, else the day it came in (IST)."""
+    """The day a story is filed under: the date in its slug when it is near the day the story came in (a story sent
+    late keeps its own day), else the day it came in (IST)."""
+    came = item.received_at.astimezone(IST).date()
     parsed = (item.parsed or {}).get("date")
     if parsed:
         try:
-            return datetime.fromisoformat(parsed).date()
+            typed = datetime.fromisoformat(parsed).date()
         except ValueError:
-            pass
-    return item.received_at.astimezone(IST).date()
+            return came
+        cfg = get_settings()
+        if -cfg.slug_date_after_days <= (came - typed).days <= cfg.slug_date_before_days:
+            return typed
+        log.warning("slug %s: its date %s is far from the day it came in (%s); filed under %s", item.slug, typed, came,
+                    came, extra={"slug": item.slug, "item_id": str(item.id)})
+    return came
 
 
 def _where_to_save(db: Session, item: Item) -> bool:

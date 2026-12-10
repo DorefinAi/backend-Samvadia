@@ -12,6 +12,8 @@ import pytest
 from tests.integration.test_desk_decisions import desk  # noqa: F401  (a fixture)
 from tests.integration.test_upload_on_approve import _closed_story, _feed_text, _run, _state
 
+pytestmark = pytest.mark.usefixtures("slug_date_always_trusted")
+
 SLUG = "031226_JPR_CHOMU_TEST_AV_RAM"
 
 

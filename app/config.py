@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     # The TRAINED slug model (app/services/slug_model.py, Ollama model samvadia-slug) and its mix with the rules; asked
     # before slug_llm_enabled's stock model. Off: rules (and the stock model if slug_llm_enabled) only.
     slug_model_enabled: bool = False
+    # A date typed in a slug is trusted only this many days before / after the day the story came in (else that day is used)
+    slug_date_before_days: int = 3
+    slug_date_after_days: int = 1
     slug_model_name: str = "samvadia-slug"
     slug_model_context_file: str = ""  # default C:\vartmaan\data\samvadia-cache\slug-model\context.json
 

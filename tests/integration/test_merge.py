@@ -10,6 +10,8 @@ from sqlalchemy import select
 from tests.integration.test_desk_decisions import desk  # noqa: F401  (a fixture)
 from tests.integration.test_upload_on_approve import _run, local_ftp  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("slug_date_always_trusted")
+
 NOW = datetime.now(timezone.utc)
 
 

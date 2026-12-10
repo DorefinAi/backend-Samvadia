@@ -14,6 +14,13 @@ PHONE = "919800003333"
 SLUG = "031226_XYZ_CHOMU_TEST_AV_RAM"  # XYZ: a city token that is no district
 
 
+@pytest.fixture(autouse=True)
+def slug_date_always_trusted(monkeypatch):
+    """These tests keep a fixed date (031226) in the slug while the story arrives "now": trust it whatever today is."""
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "slug_date_before_days", 100000)
+
+
 @pytest.fixture
 def suggest_on(monkeypatch):
     from app.config import get_settings
