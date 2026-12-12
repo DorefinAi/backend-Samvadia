@@ -2,6 +2,7 @@
 pulls them in and pushes their status back. The office only connects out, with the service-role key
 (PORTAL_SUPABASE_URL, PORTAL_SERVICE_KEY). Off unless PORTAL_PULL_ENABLED.
 
+          Portal v2 (one shared login): a submission with a reporter_code goes through take_shared() instead.
 pull()    every PORTAL_PULL_SECONDS (job portal_pull): each new submission becomes a story through the same intake as
           the portal API (app.intake.new_report), with item.conversation_key "portal:<submission id>", so a submission
           is never made twice, even when marking it pulled failed. Marked pulled after the office commit. A submission
@@ -127,6 +128,73 @@ def take(db: Session, sub: dict) -> tuple[Item | None, dict]:
     return item, {"pulled_at": now().isoformat(), "office_item_id": str(item.id), **status_fields(db, item)}
 
 
+def _slug_day(value: str | None, fallback: datetime) -> datetime:
+    """The DDMMYY the database set (Indian time) as a datetime on that day, for build_slug; the story's own time when
+    the value is not a real date."""
+    from app.services.slug import IST
+    try:
+        return datetime.strptime(str(value), "%d%m%y").replace(hour=12, tzinfo=IST)
+    except ValueError:
+        return fallback
+
+
+def take_shared(db: Session, sub: dict) -> tuple[Item | None, dict]:
+    """A portal v2 submission (shared login; the reporter types their own code and picks the district) into the office.
+    Same contract as take(). The slug is the portal's (checked with slug_error), else built here from the typed
+    parts (a Hindi subject: the portal leaves portal_slug empty); when neither works the story waits for the desk. A
+    reporter code that matches no active reporter still goes through, with the code as the sender's name. The
+    district is the one the reporter picked (not the reporter's usual one); the rural place is kept as the story's
+    town (item.sub_location), so the desk sees "Jaipur (Chomu)"."""
+    from app.events import item_changed
+    from app.intake import new_item, same_slug_ci, schedule_finalize
+    from app.services.slug import SlugError, build_slug, slug_error
+
+    key = f"{KEY_PREFIX}{uuid.UUID(str(sub['id']))}"
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": key})
+    item = db.scalar(select(Item).where(Item.source == "portal", Item.conversation_key == key))
+    if item is not None:
+        return item, {"pulled_at": now().isoformat(), "office_item_id": str(item.id), **status_fields(db, item)}
+    headline, body = str(sub["headline"]).strip(), str(sub["body"]).strip()
+    if not headline or not body:
+        raise ValueError("empty headline or story")
+    code = str(sub["reporter_code"]).strip().upper()
+    matches = db.scalars(select(Reporter).where(Reporter.slug_code == code, Reporter.active)).all()
+    reporter = matches[0] if len(matches) == 1 else None
+    received = _received(sub)
+    kind = _story_type(sub.get("story_type"))
+    where = db.get(Location, str(sub["location_code"])) if sub.get("location_code") else None
+    item = new_item(db, source="portal", reporter=reporter,
+                    sender_name=reporter.name if reporter else f"{code} (not on the reporter list)",
+                    sender_contact=(reporter.phone or reporter.email) if reporter else None,
+                    conversation_key=key, received_at=received, headline=headline, body=body)
+    item.slug_subject = (sub.get("slug_subject") or "").strip() or None
+    item.story_type = kind
+    item.city_code = where.code if where else None
+    item.district_code, item.district = (where.code, where) if where else (None, None)
+    if where is not None:
+        item.tag_sources = {**(item.tag_sources or {}), "district": "human"}  # the reporter picked it: not the rules' guess
+    place = (sub.get("location_place") or "").strip()
+    if place:
+        item.sub_location = place[:60]
+    slug = (sub.get("portal_slug") or "").strip() or None
+    if slug and slug_error(slug):
+        log.warning("portal submission %s: portal_slug %r refused (%s); building it here", sub["id"], slug, slug_error(slug))
+        slug = None
+    if slug is None and item.slug_subject and kind and sub.get("location_code"):
+        try:
+            slug = build_slug(_slug_day(sub.get("slug_date"), received), str(sub["location_code"]), item.slug_subject, kind,
+                              code, get_settings().slug_subject_max_words)
+        except SlugError as e:
+            log.warning("portal submission %s: no slug could be built (%s); the desk sets it", sub["id"], e)
+    if slug:
+        item.slug = same_slug_ci(db, item, slug)
+    schedule_finalize(db, item)
+    item_changed(db, item, "item.created", portal=False)
+    log.info("portal submission %s -> item %s (reporter %s)", sub["id"], item.id, "matched" if reporter else "not listed",
+             extra={"item_id": str(item.id)})
+    return item, {"pulled_at": now().isoformat(), "office_item_id": str(item.id), **status_fields(db, item)}
+
+
 def pull(db: Session) -> int:
     """New submissions into the office. Each is committed here before it is marked pulled in the cloud, so a crash
     in between only repeats the mark (take() finds the story by its key). Returns how many were handled."""
@@ -137,7 +205,7 @@ def pull(db: Session) -> int:
         for sub in new_submissions(client):
             heartbeat()  # a long batch is still alive: reset_stale never hands it to a second worker
             try:
-                _, fields = take(db, sub)
+                _, fields = (take_shared if sub.get("reporter_code") else take)(db, sub)
                 db.commit()
             except (KeyError, ValueError, TypeError) as e:  # this submission cannot be read: refuse it, go on
                 db.rollback()
