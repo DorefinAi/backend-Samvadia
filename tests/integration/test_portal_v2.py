@@ -1,7 +1,7 @@
 """Cloud portal v2 (one shared login): the office side of the submissions that carry a reporter_code
 (app/services/portal_cloud.take_shared), against the fake Supabase of test_portal_cloud."""
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from tests.integration.test_duplicates import _reporter
 from tests.integration.test_portal_cloud import _items, _pull, cloud, desk  # noqa: F401  (fixtures)
@@ -13,7 +13,7 @@ def _shared(cloud, **over):  # noqa: F811
         "id": sid, "created_at": datetime.now(timezone.utc).isoformat(), "pulled_at": None,
         "headline": "चौमूं में टैंकर पलटा", "body": "चौमूं में आज सुबह टैंकर पलट गया।", "slug_subject": "tanker overturn",
         "story_type": "121", "status": "sent", "reporter_code": "KAMALKANT", "location_code": "JPR", "location_place": None,
-        "slug_date": datetime.now(timezone.utc).astimezone().strftime("%d%m%y"), "portal_slug": None,
+        "slug_date": datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d%m%y"), "portal_slug": None,
         "portal_reporters": {"office_reporter_id": None, "active": True}, **over}
     return sid
 
@@ -29,30 +29,88 @@ def test_a_shared_login_story_is_pulled_without_a_linked_reporter(desk, cloud): 
     assert cloud.subs[sid]["pulled_at"] and cloud.subs[sid]["status"] in ("received", "with_desk")
 
 
-def test_the_portals_own_slug_is_used_when_it_is_valid(desk, cloud):  # noqa: F811
-    sid = _shared(cloud, portal_slug="121226_JPR_TANKER_OVERTURN_121_KAMALKANT", location_place="Chomu")
+def test_the_portals_own_slug_is_used_when_it_agrees(desk, cloud):  # noqa: F811
+    _reporter("KAMALKANT")
+    day = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d%m%y")
+    sid = _shared(cloud, portal_slug=f"{day}_JPR_TANKER_OVERTURN_121_KAMALKANT", location_place="  Chomu \x00 ")
     assert _pull() == 1
     [item] = _items(sid)
-    assert item.slug == "121226_JPR_TANKER_OVERTURN_121_KAMALKANT" and item.sub_location == "Chomu"
+    assert item.slug == f"{day}_JPR_TANKER_OVERTURN_121_KAMALKANT" and item.sub_location == "Chomu"
 
 
-def test_a_bad_portal_slug_is_rebuilt_not_trusted(desk, cloud):  # noqa: F811
-    sid = _shared(cloud, portal_slug="not a slug")
-    assert _pull() == 1
-    [item] = _items(sid)
-    assert item.slug.endswith("_JPR_TANKER_OVERTURN_121_KAMALKANT")
+def test_a_portal_slug_that_disagrees_with_the_submission_is_rebuilt(desk, cloud):  # noqa: F811
+    _reporter("KAMALKANT")
+    day = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%d%m%y")
+    for bad in ("not a slug", f"{day}_JPR_X_AV_KAMALKANT", f"{day}_UDR_X_121_KAMALKANT", f"{day}_JPR_X_121_SOMEONEELSE",
+                "010101_JPR_X_121_KAMALKANT"):
+        sid = _shared(cloud, portal_slug=bad)
+        assert _pull() == 1
+        [item] = _items(sid)
+        assert item.slug == f"{day}_JPR_TANKER_OVERTURN_121_KAMALKANT", bad
 
 
-def test_a_reporter_code_not_on_the_list_still_goes_through_and_is_flagged(desk, cloud):  # noqa: F811
+def test_a_reporter_code_not_on_the_list_goes_to_the_desk_without_a_slug(desk, cloud):  # noqa: F811
+    from app.db import session_scope
+    from app.intake import finalize
+    from app.models import Item
     sid = _shared(cloud, reporter_code="NOBODYX")
     assert _pull() == 1
     [item] = _items(sid)
-    assert item.reporter_id is None and "not on the reporter list" in item.sender_name
-    assert item.slug.endswith("_121_NOBODYX")  # the code as typed
+    assert item.reporter_id is None and "not on the reporter list" in item.sender_name and item.slug is None
+    assert item.district_code == "JPR"
+    with session_scope() as db:
+        finalize(db, db.get(Item, item.id))
+        assert db.get(Item, item.id).intake_state == "needs_desk" and db.get(Item, item.id).slug is None
     assert cloud.subs[sid]["status"] != "refused"
 
 
+def test_two_reporters_with_one_code_go_to_the_desk(desk, cloud):  # noqa: F811
+    _reporter("TWINCODE")
+    _reporter("TWINCODE")
+    sid = _shared(cloud, reporter_code="TWINCODE")
+    assert _pull() == 1
+    [item] = _items(sid)
+    assert item.reporter_id is None and item.slug is None and "More than one" in (item.intake_note or "")
+
+
+def test_an_unknown_or_inactive_district_gets_no_slug(desk, cloud):  # noqa: F811
+    from app.db import session_scope
+    from app.models import Location
+    _reporter("KAMALKANT")
+    with session_scope() as db:
+        db.merge(Location(code="OFFQQ", name="Switched off", active=False))
+    for code in ("ZZZZZ", "OFFQQ"):
+        sid = _shared(cloud, location_code=code)
+        assert _pull() == 1
+        [item] = _items(sid)
+        assert item.district_code is None and item.slug is None, code
+
+
+def test_a_blank_reporter_code_is_not_refused(desk, cloud):  # noqa: F811
+    sid = _shared(cloud, reporter_code="")
+    assert _pull() == 1
+    [item] = _items(sid)
+    assert item.reporter_id is None and cloud.subs[sid]["status"] != "refused" and cloud.subs[sid]["pulled_at"]
+
+
+def test_a_matched_reporter_is_marked_as_typed_not_verified(desk, cloud):  # noqa: F811
+    _reporter("KAMALKANT")
+    sid = _shared(cloud)
+    _pull()
+    [item] = _items(sid)
+    assert "code typed on the shared login" in item.sender_name and item.sender_contact is None
+
+
+def test_a_wrong_typed_field_is_refused_not_retried_forever(desk, cloud):  # noqa: F811
+    sid = _shared(cloud, location_place=["Chomu"])
+    assert _pull() == 1
+    assert _items(sid) == [] and cloud.subs[sid]["status"] == "refused" and cloud.subs[sid]["pulled_at"]
+    sid = _shared(cloud, headline=None)
+    assert _pull() == 1 and cloud.subs[sid]["status"] == "refused"
+
+
 def test_a_hindi_subject_is_never_refused(desk, cloud):  # noqa: F811
+    _reporter("KAMALKANT")
     sid = _shared(cloud, slug_subject="टैंकर पलटा")
     assert _pull() == 1
     [item] = _items(sid)
@@ -83,6 +141,30 @@ def test_the_old_per_reporter_path_is_unchanged(desk, cloud):  # noqa: F811
     assert _pull() == 1
     [item] = _items(sid)
     assert item.reporter_id == rep
+
+
+def test_nothing_to_send_switches_nothing_off(desk, cloud, monkeypatch):  # noqa: F811
+    import pytest
+    from app.db import session_scope
+    from app.services import portal_cloud
+    cloud.locations["KEEP"] = {"code": "KEEP", "active": True}
+    with session_scope() as db:
+        class _None:
+            def all(self):
+                return []
+        monkeypatch.setattr(db, "scalars", lambda *a, **k: _None())
+        with pytest.raises(ValueError, match="nothing sent"):
+            portal_cloud.sync_locations(db)
+    assert cloud.locations["KEEP"]["active"] is True
+
+
+def test_a_district_switched_off_in_the_portal_stays_off(desk, cloud):  # noqa: F811
+    from app.db import session_scope
+    from app.services import portal_cloud
+    cloud.locations["JPR"] = {"code": "JPR", "active": False}
+    with session_scope() as db:
+        portal_cloud.sync_locations(db)
+    assert cloud.locations["JPR"]["active"] is False
 
 
 def test_the_locations_are_copied_and_bad_codes_reported(desk, cloud):  # noqa: F811

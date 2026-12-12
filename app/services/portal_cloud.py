@@ -139,61 +139,109 @@ def _slug_day(value: str | None, fallback: datetime) -> datetime:
         return fallback
 
 
+def _plain(value: str | None, limit: int = 60) -> str | None:
+    """Typed text kept as one plain line: control characters gone, runs of spaces folded, at most `limit` characters."""
+    cleaned = " ".join("".join(c for c in (value or "") if c.isprintable() or c.isspace()).split())
+    return cleaned[:limit] or None
+
+
+def _portal_slug_agrees(slug: str, sub: dict, where) -> bool:
+    """The portal's slug is used only when it says what the submission says: the day, the picked district, the story
+    type and the typed reporter code. Its subject part is the portal's own words."""
+    from app.services.slug import slug_error
+    if slug_error(slug) or where is None:
+        return False
+    parts = slug.split("_")
+    return (len(parts) >= 5 and parts[0] == str(sub.get("slug_date")) and parts[1] == where.code
+            and parts[-2] == _story_type(sub.get("story_type")) and parts[-1] == (sub.get("reporter_code") or "").strip().upper())
+
+
+def _slug_from(sub: dict, item: Item, where, code: str, received: datetime) -> str | None:
+    """The portal's slug when it agrees with the submission, else one built here from the typed parts (a Hindi subject
+    leaves portal_slug empty); None when neither works: the desk sets it."""
+    from app.services.slug import SlugError, build_slug
+    portal = (sub.get("portal_slug") or "").strip()
+    if portal and _portal_slug_agrees(portal, sub, where):
+        return portal
+    if portal:
+        log.warning("portal submission %s: portal_slug %r does not match the submission; building it here", sub["id"], portal)
+    if where is not None and item.slug_subject and item.story_type:
+        try:
+            return build_slug(_slug_day(sub.get("slug_date"), received), where.code, item.slug_subject, item.story_type, code,
+                              get_settings().slug_subject_max_words)
+        except SlugError as e:
+            log.warning("portal submission %s: no slug could be built (%s); the desk sets it", sub["id"], e)
+    return None
+
+
 def take_shared(db: Session, sub: dict) -> tuple[Item | None, dict]:
     """A portal v2 submission (shared login; the reporter types their own code and picks the district) into the office.
-    Same contract as take(). The slug is the portal's (checked with slug_error), else built here from the typed
-    parts (a Hindi subject: the portal leaves portal_slug empty); when neither works the story waits for the desk. A
-    reporter code that matches no active reporter still goes through, with the code as the sender's name. The
+    Same contract as take(). The slug is the portal's when it agrees with the submission (day, picked district, type,
+    reporter code), else built here from the typed parts (a Hindi subject: the portal leaves portal_slug empty); when
+    neither works the story waits for the desk. A reporter code that matches no single active reporter still goes
+    through, but without a slug: the desk picks the reporter (needs_desk), and the code shows as the sender's name. The
     district is the one the reporter picked (not the reporter's usual one); the rural place is kept as the story's
     town (item.sub_location), so the desk sees "Jaipur (Chomu)"."""
     from app.events import item_changed
     from app.intake import new_item, same_slug_ci, schedule_finalize
-    from app.services.slug import SlugError, build_slug, slug_error
 
     key = f"{KEY_PREFIX}{uuid.UUID(str(sub['id']))}"
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"), {"k": key})
     item = db.scalar(select(Item).where(Item.source == "portal", Item.conversation_key == key))
     if item is not None:
         return item, {"pulled_at": now().isoformat(), "office_item_id": str(item.id), **status_fields(db, item)}
-    headline, body = str(sub["headline"]).strip(), str(sub["body"]).strip()
+    for field in ("headline", "body"):
+        if not isinstance(sub.get(field), str):
+            raise ValueError(f"{field} is not text")
+    headline, body = sub["headline"].strip(), sub["body"].strip()
     if not headline or not body:
         raise ValueError("empty headline or story")
-    code = str(sub["reporter_code"]).strip().upper()
-    matches = db.scalars(select(Reporter).where(Reporter.slug_code == code, Reporter.active)).all()
+    for field in ("reporter_code", "location_code", "location_place", "slug_subject", "story_type", "portal_slug",
+                  "slug_date"):
+        if sub.get(field) is not None and not isinstance(sub[field], str):
+            raise ValueError(f"{field} is not text")
+    code = (sub.get("reporter_code") or "").strip().upper()
+    matches = db.scalars(select(Reporter).where(Reporter.slug_code == code, Reporter.active)).all() if code else []
     reporter = matches[0] if len(matches) == 1 else None
+    if len(matches) > 1:
+        log.warning("portal submission %s: %s active reporters have the code %s; the desk picks one", sub["id"],
+                    len(matches), code)
     received = _received(sub)
     kind = _story_type(sub.get("story_type"))
     where = db.get(Location, str(sub["location_code"])) if sub.get("location_code") else None
-    item = new_item(db, source="portal", reporter=reporter,
-                    sender_name=reporter.name if reporter else f"{code} (not on the reporter list)",
-                    sender_contact=(reporter.phone or reporter.email) if reporter else None,
-                    conversation_key=key, received_at=received, headline=headline, body=body)
+    if where is not None and not where.active:
+        where = None  # an inactive district is not offered: the desk picks one
+    # The code typed on the shared login proves nothing: the story shows it as typed, not as that reporter's own.
+    name = f"{reporter.name} (code typed on the shared login)" if reporter else \
+        (f"{code} (not on the reporter list)" if code else "No reporter code")
+    item = new_item(db, source="portal", reporter=reporter, sender_name=name,
+                    sender_contact=None, conversation_key=key, received_at=received, headline=headline, body=body)
     item.slug_subject = (sub.get("slug_subject") or "").strip() or None
     item.story_type = kind
     item.city_code = where.code if where else None
     item.district_code, item.district = (where.code, where) if where else (None, None)
     if where is not None:
         item.tag_sources = {**(item.tag_sources or {}), "district": "human"}  # the reporter picked it: not the rules' guess
-    place = (sub.get("location_place") or "").strip()
+    place = _plain(sub.get("location_place"))
     if place:
-        item.sub_location = place[:60]
-    slug = (sub.get("portal_slug") or "").strip() or None
-    if slug and slug_error(slug):
-        log.warning("portal submission %s: portal_slug %r refused (%s); building it here", sub["id"], slug, slug_error(slug))
-        slug = None
-    if slug is None and item.slug_subject and kind and sub.get("location_code"):
-        try:
-            slug = build_slug(_slug_day(sub.get("slug_date"), received), str(sub["location_code"]), item.slug_subject, kind,
-                              code, get_settings().slug_subject_max_words)
-        except SlugError as e:
-            log.warning("portal submission %s: no slug could be built (%s); the desk sets it", sub["id"], e)
-    if slug:
-        item.slug = same_slug_ci(db, item, slug)
+        item.sub_location = place
+    if reporter is None:  # an unlisted (or ambiguous) code never gets a slug by itself: finalize parks it for the desk
+        item.intake_note = ("More than one reporter has the code " if len(matches) > 1 else "Reporter code not on the list: ") \
+            + f"{code or '(none)'}. Pick the reporter."
+    else:
+        slug = _slug_from(sub, item, where, code, received)
+        if slug:
+            item.slug = same_slug_ci(db, item, slug)
     schedule_finalize(db, item)
     item_changed(db, item, "item.created", portal=False)
     log.info("portal submission %s -> item %s (reporter %s)", sub["id"], item.id, "matched" if reporter else "not listed",
              extra={"item_id": str(item.id)})
     return item, {"pulled_at": now().isoformat(), "office_item_id": str(item.id), **status_fields(db, item)}
+
+
+def _is_v2(sub: dict) -> bool:
+    """A portal v2 story (shared login): it carries a reporter code or a district. Old per-reporter rows carry neither."""
+    return sub.get("reporter_code") is not None or sub.get("location_code") is not None
 
 
 def pull(db: Session) -> int:
@@ -206,9 +254,9 @@ def pull(db: Session) -> int:
         for sub in new_submissions(client):
             heartbeat()  # a long batch is still alive: reset_stale never hands it to a second worker
             try:
-                _, fields = (take_shared if sub.get("reporter_code") else take)(db, sub)
+                _, fields = (take_shared if _is_v2(sub) else take)(db, sub)
                 db.commit()
-            except (KeyError, ValueError, TypeError) as e:  # this submission cannot be read: refuse it, go on
+            except (KeyError, ValueError, TypeError, AttributeError) as e:  # this submission cannot be read: refuse it, go on
                 db.rollback()
                 log.error("portal submission %s refused, unreadable: %s: %s", sub.get("id"), type(e).__name__, e)
                 fields = _refused("The office could not read this story. Call the desk.")
@@ -333,13 +381,18 @@ def sync_locations(db: Session) -> tuple[list[str], list[str], list[str]]:
         if not PORTAL_CODE.fullmatch(place.code or ""):
             skipped.append(place.code)
             continue
+        if not (place.name or "").strip():
+            skipped.append(f"{place.code} (no name)")
+            continue
+        # no "active" here: a district someone switched off in the portal on purpose stays off
         rows.append({"code": place.code, "name": place.name.strip()[:60], "name_hi": (place.name_hi or "").strip()[:60] or None,
-                     "ftp_folder": (place.ftp_folder or "").strip()[:120] or None, "active": True, "sort": len(rows)})
+                     "ftp_folder": (place.ftp_folder or "").strip()[:120] or None, "sort": len(rows)})
+    if not rows:
+        raise ValueError("No active location with a valid code and a name: nothing sent, and nothing switched off in the portal.")
     sent = {r["code"] for r in rows}
     with _client() as client:
-        if rows:
-            _call(client, "POST", "/portal_locations", params={"on_conflict": "code"}, json=rows,
-                  headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+        _call(client, "POST", "/portal_locations", params={"on_conflict": "code"}, json=rows,
+              headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
         there = _call(client, "GET", "/portal_locations", params={"select": "code", "active": "eq.true"}).json()
         gone = sorted(r["code"] for r in there if r["code"] not in sent)
         for code in gone:

@@ -67,7 +67,8 @@ class FakeCloud:
         if path.endswith("/rest/v1/portal_locations"):
             if request.method == "POST":
                 for row in body:
-                    self.locations[row["code"]] = {**self.locations.get(row["code"], {}), **row}
+                    self.locations[row["code"]] = {**({} if row["code"] in self.locations else {"active": True}),
+                                                   **self.locations.get(row["code"], {}), **row}
                 return httpx.Response(201)
             if request.method == "GET":
                 return httpx.Response(200, json=[{"code": c} for c, r in self.locations.items() if r.get("active")])
