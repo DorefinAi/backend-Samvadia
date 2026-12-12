@@ -217,6 +217,21 @@ def reporter_login(args) -> None:
     print(f"Reporter login {args.username.lower()} created for {reporter.name}.")
 
 
+def portal_locations(args) -> None:
+    """Copy the office's active locations to the cloud portal's district list (portal v2)."""
+    from app.services import portal_cloud
+    with session_scope() as db:
+        try:
+            sent, skipped, gone = portal_cloud.sync_locations(db)
+        except (ValueError, portal_cloud.CloudError, portal_cloud.CloudRefused) as e:
+            sys.exit(str(e))
+    print(f"{len(sent)} districts sent to the portal.")
+    if skipped:
+        print(f"Skipped (the portal needs 2-5 capital letters): {', '.join(skipped)}")
+    if gone:
+        print(f"Switched off in the portal (not active here any more): {', '.join(gone)}")
+
+
 def portal_login(args) -> None:
     """Cloud portal logins (portal_cloud/README.md), by slug code. New passwords go only to --out, a CSV the desk
     chief hands out from; they are never printed. --out must be outside every git repository."""
@@ -460,6 +475,8 @@ def main() -> None:
     p.add_argument("--window-days", type=int, default=365)
     p.add_argument("--out", help="default: slug_model.DEFAULT_CONTEXT (the slug-model cache folder)")
     p.set_defaults(fn=build_slug_context)
+    p = sub.add_parser("portal-locations", help="copy the office's active locations to the cloud portal's district list")
+    p.set_defaults(fn=portal_locations)
     p = sub.add_parser("portal-login", help="cloud reporter portal logins, by slug code (portal_cloud/README.md)")
     p.add_argument("--code", action="append", required=True, help="a reporter's slug code; repeat for more")
     p.add_argument("--out", help="CSV the new passwords are added to (outside git); required unless --disable")

@@ -15,6 +15,7 @@ Cloud errors: a network error, a timeout, 408, 429 or a 5xx is CloudError (the j
 4xx is CloudRefused (wrong key, missing table, bad request): the job fails, visibly, on the ops page.
 """
 import logging
+import re
 import uuid
 from datetime import datetime
 
@@ -311,6 +312,40 @@ def queue_push(db: Session, item: Item) -> None:
     for member_id in db.scalars(select(Item.id).where(Item.merged_into == item.id, Item.source == "portal",
                                                       Item.conversation_key.startswith(KEY_PREFIX)).order_by(Item.id)):
         _queue_one(db, member_id)
+
+
+# --- districts (python -m app.cli portal-locations) ----------------------------------------------------------------
+
+PORTAL_CODE = re.compile(r"^[A-Z]{2,5}$")  # portal_locations.code check
+
+
+def sync_locations(db: Session) -> tuple[list[str], list[str], list[str]]:
+    """Copy the office's active locations to the portal's districts list (portal_locations: code, name, name_hi,
+    ftp_folder), where the reporter picks the district. A code the portal cannot hold (not 2-5 capital letters) is
+    skipped and reported. Districts in the portal that the office no longer has active are switched off there (never
+    deleted: old stories point at them). Returns (sent, skipped, switched off)."""
+    s = get_settings()
+    if not (s.portal_supabase_url and s.portal_service_key):
+        raise ValueError("Set PORTAL_SUPABASE_URL and PORTAL_SERVICE_KEY first.")
+    places = db.scalars(select(Location).where(Location.active).order_by(Location.name, Location.code)).all()
+    rows, skipped = [], []
+    for place in places:
+        if not PORTAL_CODE.fullmatch(place.code or ""):
+            skipped.append(place.code)
+            continue
+        rows.append({"code": place.code, "name": place.name.strip()[:60], "name_hi": (place.name_hi or "").strip()[:60] or None,
+                     "ftp_folder": (place.ftp_folder or "").strip()[:120] or None, "active": True, "sort": len(rows)})
+    sent = {r["code"] for r in rows}
+    with _client() as client:
+        if rows:
+            _call(client, "POST", "/portal_locations", params={"on_conflict": "code"}, json=rows,
+                  headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+        there = _call(client, "GET", "/portal_locations", params={"select": "code", "active": "eq.true"}).json()
+        gone = sorted(r["code"] for r in there if r["code"] not in sent)
+        for code in gone:
+            _call(client, "PATCH", "/portal_locations", params={"code": f"eq.{code}"}, json={"active": False},
+                  headers={"Prefer": "return=minimal"})
+    return sorted(sent), skipped, gone
 
 
 # --- logins (python -m app.cli portal-login) ---------------------------------------------------------------------

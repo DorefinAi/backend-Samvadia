@@ -83,3 +83,26 @@ def test_the_old_per_reporter_path_is_unchanged(desk, cloud):  # noqa: F811
     assert _pull() == 1
     [item] = _items(sid)
     assert item.reporter_id == rep
+
+
+def test_the_locations_are_copied_and_bad_codes_reported(desk, cloud):  # noqa: F811
+    from app.db import session_scope
+    from app.models import Location
+    from app.services import portal_cloud
+    with session_scope() as db:
+        db.add(Location(code="X1", name="Bad code", active=True))
+        db.add(Location(code="OFFZZ", name="Off", active=False))
+        db.flush()
+        sent, skipped, gone = portal_cloud.sync_locations(db)
+        assert "JPR" in sent and "X1" in skipped and "OFFZZ" not in sent
+    assert "JPR" in cloud.locations and cloud.locations["JPR"]["active"] is True
+    assert cloud.locations["JPR"]["name"] and "X1" not in cloud.locations
+
+
+def test_a_district_the_office_dropped_is_switched_off_in_the_portal(desk, cloud):  # noqa: F811
+    from app.db import session_scope
+    from app.services import portal_cloud
+    cloud.locations["OLDX"] = {"code": "OLDX", "active": True}
+    with session_scope() as db:
+        _, _, gone = portal_cloud.sync_locations(db)
+    assert gone == ["OLDX"] and cloud.locations["OLDX"]["active"] is False

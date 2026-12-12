@@ -23,6 +23,7 @@ class FakeCloud:
         self.fail_patch = False
         self.status = None  # every call answers this HTTP status
         self.fail_profile = False
+        self.locations: dict[str, dict] = {}
 
     def add(self, reporter_id, *, active=True, **text) -> str:
         sid = str(uuid.uuid4())
@@ -62,6 +63,16 @@ class FakeCloud:
                 for p in self.profiles.values():
                     if p["username"] == params["username"].removeprefix("eq."):
                         p.update(body)
+                return httpx.Response(204)
+        if path.endswith("/rest/v1/portal_locations"):
+            if request.method == "POST":
+                for row in body:
+                    self.locations[row["code"]] = {**self.locations.get(row["code"], {}), **row}
+                return httpx.Response(201)
+            if request.method == "GET":
+                return httpx.Response(200, json=[{"code": c} for c, r in self.locations.items() if r.get("active")])
+            if request.method == "PATCH":
+                self.locations[params["code"].removeprefix("eq.")].update(body)
                 return httpx.Response(204)
         if "/auth/v1/admin/users" in path:
             if request.method == "POST":
