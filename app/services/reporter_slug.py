@@ -57,15 +57,15 @@ _LEAD_WORD = re.compile(r"([A-Za-z]{2,14}\d{0,3})[\s_\-]+", _A)
 _STRONG = ("DDMMYY", "DDMMYYYY", "DD0MM0YY", "DD.MM.YYYY", "DD-MM-YYYY", "DD,,MM,,YY")
 _LOOSE = ("DDMM", "DD Mon")
 
-# Types as reporters write them -> the contract's types (AV, AVB, PKG, SPL, WT, 121, PTC, GFX, VOXPOP, BYTE,
+# Types as reporters write them -> the contract's types (AV, AVB, PKG, SF, SPL, WT, 121, PTC, GFX, VOXPOP, BYTE,
 # LIVE, TEXT, BRIEF). Intake keeps the ones in slug.STORY_TYPES as the item's story type.
 _TYPES = {"AV": "AV", "AVB": "AVB", "SF": "SF", "PKG": "PKG", "PKJ": "PKG", "PACKAGE": "PKG", "SPL": "SPL", "SPECIAL": "SPL",
-          "EXCLUSIVE": "SPL", "EXL": "SPL", "WT": "WT", "WALKTHROUGH": "WT", "121": "121", "PTC": "PTC",
+          "EXCLUSIVE": "SPL", "EXL": "SPL", "WT": "WT", "WALKTHROUGH": "WT", "121": "121", "OTO": "121", "PTC": "PTC",
           "GFX": "GFX", "VOXPOP": "VOXPOP", "WOXPOP": "VOXPOP",
           "BYTE": "BYTE", "BYTES": "BYTE", "LIVE": "LIVE", "TEXT": "TEXT", "BRIEF": "BRIEF", "BRIEFS": "BRIEF"}
 # Also plain words ("CM BYTE", "LIVE telecast"): a type only when the slug has no other type, so
 # ..._AV_BYTE_RAMESH stays AV and ..._BYTE_RAMESH is BYTE.
-_WEAK_TYPES = {"BYTE", "LIVE", "TEXT", "BRIEF"}
+_WEAK_TYPES = {"BYTE", "LIVE", "TEXT", "BRIEF", "121"}  # 121 is also a plain number ("121 cases")
 _TYPE_MODIFIERS = {"VOKTHRU", "WOKTHRU", "VOKTRU", "WALKTHRU", "BYTE", "BYTES", "VISUAL", "VISUALS", "FEED",
                    "SCRIPT"}  # ..._AVVVBBB_SCRIPT_WAJAHAT: the name is WAJAHAT
 # Labels some desks put on a slug that are neither a place nor a name: Visual_241126_..., MUST_241126_...,

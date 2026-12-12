@@ -26,7 +26,7 @@ PRIORITIES = ("normal", "high", "breaking")
 # Same list as assignment-desk/src/lib/slug.ts CATEGORIES
 CATEGORIES = ("Politics", "Crime", "Accident", "Courts", "Civic", "Education", "Weather", "Health", "Business",
               "Agriculture", "Sports", "Entertainment")
-STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF")
+STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF", "121")
 # collecting: messages/files still arriving · needs_desk: slug cannot be built (unknown sender,
 # no usable subject); intake_note says why · uploading: slug built, files going to FTP
 # on_ftp: done · ftp_failed: retries used up

@@ -180,3 +180,29 @@ def test_pick_leaves_out_the_district_and_the_reporter_name():
 
 def test_pick_is_the_same_every_time():
     assert slug_subject.pick(STORIES[0]).words == slug_subject.pick(STORIES[0]).words
+
+
+# ---------------------------------------------------------------- story type 121 (one to one)
+def test_121_is_a_house_type_and_builds_and_parses_back():
+    from app import models
+    assert "121" in S.STORY_TYPES and S.STORY_TYPES == models.STORY_TYPES
+    slug = S.build_slug(AT, "JPR", "tanker overturn", "121", "KAMALKANT")
+    assert slug == "111226_JPR_TANKER_OVERTURN_121_KAMALKANT" and S.slug_error(slug) is None
+    got = parse(slug, received=date(2026, 12, 11))
+    assert got is not None and got.type == "121" and got.reporter_name == "KAMALKANT"
+
+
+@pytest.mark.parametrize("text", ["ONE TO ONE", "OTO", "121"])
+def test_one_to_one_spellings_read_as_121(text):
+    got = parse(f"111226_JPR_RAIN_{text.replace(' ', '_')}_RAM", received=date(2026, 12, 11))
+    assert got is not None and got.type == "121"
+
+
+def test_121_inside_a_subject_does_not_hide_the_real_type():
+    got = parse("111226_JPR_121_CASES_AV_RAM", received=date(2026, 12, 11))
+    assert got is not None and got.type == "AV" and got.reporter_name == "RAM"
+    assert S.slug_error("111226_JPR_121_CASES_AV_RAM") is None
+
+
+def test_121_alone_after_a_loose_date_is_not_a_slug():
+    assert parse("3 May 121 villages", received=date(2026, 12, 11)) is None
