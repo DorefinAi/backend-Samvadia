@@ -204,5 +204,11 @@ def test_121_inside_a_subject_does_not_hide_the_real_type():
     assert S.slug_error("111226_JPR_121_CASES_AV_RAM") is None
 
 
+@pytest.mark.parametrize("text", ["JPR_RAIN_121_RAM", "JPR_RAIN_OTO_RAM", "JPR_RAIN_ONE_TO_ONE_RAM"])
+def test_undated_one_to_one_slugs_still_parse(text):
+    got = parse(text, received=date(2026, 12, 11))
+    assert got is not None and got.type == "121" and got.reporter_name == "RAM"
+
+
 def test_121_alone_after_a_loose_date_is_not_a_slug():
     assert parse("3 May 121 villages", received=date(2026, 12, 11)) is None

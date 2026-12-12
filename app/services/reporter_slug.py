@@ -65,7 +65,10 @@ _TYPES = {"AV": "AV", "AVB": "AVB", "SF": "SF", "PKG": "PKG", "PKJ": "PKG", "PAC
           "BYTE": "BYTE", "BYTES": "BYTE", "LIVE": "LIVE", "TEXT": "TEXT", "BRIEF": "BRIEF", "BRIEFS": "BRIEF"}
 # Also plain words ("CM BYTE", "LIVE telecast"): a type only when the slug has no other type, so
 # ..._AV_BYTE_RAMESH stays AV and ..._BYTE_RAMESH is BYTE.
-_WEAK_TYPES = {"BYTE", "LIVE", "TEXT", "BRIEF", "121"}  # 121 is also a plain number ("121 cases")
+_WEAK_TYPES = {"BYTE", "LIVE", "TEXT", "BRIEF"}
+# 121 is also a plain number ("121 cases"): a real type in a built slug, but it does not make a loose-dated headline a slug,
+# and a word type (AV, PKG ...) wins over it when a line has both.
+_NUMBER_TYPES = {"121"}
 _TYPE_MODIFIERS = {"VOKTHRU", "WOKTHRU", "VOKTRU", "WALKTHRU", "BYTE", "BYTES", "VISUAL", "VISUALS", "FEED",
                    "SCRIPT"}  # ..._AVVVBBB_SCRIPT_WAJAHAT: the name is WAJAHAT
 # Labels some desks put on a slug that are neither a place nor a name: Visual_241126_..., MUST_241126_...,
@@ -292,7 +295,7 @@ def _find_type(toks: list[str], start: int) -> tuple[str, int, int] | None:
             i += hit[1]
         else:
             i += 1
-    found = [f for f in found if f[0] not in _WEAK_TYPES] or found
+    found = [f for f in found if f[0] not in _WEAK_TYPES | _NUMBER_TYPES] or [f for f in found if f[0] not in _WEAK_TYPES] or found
     if not found:
         return None
     with_name = [f for f in found if f[1] + f[2] < len(toks) and not _DEVANAGARI.search(toks[f[1] + f[2]])]
@@ -408,6 +411,8 @@ def _parse_one(text: str, source: str, received: date | None, aliases, hindi) ->
         # a weak type is a plain word ("LIVE updates", "TEXT alerts"): after a loose or unreadable date it does
         # not make a headline a slug; only a real type or a line built with separators does
         strong_typed = typed if typed and typed[0] not in _WEAK_TYPES else None
+        if strong_typed and strong_typed[0] in _NUMBER_TYPES and style in _LOOSE:
+            strong_typed = None  # "3 May 121 villages"
         if style is None and (strong_typed is None or len(after) < 2):
             return None  # "2026 elections results": digits that are not a date, and no story type
         hindi_place = any(unicodedata.normalize("NFC", t) in hindi for t in after[:3])
