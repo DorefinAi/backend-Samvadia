@@ -8,6 +8,7 @@ database: the worker (app/services/whatsapp_spool.py) stores the spooled deliver
 on the API does, and keeps any it cannot store yet. Meta's verify handshake (GET) is answered here too.
 """
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -20,6 +21,8 @@ from fastapi.responses import PlainTextResponse
 
 from app.config import get_settings
 from app.services import whatsapp
+
+MAX_BODY = 5 * 1024 * 1024  # Meta deliveries are a few KB; a signed body this large is not one
 
 app = FastAPI(title="Samvadia WhatsApp receiver", docs_url=None, redoc_url=None, openapi_url=None)
 log = logging.getLogger("whatsapp_receiver")
@@ -56,14 +59,18 @@ def health() -> str:
 def verify(mode: str = Query("", alias="hub.mode"), token: str = Query("", alias="hub.verify_token"),
            challenge: str = Query("", alias="hub.challenge")):
     expected = get_settings().whatsapp_verify_token
-    if mode == "subscribe" and expected and token == expected:
+    if mode == "subscribe" and expected and hmac.compare_digest(token.encode(), expected.encode()):
         return challenge
     raise HTTPException(403, "Verification failed.")
 
 
 @app.post("/webhooks/whatsapp")
 async def receive(request: Request):
+    if int(request.headers.get("content-length") or 0) > MAX_BODY:
+        raise HTTPException(413, "Too large.")
     raw = await request.body()
+    if len(raw) > MAX_BODY:
+        raise HTTPException(413, "Too large.")
     if not whatsapp.verify_signature(get_settings().whatsapp_app_secret, raw, request.headers.get("X-Hub-Signature-256")):
         log.error("WhatsApp webhook refused: bad signature (check WHATSAPP_APP_SECRET); %s bytes", len(raw))
         raise HTTPException(401, "Bad signature.")

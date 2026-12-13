@@ -44,8 +44,21 @@ create table if not exists public.submissions (
 create index if not exists submissions_to_pull on public.submissions (created_at) where pulled_at is null;
 create index if not exists submissions_mine on public.submissions (user_id, created_at desc);
 
+-- The reporter's district picker. The office syncs active locations with portal-locations.
+create table if not exists public.portal_locations (
+  code       text primary key check (code ~ '^[A-Z]{2,5}$'),
+  name       text not null check (char_length(btrim(name)) between 1 and 60),
+  name_hi    text check (char_length(name_hi) <= 60),
+  ftp_folder text check (char_length(ftp_folder) <= 120),
+  sort       integer not null default 0,
+  active     boolean not null default true,
+  created_at timestamptz not null default now()
+);
+create index if not exists portal_locations_active_sort on public.portal_locations (sort, name) where active;
+
 alter table public.portal_reporters enable row level security;
 alter table public.submissions enable row level security;
+alter table public.portal_locations enable row level security;
 
 -- A reporter sees their own profile and their own stories, nothing else. The office uses the service-role key,
 -- which bypasses these rules.
@@ -67,3 +80,8 @@ revoke all on public.submissions from anon, authenticated;
 grant select on public.portal_reporters to authenticated;
 grant select on public.submissions to authenticated;
 grant insert (client_id, headline, body, slug_subject, story_type, notes, urgent) on public.submissions to authenticated;
+
+drop policy if exists "active locations" on public.portal_locations;
+create policy "active locations" on public.portal_locations for select to authenticated using (active);
+revoke all on public.portal_locations from anon, authenticated;
+grant select on public.portal_locations to authenticated;

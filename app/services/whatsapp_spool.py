@@ -15,11 +15,13 @@ from app.config import get_settings
 log = logging.getLogger("whatsapp_spool")
 
 _MAX_PER_RUN = 200
+_MAX_TRIES = 20  # a delivery that fails this many runs in a row is set aside in bad/, so it cannot block the ones behind it
+_tries: dict[str, int] = {}
 
 
 def drain() -> int:
-    """Store the spooled deliveries, oldest first. Returns how many were stored. Stops at the first delivery it cannot
-    store (the database is probably down), so the order is kept and the rest wait."""
+    """Store the spooled deliveries, oldest first. Returns how many were stored. A delivery that cannot be stored stays
+    for the next run; three failures before any success mean the database is down, so it stops."""
     folder = Path(get_settings().whatsapp_spool_dir)
     if not folder.is_dir():
         return 0
@@ -29,6 +31,7 @@ def drain() -> int:
     from app.api.webhooks import _store  # late: a worker without WhatsApp never loads it
 
     stored = 0
+    failed: list[Path] = []
     for path in files:
         try:
             payload = json.loads(path.read_bytes())
@@ -44,9 +47,23 @@ def drain() -> int:
             _store(payload)
         except Exception:
             log.exception("could not store spooled delivery %s; it stays for the next run", path.name)
-            break
+            failed.append(path)
+            if not stored and len(failed) >= 3:
+                failed = []  # three in a row and nothing stored: the database is down, not the deliveries
+                break
+            continue
+        _tries.pop(path.name, None)
         path.unlink(missing_ok=True)
         stored += 1
+    # A failure only counts against a delivery when others were stored in the same run (so it is the delivery, not the DB).
+    for path in failed if stored else []:
+        _tries[path.name] = _tries.get(path.name, 0) + 1
+        if _tries[path.name] >= _MAX_TRIES:
+            bad = folder / "bad"
+            bad.mkdir(exist_ok=True)
+            path.replace(bad / path.name)
+            _tries.pop(path.name, None)
+            log.error("spooled delivery %s failed %s runs in a row: moved to bad/", path.name, _MAX_TRIES)
     if stored:
         log.info("stored %s spooled WhatsApp deliveries", stored)
     return stored
