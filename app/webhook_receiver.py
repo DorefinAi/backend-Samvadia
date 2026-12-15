@@ -38,7 +38,7 @@ def spool(raw: bytes) -> Path:
     """Write one delivery so that a reader never sees half of it: a temp name first, then an atomic rename. The name
     sorts by arrival time, so deliveries are stored in the order Meta sent them."""
     folder = spool_dir()
-    name = f"{time.time_ns()}_{hashlib.sha256(raw).hexdigest()[:10]}.json"
+    name = f"{time.time_ns()}_{hashlib.sha256(raw).hexdigest()[:10]}_{uuid.uuid4().hex[:6]}.json"  # the tail: two identical deliveries in one clock tick never share a name
     tmp = folder / f".{name}.{uuid.uuid4().hex}.tmp"
     with open(tmp, "wb") as f:
         f.write(raw)
