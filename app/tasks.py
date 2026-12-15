@@ -371,7 +371,7 @@ def _where_to_save_arrival(db: Session, item: Item) -> None:
         except Exception as e:
             raise RetryLater(300, f"FTP not reachable to read the district's folders: {type(e).__name__}: {e}") from e
         try:
-            words = " ".join(x for x in (item.slug, (item.parsed or {}).get("city_token")) if x)
+            words = " ".join(x for x in (item.slug, item.sub_location, (item.parsed or {}).get("city_token")) if x)
             spot = save_place.place(lister, top[1:], _story_day(item), item.slug, slug_words=words, fallback_root=fallback)
         finally:
             lister.remote.close()
