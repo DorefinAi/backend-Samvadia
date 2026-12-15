@@ -218,6 +218,7 @@ def take_shared(db: Session, sub: dict) -> tuple[Item | None, dict]:
                     sender_contact=None, conversation_key=key, received_at=received, headline=headline, body=body)
     item.slug_subject = (sub.get("slug_subject") or "").strip() or None
     item.story_type = kind
+    item.arrival_save = True  # its text is saved in Vartamaan_DND when the story closes (tasks._where_to_save_arrival)
     item.city_code = where.code if where else None
     item.district_code, item.district = (where.code, where) if where else (None, None)
     if where is not None:

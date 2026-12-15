@@ -253,6 +253,9 @@ class Item(Base):
     slug: Mapped[str | None] = mapped_column(String(160))  # not unique: one slug, one FTP folder (160 since 0021)
     slug_edited: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
     ftp_folder: Mapped[str | None] = mapped_column(Text)
+    # Portal v2 stories are saved on arrival, before the desk decides, in Vartamaan_DND laid out like the district's own
+    # folders (0023); the approve step then leaves them where they are.
+    arrival_save: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
     intake_state: Mapped[str] = mapped_column(String(24), nullable=False, server_default="collecting", default="collecting")
     intake_note: Mapped[str | None] = mapped_column(Text)
     review_state: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending", default="pending")

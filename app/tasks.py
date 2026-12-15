@@ -91,7 +91,9 @@ def _ftp_upload(db: Session, payload: dict) -> None:
     if not get_settings().ftp_host and not get_settings().ftp_upload_dir:  # not set up yet: wait for FTP_HOST
         raise RetryLater(300, "FTP_HOST is not set")
     if not item.ftp_folder:
-        if get_settings().ftp_upload_on == "approve":
+        if item.arrival_save:
+            _where_to_save_arrival(db, item)
+        elif get_settings().ftp_upload_on == "approve":
             if not _where_to_save(db, item):
                 return  # the reporter's footage is on the FTP: nothing saved, the story is in the feed
         else:
@@ -156,6 +158,8 @@ def _ftp_upload(db: Session, payload: dict) -> None:
                     log.warning("storage delete failed for %s: %s", media.id, e,
                                 extra={"slug": item.slug, "item_id": str(item.id)})
                     db.rollback()
+            if item.arrival_save:
+                _write_story_text(db, item, remote, folder, taken, workdir)
         finally:
             remote.close()
             shutil.rmtree(workdir, ignore_errors=True)
@@ -347,6 +351,63 @@ def _where_to_save(db: Session, item: Item) -> bool:
     finally:
         if lister is not None:
             lister.remote.close()
+
+
+def _where_to_save_arrival(db: Session, item: Item) -> None:
+    """A portal v2 story, on arrival (owner, 15 Dec 2026): its folder is Vartamaan_DND/<District>/..., laid out the way that
+    district names its own folders on the newsroom FTP (save_place reads them), but inside FTP_WRITE_ROOT, so it
+    needs no write permission in the district's own folders. No district, or one the FTP does not have: Vartamaan_DND/<slug>.
+    Approving the story later leaves the files where they are."""
+    from app.services import save_place
+
+    fallback = get_settings().ftp_base_dir
+    district = item.district.ftp_folder if item.district is not None else None
+    top = ftp._write_root_for(district) if district else None
+    folder = posixpath.join(fallback, item.slug)
+    how = "fallback"
+    if top and (get_settings().ftp_host or get_settings().newsroom_drive_dir):
+        try:
+            lister = footage.Lister(ftp.connect(), ttl=0)
+        except Exception as e:
+            raise RetryLater(300, f"FTP not reachable to read the district's folders: {type(e).__name__}: {e}") from e
+        try:
+            words = " ".join(x for x in (item.slug, (item.parsed or {}).get("city_token")) if x)
+            spot = save_place.place(lister, top[1:], _story_day(item), item.slug, slug_words=words, fallback_root=fallback)
+        finally:
+            lister.remote.close()
+        if spot.how != "fallback" and spot.folder.startswith(top + "/"):
+            # the district's layout, moved under the write root: /Jaipur/DEC/121226/SLUG -> /Vartamaan_DND/Jaipur/DEC/121226/SLUG
+            folder, how = posixpath.join(fallback, spot.folder[1:]), spot.how
+    item.ftp_folder = ftp.clean_path(folder)
+    ftp.check_writable(item.ftp_folder)
+    log.info("slug %s: saving on arrival in %s (%s)", item.slug, item.ftp_folder, how,
+             extra={"slug": item.slug, "item_id": str(item.id)})
+
+
+def _write_story_text(db: Session, item: Item, remote: ftp.Remote, folder: str, taken: set[str], workdir: str) -> None:
+    """The story's own text (headline, then the story) as <SLUG>.txt in its folder. Written once: a retry finds a file of
+    the same size under the name it wrote and leaves it; a name someone else took gets the next free one."""
+    body = f"{item.headline}\n\n{item.body}\n".encode("utf-8-sig")
+    base = f"{item.slug}.txt"
+    local = os.path.join(workdir, "story.txt")
+    with open(local, "wb") as f:
+        f.write(body)
+    name = base
+    for _ in range(_NAME_TRIES):
+        target = ftp.clean_path(posixpath.join(folder, name))
+        have = remote.size(target) if name.lower() in {n.lower() for n in taken} else None
+        if have == len(body):
+            return  # written by an earlier try
+        if have is None:
+            try:
+                ftp.write_once(remote, local, target, len(body), present=False)
+                taken.add(name)
+                return
+            except ftp.NameTaken:
+                pass
+        taken.add(name)
+        name = unique_name(base, taken)
+    raise RetryLater(60, f"no free name for {base} in {folder}")
 
 
 def ftp_rename(db: Session, payload: dict) -> None:
