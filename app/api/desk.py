@@ -17,7 +17,7 @@ from app.config import get_settings
 from app.db import get_db
 from app.events import item_changed
 from app.intake import (MagicBusy, _picked_subject, slug_choices, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
-                         slug_for, start_upload)
+                         slug_for, start_move, start_upload, moves_on_approve)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
 from app.brain import tags as brain_tags
@@ -619,6 +619,8 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
     elif at_approve and body.no_district and not district_suggest.decided(item):
         _decide_district(db, caller, item, None)
     item.review_state, item.reject_reason, item.reject_note, item.duplicate_of = "approved", None, None, None
+    if moves_on_approve(item) and item.intake_state == "on_ftp":
+        start_move(db, item)  # the folder goes to the district's real place first; the feed follows
     story = create_story(db, item, caller.user, "original")
     # FTP_UPLOAD_ON=approve: the files go now, and the story follows once they land. A story whose earlier upload failed
     # is tried again too, so an approved story never waits on a failure nobody retried.

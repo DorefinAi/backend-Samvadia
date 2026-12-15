@@ -622,6 +622,18 @@ def finalize(db: Session, item: Item) -> None:
     start_upload(db, item)
 
 
+def moves_on_approve(item: Item) -> bool:
+    """A portal v2 story saved on arrival moves to its district's real folder when it is approved (PORTAL_MOVE_ON_APPROVE)."""
+    return bool(item.arrival_save and get_settings().portal_move_on_approve)
+
+
+def start_move(db: Session, item: Item) -> None:
+    """Queue the move of an approved portal story's folder (app/tasks.py portal_move). The story waits out of the feed."""
+    item.intake_state, item.intake_note = "uploading", None
+    enqueue(db, "portal_move", {"item_id": str(item.id)}, dedupe_key=f"portal_move:{item.id}", max_attempts=8)
+    item_changed(db, item)
+
+
 def start_upload(db: Session, item: Item) -> None:
     """Queue the FTP upload of a story whose slug is built."""
     item.intake_state, item.intake_note = "uploading", None

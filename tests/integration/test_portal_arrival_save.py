@@ -127,3 +127,119 @@ def test_a_district_the_ftp_does_not_have_falls_back(desk, cloud, folders):  # n
     _close_and_upload(item.id)
     state, slug, folder = _state(item.id)
     assert state == "on_ftp" and folder == f"/Vartamaan_DND/{slug}"
+
+
+# ---------------------------------------------------------------- the move at approval (PORTAL_MOVE_ON_APPROVE)
+@pytest.fixture
+def live_like(tmp_path, monkeypatch):
+    """The newsroom drive is also where story uploads go (A:\\ holds Vartamaan_DND and the district folders)."""
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.models import Location
+    s = get_settings()
+    drive = tmp_path / "A"
+    (drive / "JAIPUR" / "DEC" / (datetime.now(IST) - timedelta(days=1)).strftime("%d%m%y")).mkdir(parents=True)
+    for k, v in {"ftp_upload_on": "approve", "ftp_upload_dir": str(drive), "newsroom_drive_dir": str(drive),
+                 "ftp_write_root": "/Vartamaan_DND", "ftp_base_dir": "/Vartamaan_DND", "ftp_host": "",
+                 "portal_move_on_approve": True}.items():
+        monkeypatch.setattr(s, k, v)
+    with session_scope() as db:
+        was = db.get(Location, "JPR").ftp_folder
+        db.get(Location, "JPR").ftp_folder = "JAIPUR"
+    yield drive
+    with session_scope() as db:
+        db.get(Location, "JPR").ftp_folder = was
+
+
+def _arrive(cloud, drive, **over):
+    _reporter("KAMALKANT")
+    sid = _shared(cloud, **over)
+    _pull()
+    [item] = _items(sid)
+    _close_and_upload(item.id)
+    state, slug, folder = _state(item.id)
+    (drive / folder.lstrip("/") / "v.mp4").write_bytes(b"video")  # the reporter's own upload, beside the text
+    return item.id, slug, folder
+
+
+def _run_jobs():
+    from app.jobs import run_one
+    while run_one(["media"]):
+        pass
+
+
+def _stories(item_id):
+    from sqlalchemy import select
+    from app.db import session_scope
+    from app.models import Story
+    with session_scope() as db:
+        return [s.state for s in db.scalars(select(Story).where(Story.item_id == item_id))]
+
+
+def test_approving_moves_the_whole_folder_to_the_districts_real_place_and_then_feeds(desk, cloud, live_like):  # noqa: F811
+    item_id, slug, folder = _arrive(cloud, live_like)
+    assert folder.startswith("/Vartamaan_DND/JAIPUR/DEC/")
+    r = desk.post(f"/desk/items/{item_id}/approve", json={})
+    assert r.status_code == 200, r.text
+    assert _stories(item_id) == ["waiting"] and _state(item_id)[0] == "uploading"  # not in the feed before the move
+    _run_jobs()
+    state, _, new = _state(item_id)
+    day = folder.split("/")[4]
+    assert state == "on_ftp" and new == f"/JAIPUR/DEC/{day}/{slug}"
+    assert not (live_like / "Vartamaan_DND" / "JAIPUR" / "DEC" / day / slug).exists()
+    assert sorted(p.name for p in (live_like / "JAIPUR" / "DEC" / day / slug).iterdir()) == [f"{slug}.txt", "v.mp4"]
+    assert _stories(item_id) == ["ready"]  # the feed follows the move
+
+
+def test_a_rejected_story_stays_in_vartamaan_dnd(desk, cloud, live_like):  # noqa: F811
+    item_id, slug, folder = _arrive(cloud, live_like)
+    r = desk.post(f"/desk/items/{item_id}/reject", json={"reason": "quality", "note": "x"})
+    assert r.status_code == 200, r.text
+    _run_jobs()
+    assert _state(item_id)[2] == folder and (live_like / folder.lstrip("/") / "v.mp4").exists()
+
+
+def test_a_name_clash_in_the_real_folder_keeps_both_files(desk, cloud, live_like):  # noqa: F811
+    item_id, slug, folder = _arrive(cloud, live_like)
+    day = folder.split("/")[4]
+    real = live_like / "JAIPUR" / "DEC" / day / slug
+    real.mkdir(parents=True)
+    (real / "v.mp4").write_bytes(b"someone elses")
+    desk.post(f"/desk/items/{item_id}/approve", json={})
+    _run_jobs()
+    assert sorted(p.name for p in real.iterdir()) == [f"{slug}.txt", "v.mp4", "v_2.mp4"]
+    assert (real / "v.mp4").read_bytes() == b"someone elses"  # never over a file that was there
+
+
+def test_a_story_with_no_district_folder_is_not_moved_and_the_desk_is_told(desk, cloud, live_like):  # noqa: F811
+    from app.db import session_scope
+    from app.models import Item, Location
+    with session_scope() as db:
+        db.get(Location, "JPR").ftp_folder = None
+    item_id, slug, folder = _arrive(cloud, live_like)
+    desk.post(f"/desk/items/{item_id}/approve", json={})
+    _run_jobs()
+    with session_scope() as db:
+        item = db.get(Item, item_id)
+        assert item.intake_state == "on_ftp" and item.ftp_folder == folder and "Not moved" in (item.intake_note or "")
+    assert _stories(item_id) == ["ready"] and (live_like / folder.lstrip("/") / "v.mp4").exists()
+
+
+def test_with_the_switch_off_the_folder_stays_and_the_feed_is_immediate(desk, cloud, live_like, monkeypatch):  # noqa: F811
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "portal_move_on_approve", False)
+    item_id, slug, folder = _arrive(cloud, live_like)
+    desk.post(f"/desk/items/{item_id}/approve", json={})
+    _run_jobs()
+    assert _state(item_id)[2] == folder and _stories(item_id) == ["ready"]
+
+
+def test_the_text_file_can_be_switched_off(desk, cloud, folders, monkeypatch):  # noqa: F811
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "portal_save_text_file", False)
+    _reporter("KAMALKANT")
+    sid = _shared(cloud)
+    _pull()
+    [item] = _items(sid)
+    _close_and_upload(item.id)
+    assert _state(item.id)[0] == "on_ftp" and list(folders.rglob("*.txt")) == []

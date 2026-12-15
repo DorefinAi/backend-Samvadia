@@ -61,6 +61,12 @@ class Settings(BaseSettings):
     # Off: only FTP_WRITE_ROOT is written, and an approved story's files go to FTP_BASE_DIR/<slug>. The local test
     # folder (FTP_UPLOAD_DIR) always lays them out by district.
     ftp_district_writes: bool = False
+    # Portal v2 stories are saved on arrival in Vartamaan_DND (items.arrival_save). With this ON, approving one moves its whole
+    # folder (video files and the story text) on the newsroom drive (NEWSROOM_DRIVE_DIR, A:\) to the district's real folder,
+    # in that district's own style, and the story enters the feed only after the move. OFF: the folder stays in Vartamaan_DND.
+    portal_move_on_approve: bool = False
+    # Portal v2: also save the story text as <SLUG>.txt beside the files on arrival (the feed text comes from the database either way).
+    portal_save_text_file: bool = True
     # Testing: story uploads and folder renames go to this local folder instead of the FTP, laid out as on the FTP
     # (FTP_UPLOAD_DIR/Vartamaan_DND/<slug>/...). The newsroom FTP is still read for footage. Empty = the FTP.
     ftp_upload_dir: str = ""

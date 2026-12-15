@@ -27,7 +27,8 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db import engine
 from app.events import emit, item_changed
-from app.intake import WAITING_STATES, add_media, add_message, find_reporter, finalize, record_fetch, schedule_finalize
+from app.intake import (WAITING_STATES, add_media, add_message, find_reporter, finalize, moves_on_approve, record_fetch,
+                        schedule_finalize, start_move)
 from app.jobs import GiveUp, RetryLater, enqueue, now
 from app.models import KV, Event, FeedLog, Item, Job, Location, LoginEvent, Media, Message, OpsHeartbeat, OpsLog
 from app.services import footage, footage_previews, ftp, mail, missed, previews, storage, whatsapp
@@ -158,7 +159,7 @@ def _ftp_upload(db: Session, payload: dict) -> None:
                     log.warning("storage delete failed for %s: %s", media.id, e,
                                 extra={"slug": item.slug, "item_id": str(item.id)})
                     db.rollback()
-            if item.arrival_save:
+            if item.arrival_save and get_settings().portal_save_text_file:
                 _write_story_text(db, item, remote, folder, taken, workdir)
         finally:
             remote.close()
@@ -168,6 +169,9 @@ def _ftp_upload(db: Session, payload: dict) -> None:
         Media.item_id == item.id, Media.state.in_(("in_storage", *WAITING_STATES))))
     if pending:
         raise RetryLater(15, f"{pending} more file(s) arrived during the upload")
+    if item.review_state == "approved" and moves_on_approve(item):
+        start_move(db, item)  # an approved portal story: its folder moves to the district's real place first
+        return
     item.intake_state = "on_ftp"
     log.info("slug %s: files on FTP in %s", item.slug, item.ftp_folder,
              extra={"slug": item.slug, "item_id": str(item.id)})
@@ -408,6 +412,103 @@ def _write_story_text(db: Session, item: Item, remote: ftp.Remote, folder: str, 
         taken.add(name)
         name = unique_name(base, taken)
     raise RetryLater(60, f"no free name for {base} in {folder}")
+
+
+def _drive_path(rel: str) -> "Path":
+    """The newsroom drive's (A:\\) path of an FTP path ("/JAIPUR/DEC/..."), refused when it would leave the drive."""
+    from pathlib import Path
+    root = Path(get_settings().newsroom_drive_dir).resolve()
+    path = (root / rel.lstrip("/\\")).resolve()
+    if root != path and root not in path.parents:
+        raise GiveUp(f"{rel} is outside the newsroom drive")
+    return path
+
+
+def _merge_move(src, dst) -> None:
+    """Move every file of src into the existing folder dst, never over a file already there (a clash gets the next free
+    name), then remove the emptied source folders (a folder that cannot be removed is left)."""
+    for root, _dirs, files in os.walk(src):
+        target = dst / os.path.relpath(root, src)
+        target.mkdir(parents=True, exist_ok=True)
+        taken = set(os.listdir(target))
+        for name in files:
+            new = name if name not in taken else unique_name(name, taken)
+            shutil.move(os.path.join(root, name), str(target / new))
+            taken.add(new)
+    for root, _dirs, _files in os.walk(src, topdown=False):
+        try:
+            os.rmdir(root)
+        except OSError:
+            pass
+
+
+def portal_move(db: Session, payload: dict) -> None:
+    """Approved portal v2 story (PORTAL_MOVE_ON_APPROVE): its folder in Vartamaan_DND moves, on the newsroom drive, to the
+    district's real folder in that district's own style (save_place), and only then does the story enter the feed. Moves
+    nothing when the story has no district or the drive has no such district folder (it stays in Vartamaan_DND and the
+    desk is told), or when another story that is not decided yet shares the folder. Safe to run again."""
+    from app.services import save_place
+    from app.stories import release_waiting
+
+    item = _item(db, payload)
+    s = get_settings()
+    if item is None or item.review_state != "approved" or not item.ftp_folder or not item.arrival_save:
+        return
+    if not s.newsroom_drive_dir:
+        raise RetryLater(300, "NEWSROOM_DRIVE_DIR is not set")
+    keep = ftp.write_root()  # /Vartamaan_DND
+    old = ftp.clean_path(item.ftp_folder)
+    district = item.district.ftp_folder if item.district is not None else None
+    new = None
+    if old.lower().startswith(keep.lower() + "/") and ftp._write_root_for(district):
+        try:
+            lister = footage.Lister(ftp.connect(), ttl=0)
+        except Exception as e:
+            raise RetryLater(120, f"the newsroom drive is not reachable: {type(e).__name__}: {e}") from e
+        try:
+            top = ftp._write_root_for(district)
+            words = " ".join(x for x in (item.slug, item.sub_location, (item.parsed or {}).get("city_token")) if x)
+            spot = save_place.place(lister, top[1:], _story_day(item), item.slug, slug_words=words, fallback_root=keep)
+        finally:
+            lister.remote.close()
+        if spot.how != "fallback" and spot.folder.startswith(top + "/") and not spot.folder.lower().startswith(keep.lower() + "/"):
+            new = spot.folder
+    undecided = db.scalar(select(func.count()).select_from(Item).where(
+        func.lower(Item.ftp_folder) == old.lower(), Item.id != item.id,
+        Item.review_state.in_(("pending", "held", "sent_back")))) if new else 0
+    if new and not undecided:
+        src, dst = _drive_path(old), _drive_path(new)
+        if not (keep.lstrip("/").lower() in [p.lower() for p in src.parts]):
+            raise GiveUp(f"{old} is not inside {keep}")
+        with _folder_lock(old, new):
+            if src.exists():
+                if dst.exists():
+                    _merge_move(src, dst)
+                else:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(src, dst)
+            elif not dst.exists():
+                raise GiveUp(f"neither {old} nor {new} is on the drive")
+        for other in db.scalars(select(Item).where(func.lower(Item.ftp_folder) == old.lower())):
+            other.ftp_folder = new
+        for media in db.scalars(select(Media).where(func.lower(Media.ftp_path).like(old.lower().replace("_", "\\_") + "/%", escape="\\"))):
+            media.ftp_path = new + media.ftp_path[len(old):]
+        log.info("slug %s: moved %s -> %s", item.slug, old, new, extra={"slug": item.slug, "item_id": str(item.id)})
+    else:
+        why = ("another story that is not decided yet shares this folder" if undecided
+               else "no district folder on the drive" if district else "the story has no district")
+        _desk_note(db, item, f"Not moved ({why}): the files stay in {old}")
+    item.intake_state = "on_ftp"
+    item_changed(db, item)
+    release_waiting(db, item)
+    db.commit()
+
+
+def portal_move_failed(db: Session, payload: dict, error: str) -> None:
+    item = _item(db, payload)
+    if item:
+        item.intake_state, item.intake_note = "ftp_failed", f"The folder could not be moved: {error}"[:500]
+        item_changed(db, item)
 
 
 def ftp_rename(db: Session, payload: dict) -> None:
@@ -964,6 +1065,7 @@ HANDLERS = {
     "finalize_item": (finalize_item, None),
     "ftp_upload": (ftp_upload, ftp_upload_failed),
     "ftp_rename": (ftp_rename, ftp_rename_failed),
+    "portal_move": (portal_move, portal_move_failed),
     "fetch_whatsapp_media": (fetch_whatsapp_media, media_download_failed),
     "fetch_mail": (fetch_mail, None),
     "fetch_mail_attachment": (fetch_mail_attachment, media_download_failed),

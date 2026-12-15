@@ -25,7 +25,7 @@ BACKOFF_SECONDS = [10, 60, 300]
 # gpu / cloud: AI steps (box first, API fallback)
 QUEUE_FOR = {
     "fetch_whatsapp_media": "media", "fetch_mail_attachment": "media", "ftp_upload": "media",
-    "ftp_rename": "media", "purge_storage": "media", "purge_previews": "media",
+    "ftp_rename": "media", "portal_move": "media", "purge_storage": "media", "purge_previews": "media",
     "footage_previews": "previews",
     "duplicate_check": "checks",
     "brain_embed": "gpu",
