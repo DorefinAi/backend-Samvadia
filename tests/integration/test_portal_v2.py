@@ -188,3 +188,18 @@ def test_a_district_the_office_dropped_is_switched_off_in_the_portal(desk, cloud
     with session_scope() as db:
         _, _, gone = portal_cloud.sync_locations(db)
     assert gone == ["OLDX"] and cloud.locations["OLDX"]["active"] is False
+
+
+def test_the_shared_login_is_made_once_with_no_linked_reporter(desk, cloud):  # noqa: F811
+    import pytest
+    from app.services import portal_cloud
+    password = portal_cloud.set_shared_login()
+    assert len(password) == portal_cloud.PASSWORD_LENGTH
+    [user] = cloud.users.values()
+    assert user["email"] == "reporter@reporters.vartamaanai.com" and user["password"] == password
+    [profile] = cloud.profiles.values()
+    assert profile["username"] == "REPORTER" and profile["active"] is True
+    with pytest.raises(ValueError, match="already has a login"):
+        portal_cloud.set_shared_login()
+    new = portal_cloud.set_shared_login(reset=True)
+    assert new != password and list(cloud.users.values())[0]["password"] == new

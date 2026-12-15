@@ -432,6 +432,44 @@ def _the_reporter(db: Session, username: str) -> Reporter:
     return reporters[0]
 
 
+SHARED_USERNAME = "REPORTER"
+
+
+def set_shared_login(*, reset: bool = False) -> str:
+    """Portal v2: the one shared login (username REPORTER, signs in as reporter@reporters.vartamaanai.com). Creates the
+    Supabase user and its portal_reporters row (send_story needs an active one), or with reset a new password. Returns
+    the password, to be written to a file and handed out, never printed. No office reporter is linked: the reporter
+    types their own code on each story."""
+    s = get_settings()
+    if not (s.portal_supabase_url and s.portal_service_key):
+        raise ValueError("Set PORTAL_SUPABASE_URL and PORTAL_SERVICE_KEY first.")
+    password = new_password()
+    with _client() as client, _client("auth/v1") as admin:
+        found = _profile(client, SHARED_USERNAME)
+        if found and not reset:
+            raise ValueError(f"{SHARED_USERNAME} already has a login; use --reset for a new password.")
+        if found:
+            _call(admin, "PUT", f"/admin/users/{found['user_id']}", json={"password": password, "ban_duration": "none"})
+            _call(client, "PATCH", "/portal_reporters", params={"username": f"eq.{SHARED_USERNAME}"},
+                  json={"active": True}, headers={"Prefer": "return=minimal"})
+            return password
+        user = _call(admin, "POST", "/admin/users", json={
+            "email": login_email(SHARED_USERNAME), "password": password, "email_confirm": True,
+            "user_metadata": {"username": SHARED_USERNAME}}).json()
+        user_id = user.get("id") or (user.get("user") or {}).get("id")
+        try:
+            _call(client, "POST", "/portal_reporters", params={"on_conflict": "user_id"}, json={
+                "user_id": user_id, "office_reporter_id": str(uuid.uuid4()), "username": SHARED_USERNAME,
+                "name": "Reporter", "active": True}, headers={"Prefer": "resolution=merge-duplicates,return=minimal"})
+        except (CloudError, CloudRefused):
+            try:
+                _call(admin, "DELETE", f"/admin/users/{user_id}")  # no half-made login left behind
+            except (CloudError, CloudRefused):
+                log.error("shared portal login: delete the Supabase user %s by hand", user_id)
+            raise
+    return password
+
+
 def set_login(db: Session, code: str, *, reset: bool = False, disable: bool = False) -> str | None:
     """Create the portal login of the reporter with this slug code, reset its password (reset) or switch it off
     (disable). Returns the new password (to hand out), or None when disabling. Raises ValueError for a bad code, a

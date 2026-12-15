@@ -269,6 +269,28 @@ def portal_login(args) -> None:
         sys.exit(1)
 
 
+def portal_shared_login(args) -> None:
+    """Portal v2's one shared login (username REPORTER). The password goes only to --out (outside git), never printed."""
+    import csv
+    from pathlib import Path
+
+    from app.services import portal_cloud
+    out = Path(args.out).resolve()
+    if any((p / ".git").exists() for p in out.parents):
+        sys.exit(f"{out} is inside a git repository; write the password somewhere else.")
+    try:
+        password = portal_cloud.set_shared_login(reset=args.reset)
+    except (ValueError, portal_cloud.CloudError, portal_cloud.CloudRefused) as e:
+        sys.exit(f"not done: {e}")
+    new = not out.exists()
+    with out.open("a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["username", "password"])
+        if new:
+            w.writeheader()
+        w.writerow({"username": portal_cloud.SHARED_USERNAME, "password": password})
+    print(f"Shared portal login {'reset' if args.reset else 'created'}: username reporter (password in {out.name})")
+
+
 def backfill_items(args) -> None:
     """Reporter slug, district, kind and the footage search for items that came in before build 1.
     Safe to run again. A decided (approved or rejected) item keeps kind 'story', so nothing the desk already
@@ -477,6 +499,10 @@ def main() -> None:
     p.set_defaults(fn=build_slug_context)
     p = sub.add_parser("portal-locations", help="copy the office's active locations to the cloud portal's district list")
     p.set_defaults(fn=portal_locations)
+    p = sub.add_parser("portal-shared-login", help="portal v2's one shared login (username reporter)")
+    p.add_argument("--out", required=True, help="CSV the password is written to (outside git)")
+    p.add_argument("--reset", action="store_true", help="a new password for the existing login")
+    p.set_defaults(fn=portal_shared_login)
     p = sub.add_parser("portal-login", help="cloud reporter portal logins, by slug code (portal_cloud/README.md)")
     p.add_argument("--code", action="append", required=True, help="a reporter's slug code; repeat for more")
     p.add_argument("--out", help="CSV the new passwords are added to (outside git); required unless --disable")
