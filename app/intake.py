@@ -627,11 +627,17 @@ def moves_on_approve(item: Item) -> bool:
     return bool(item.arrival_save and get_settings().portal_move_on_approve)
 
 
-def start_move(db: Session, item: Item) -> None:
-    """Queue the move of an approved portal story's folder (app/tasks.py portal_move). The story waits out of the feed."""
-    item.intake_state, item.intake_note = "uploading", None
-    enqueue(db, "portal_move", {"item_id": str(item.id)}, dedupe_key=f"portal_move:{item.id}", max_attempts=8)
-    item_changed(db, item)
+def start_move(db: Session, item: Item, *, delay: float = 0, since: str | None = None, quiet: bool = False) -> None:
+    """Queue the move of an approved portal story's folder (app/tasks.py portal_move). The story waits out of the feed.
+    since: when the move was first asked for (a move that is still not done an hour later gives up, visibly).
+    quiet: a later check on a story already in the feed (its state is left alone)."""
+    if not quiet:
+        item.intake_state, item.intake_note = "uploading", None
+    enqueue(db, "portal_move", {"item_id": str(item.id), "since": since or datetime.now(timezone.utc).isoformat(),
+                                "quiet": quiet},
+            dedupe_key=f"portal_move:{item.id}" + (f":later:{uuid.uuid4().hex[:8]}" if quiet else ""), delay=delay, max_attempts=8)
+    if not quiet:
+        item_changed(db, item)
 
 
 def start_upload(db: Session, item: Item) -> None:

@@ -243,3 +243,86 @@ def test_the_text_file_can_be_switched_off(desk, cloud, folders, monkeypatch):  
     [item] = _items(sid)
     _close_and_upload(item.id)
     assert _state(item.id)[0] == "on_ftp" and list(folders.rglob("*.txt")) == []
+
+
+# ---------------------------------------------------------------- review fixes on the move
+def test_a_clash_that_differs_only_in_letter_case_never_overwrites(desk, cloud, live_like):  # noqa: F811
+    item_id, slug, folder = _arrive(cloud, live_like)
+    day = folder.split("/")[4]
+    real = live_like / "JAIPUR" / "DEC" / day / slug
+    real.mkdir(parents=True)
+    (real / "V.MP4").write_bytes(b"someone elses")
+    (real / f"{slug}.TXT").write_bytes(b"staff text")
+    desk.post(f"/desk/items/{item_id}/approve", json={})
+    _run_jobs()
+    assert (real / "V.MP4").read_bytes() == b"someone elses" and (real / f"{slug}.TXT").read_bytes() == b"staff text"
+    names = sorted(p.name for p in real.iterdir())
+    assert len(names) == 4 and "v_2.mp4" in [n.lower() for n in names]
+
+
+def _admin(make_user):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from tests.integration.conftest import PASSWORD
+    make_user("admin1", "admin", name="Admin")
+    client = TestClient(app)
+    r = client.post("/auth/login", json={"username": "admin1", "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    client.headers["X-CSRF"] = r.json()["csrf_token"]
+    return client
+
+
+def test_a_failed_move_can_be_retried_by_the_desk(desk, cloud, live_like, make_user):  # noqa: F811
+    from app.db import session_scope
+    from app.models import Item
+    item_id, slug, folder = _arrive(cloud, live_like)
+    desk.post(f"/desk/items/{item_id}/approve", json={})
+    with session_scope() as db:  # as if the move had failed for good
+        db.get(Item, item_id).intake_state = "ftp_failed"
+        db.execute(__import__("sqlalchemy").text("delete from jobs where type = 'portal_move'"))
+    r = _admin(make_user).post(f"/desk/items/{item_id}/retry-ftp")
+    assert r.status_code == 200, r.text
+    _run_jobs()
+    assert _state(item_id)[0] == "on_ftp" and _state(item_id)[2].startswith("/JAIPUR/DEC/") and _stories(item_id) == ["ready"]
+
+
+def test_a_move_still_not_done_after_an_hour_fails_visibly(desk, cloud, live_like):  # noqa: F811
+    from app.db import session_scope
+    from app.jobs import enqueue, now
+    item_id, slug, folder = _arrive(cloud, live_like)
+    desk.post(f"/desk/items/{item_id}/approve", json={})
+    _run_jobs()  # the first move ran
+    from app.models import Item
+    with session_scope() as db:  # put it back as if still waiting, and ask again with an old start time
+        item = db.get(Item, item_id)
+        item.ftp_folder, item.intake_state = folder, "uploading"
+        enqueue(db, "portal_move", {"item_id": str(item_id), "since": (now() - timedelta(hours=2)).isoformat()},
+                dedupe_key=f"old:{item_id}", max_attempts=1)
+    _run_jobs()
+    state, _, f = _state(item_id)
+    assert state == "ftp_failed" and f == folder
+
+
+def test_a_story_sharing_its_folder_with_an_undecided_one_moves_later(desk, cloud, live_like):  # noqa: F811
+    from sqlalchemy import text
+    from app.db import session_scope
+    a_id, slug, folder = _arrive(cloud, live_like)
+    _reporter("KAMALKANT2")
+    sid = _shared(cloud, reporter_code="KAMALKANT")  # the same slug again: a second story shares the folder
+    _pull()
+    b_id = [i for i in _items(sid)][0].id
+    _close_and_upload(b_id)
+    assert _state(b_id)[2] == folder
+    desk.post(f"/desk/items/{a_id}/approve", json={})
+    _run_jobs()
+    assert _state(a_id)[2] == folder and _stories(a_id) == ["ready"]  # in the feed, folder not moved yet
+    desk.post(f"/desk/items/{b_id}/reject", json={"reason": "quality", "note": "x"})
+    with session_scope() as db:  # the 15-minute check is due
+        db.execute(text("update jobs set run_after = now() where type = 'portal_move' and status = 'pending'"))
+    _run_jobs()
+    assert _state(a_id)[2].startswith("/JAIPUR/DEC/") and _state(b_id)[2] == _state(a_id)[2]
+
+
+def test_the_media_path_rewrite_treats_special_characters_literally():
+    from app.tasks import _like_prefix
+    assert _like_prefix("/Vartamaan_DND/A%B/x") == "/vartamaan\\_dnd/a\\%b/x/%"

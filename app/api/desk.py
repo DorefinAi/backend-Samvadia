@@ -868,6 +868,10 @@ def retry_ftp(item_id: uuid.UUID, caller: Caller = Depends(require("ftp.manage")
     item = _item(db, item_id, lock=True, caller=caller)
     if not item.slug:
         raise HTTPException(409, item.intake_note or "The story has no slug yet.")
+    if item.review_state == "approved" and item.arrival_save and moves_on_approve(item) and item.intake_state == "ftp_failed":
+        start_move(db, item)  # the files are saved already; only the move to the district's real folder failed
+        db.commit()
+        return {"item": item_out(item, desk=True)}
     item.intake_state, item.intake_note = "uploading", None
     enqueue(db, "ftp_upload", {"item_id": str(item.id)}, dedupe_key=f"ftp_upload:{item.id}")
     item_changed(db, item)
