@@ -10,6 +10,22 @@ import httpx
 from app.config import get_settings
 
 MEDIA_TYPES = ("image", "video", "audio", "document", "voice")
+ECHO_FIELD = "smb_message_echoes"  # coexistence: what the newsroom sent from its WhatsApp Business app
+ECHO_LABELS: dict[str, str] = {"image": "Photo", "video": "Video", "audio": "Audio", "voice": "Voice note",
+                               "document": "Document"}
+# A reply's WhatsApp ticks in order. failed is not on the scale: see tick_moves_on.
+TICK_ORDER: dict[str, int] = {"sent": 1, "delivered": 2, "read": 3}
+
+
+def tick_moves_on(current: str | None, new: str | None) -> bool:
+    """Whether a reply's ticks change from current to new. Forward only (Meta may send them out of order); failed
+    shows unless the reply was already read; a later delivered or read replaces failed (it did arrive after all); the
+    same status twice changes nothing."""
+    if new not in (*TICK_ORDER, "failed") or new == current:
+        return False
+    if new == "failed":
+        return current != "read"
+    return current == "failed" or TICK_ORDER[new] > TICK_ORDER.get(current or "", 0)
 
 
 def verify_signature(app_secret: str, raw_body: bytes, header: str | None) -> bool:
@@ -58,6 +74,14 @@ class IncomingMessage:
     note_only: bool = False
 
 
+@dataclass
+class Status:
+    """One of Meta's status updates: the ticks of a message the newsroom sent."""
+    message_id: str
+    status: str  # sent, delivered, read, failed
+    at: datetime
+
+
 # Not news, and nothing to read: a reaction is an emoji on an earlier message, a sticker a decoration
 SKIPPED_TYPES = ("reaction", "sticker")
 
@@ -76,6 +100,43 @@ def parse_webhook(payload: dict) -> list[IncomingMessage]:
                 msg = message_from_raw(m, names.get(m.get("from")))
                 if msg is not None:
                     out.append(msg)
+    return out
+
+
+def parse_echoes(payload: dict) -> list[IncomingMessage]:
+    """The replies the newsroom sent from its WhatsApp Business app (webhook field smb_message_echoes, coexistence).
+    wa_id is the reporter the reply went TO. Files are never downloaded (the newsroom has them): the text says what was
+    sent, with its caption or file name. Reactions and stickers are left out, as for incoming messages."""
+    out: list[IncomingMessage] = []
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            if change.get("field") != ECHO_FIELD:
+                continue
+            for m in (change.get("value") or {}).get("message_echoes", []) or []:
+                if not isinstance(m, dict):
+                    continue
+                msg = message_from_raw(m)
+                if msg is None:
+                    continue
+                msg.wa_id = m.get("to") or ""
+                if msg.media_type:
+                    name = f": {msg.filename}" if msg.filename else ""
+                    msg.text = f"[{ECHO_LABELS.get(msg.media_type, 'File')} sent{name}] {msg.text}".strip()
+                    msg.media_id = None  # never downloaded
+                if msg.wa_id:
+                    out.append(msg)
+    return out
+
+
+def parse_statuses(payload: dict) -> list[Status]:
+    """Meta's status updates (field messages, value.statuses): the ticks of a message the newsroom sent. Only the four
+    states the desk shows; anything else (deleted, warning, a new kind) is left out."""
+    out: list[Status] = []
+    for entry in payload.get("entry", []):
+        for change in entry.get("changes", []):
+            for s in (change.get("value") or {}).get("statuses", []) or []:
+                if isinstance(s, dict) and s.get("id") and s.get("status") in (*TICK_ORDER, "failed"):
+                    out.append(Status(message_id=s["id"], status=s["status"], at=_received(s)))
     return out
 
 

@@ -58,6 +58,12 @@ def message_out(m: Message) -> dict:
     return {"id": str(m.id), "source": m.source, "text": m.text, "sender_contact": m.sender_contact,
             "subject": (m.raw or {}).get("subject"), "received_at": m.received_at.isoformat(),
             "body_text": strip_quoted(m.text) if m.source == "outlook" else m.text,
+            "direction": m.direction,  # out: the newsroom's own reply, shown in the conversation only
+            # in: when Samvadia took it in (received_at is when the reporter sent it)
+            "taken_in_at": m.created_at.isoformat() if m.created_at else None,
+            # out: its WhatsApp ticks (sent, delivered, read, failed) and when
+            "delivery_status": m.delivery_status,
+            "delivery_status_at": m.delivery_status_at.isoformat() if m.delivery_status_at else None,
             "origin_item_id": str(m.origin_item_id) if m.origin_item_id else None}  # moved here by a merge
 
 

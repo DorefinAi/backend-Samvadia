@@ -309,7 +309,8 @@ def backfill_items(args) -> None:
         aliases, hindi = district_service.all_aliases(districts), district_service.hindi_names(districts)
         for item in db.scalars(select(Item).where(Item.reporter_slug.is_(None)).order_by(Item.received_at)):
             counts["items"] += 1
-            messages = db.scalars(select(Message).where(Message.item_id == item.id).order_by(Message.received_at)).all()
+            messages = db.scalars(select(Message).where(Message.item_id == item.id, Message.direction == "in")
+                                  .order_by(Message.received_at)).all()
             first = messages[0] if messages else None
             subject = (first.raw or {}).get("subject") if first else None
             text = first.text if first else item.body

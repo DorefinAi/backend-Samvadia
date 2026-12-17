@@ -129,7 +129,8 @@ def silence_check(db: Session, at: datetime | None = None) -> bool:
     at = at or _now()
     if hours <= 0 or not (DAY_START <= at.astimezone(IST).hour < DAY_END):
         return False
-    last = db.scalar(select(func.max(Message.created_at)).where(Message.source == "whatsapp"))
+    last = db.scalar(select(func.max(Message.created_at)).where(Message.source == "whatsapp",
+                                                                Message.direction == "in"))  # a reply sent is no intake
     if last is None or at - last < timedelta(hours=hours):
         return False
     state = db.get(KV, "whatsapp_silence_alert")

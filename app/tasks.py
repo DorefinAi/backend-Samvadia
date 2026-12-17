@@ -1052,6 +1052,10 @@ def cleanup(db: Session, payload: dict) -> None:
     db.execute(delete(OpsHeartbeat).where(OpsHeartbeat.beat_at < now() - timedelta(days=7)))
     # Sign-ins (dev-docs/ops-status-contract.md section 5): 90 days
     db.execute(delete(LoginEvent).where(LoginEvent.at < now() - timedelta(days=LOGIN_EVENT_KEEP_DAYS)))
+    # WhatsApp ticks that came before their reply, whose reply never came (no story for it): app/api/webhooks.py
+    from app.api.webhooks import PENDING_TICK_HOURS, PENDING_TICK_PREFIX
+    db.execute(delete(KV).where(KV.key.startswith(PENDING_TICK_PREFIX, autoescape=True),
+                                KV.updated_at < now() - timedelta(hours=PENDING_TICK_HOURS)))
 
 
 def mail_reconcile(db: Session, payload: dict) -> None:

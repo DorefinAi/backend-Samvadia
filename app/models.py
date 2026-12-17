@@ -22,6 +22,8 @@ from app.db import Base
 
 ROLES = ("super_admin", "admin", "assignment_desk", "chief_editor", "reporter")
 SOURCES = ("portal", "outlook", "whatsapp")
+MESSAGE_DIRECTIONS = ("in", "out")  # out: a reply the newsroom sent from its WhatsApp Business app (0024)
+DELIVERY_STATUSES = ("sent", "delivered", "read", "failed")  # an out reply's WhatsApp ticks, in order (0024)
 PRIORITIES = ("normal", "high", "breaking")
 # Same list as assignment-desk/src/lib/slug.ts CATEGORIES
 CATEGORIES = ("Politics", "Crime", "Accident", "Courts", "Civic", "Education", "Weather", "Health", "Business",
@@ -333,6 +335,9 @@ class Message(Base):
     __table_args__ = (
         UniqueConstraint("source", "external_id", name="messages_source_external_id_key"),
         CheckConstraint(_in("source", SOURCES), name="messages_source_check"),
+        CheckConstraint(_in("direction", MESSAGE_DIRECTIONS), name="messages_direction_check"),
+        CheckConstraint("delivery_status IS NULL OR " + _in("delivery_status", DELIVERY_STATUSES),
+                        name="messages_delivery_status_check"),
         # un-merge finds what a merge moved (0021): only moved rows
         Index("ix_messages_origin_item", "origin_item_id", postgresql_where=text("origin_item_id IS NOT NULL")),
     )
@@ -345,6 +350,12 @@ class Message(Base):
     text: Mapped[str] = mapped_column(Text, nullable=False, server_default="", default="")
     raw: Mapped[dict | None] = mapped_column(JSONB)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # in: sent to the newsroom. out: a reply the newsroom sent from its WhatsApp Business app (0024), shown in the
+    # conversation only, never in the story's text, slug or unread count.
+    direction: Mapped[str] = mapped_column(String(3), nullable=False, server_default="in", default="in")
+    # An out reply's WhatsApp ticks (Meta's status updates): sent < delivered < read, or failed; never moves back
+    delivery_status: Mapped[str | None] = mapped_column(String(9))
+    delivery_status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # A merge moved this message here from that story; an un-merge moves it back (0021). NULL: it came in here.
     origin_item_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = _created()

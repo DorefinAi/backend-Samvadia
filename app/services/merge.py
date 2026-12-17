@@ -306,7 +306,8 @@ def _later_text(db: Session, target: Item, first: Audit) -> list[str]:
     messages went back, so only the target's own are left), oldest first. A merge row without the message list (none
     in use; kept safe) counts what came in after it."""
     own = (first.before or {}).get("messages")
-    q = select(Message).where(Message.item_id == target.id, Message.origin_item_id.is_(None))
+    q = select(Message).where(Message.item_id == target.id, Message.origin_item_id.is_(None),
+                              Message.direction == "in")  # the newsroom's replies were never story text
     if isinstance(own, list):
         q = q.where(Message.id.not_in([uuid.UUID(m) for m in own])) if own else q
     else:

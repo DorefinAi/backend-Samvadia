@@ -170,7 +170,10 @@ def reporter_copy(db: Session, item: Item) -> tuple[str, str]:
       add_message saw them in arrival order, which differs only if a channel delivers out of order.
     - Portal (no messages): the text before the desk's first edit (the earliest item.edit audit row), else the
       item as it is now (never edited)."""
-    messages = sorted(item.messages, key=lambda m: (m.received_at, m.created_at))
+    # The newsroom's replies are not the reporter's. != "out", not == "in": a message not yet flushed has direction
+    # None (the model's default is applied at flush).
+    messages = sorted((m for m in item.messages if m.direction != "out"),
+                      key=lambda m: (m.received_at, m.created_at))
     if messages:
         headline, body = "", None
         for m in messages:
