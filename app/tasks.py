@@ -4,6 +4,7 @@ finalize_item          build the slug (or park for the desk), queue ftp_upload
 ftp_upload             Storage -> FTP <base>/<slug>/<original name>, size check, delete from Storage
 ftp_rename             the desk changed the slug of an item already on FTP
 fetch_whatsapp_media   Meta -> Storage
+fetch_portal_media     a reporter's portal file, Cloudflare R2 -> Storage (services/media_edge.py)
 fetch_mail             Outlook inbox delta -> items, messages, attachment jobs
 fetch_mail_attachment  Graph -> Storage
 purge_storage          retry Storage deletes that failed after a good FTP upload
@@ -390,9 +391,16 @@ def _where_to_save_arrival(db: Session, item: Item) -> None:
 
 def _write_story_text(db: Session, item: Item, remote: ftp.Remote, folder: str, taken: set[str], workdir: str) -> None:
     """The story's own text (headline, then the story) as <SLUG>.txt in its folder. Written once: a retry finds a file of
-    the same size under the name it wrote and leaves it; a name someone else took gets the next free one."""
+    the same size under the name it wrote and leaves it; a name someone else took gets the next free one. A later upload
+    (a file sent after the story was saved) finds <SLUG>.txt there already and leaves it, even when the desk has edited
+    the text since (it is not written a second time as <SLUG>_2.txt), unless another story shares the folder."""
     body = f"{item.headline}\n\n{item.body}\n".encode("utf-8-sig")
     base = f"{item.slug}.txt"
+    if base.lower() in {n.lower() for n in taken}:
+        shared = db.scalar(select(func.count()).select_from(Item).where(
+            func.lower(Item.ftp_folder) == folder.lower(), Item.id != item.id))
+        if not shared:
+            return  # this story's text, written by its first upload
     local = os.path.join(workdir, "story.txt")
     with open(local, "wb") as f:
         f.write(body)
@@ -643,20 +651,21 @@ def _too_big_note() -> str:
     return f"Over {get_settings().max_upload_mb} MB. Ask the reporter to send it by FTP."
 
 
-def _capped(chunks):
+def _capped(chunks, limit: int | None = None):
     """Stop a download that runs past the size limit, for files whose declared size was missing or wrong."""
+    limit = limit or _limit_bytes()
     total = 0
     for chunk in chunks:
         total += len(chunk)
-        if total > _limit_bytes():
-            raise GiveUp(_too_big_note())
+        if total > limit:
+            raise GiveUp(_too_big_note() if limit == _limit_bytes() else f"Over {limit // (1024 * 1024)} MB.")
         yield chunk
 
 
-def _to_storage(db: Session, media: Media, chunks, content_type: str | None) -> None:
+def _to_storage(db: Session, media: Media, chunks, content_type: str | None, limit: int | None = None) -> None:
     workdir = tempfile.mkdtemp(prefix="vai-")
     try:
-        local = storage.upload_chunks(media.storage_key, _capped(chunks), content_type, os.path.join(workdir, "f"))
+        local = storage.upload_chunks(media.storage_key, _capped(chunks, limit), content_type, os.path.join(workdir, "f"))
         media.state, media.size_bytes, media.sha256, media.content_type, media.error = (
             "in_storage", local.size, local.sha256, content_type, None)
         emit(db, "desk", "media.in_storage", {"item_id": str(media.item_id), "media_id": str(media.id)})
@@ -668,6 +677,55 @@ def _to_storage(db: Session, media: Media, chunks, content_type: str | None) -> 
         previews.attach(db, media, local.path)  # logs and swallows its own failures
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+DISK_MARGIN = 1024 ** 3  # kept free on every disk a download writes to
+
+
+def _disk_short(size: int) -> str | None:
+    """None when the temp folder (and local Storage, when on this PC) have room for a file of this size plus
+    DISK_MARGIN; else what is missing. Both on one disk: the file is counted twice there."""
+    need: dict[int, list] = {}
+    places = [tempfile.gettempdir()]
+    if storage.is_local():
+        places.append(get_settings().local_storage_dir)
+    for place in places:
+        path = os.path.abspath(place)
+        while not os.path.exists(path) and os.path.dirname(path) != path:
+            path = os.path.dirname(path)
+        need.setdefault(os.stat(path).st_dev, [path, 0])[1] += size
+    for path, wanted in need.values():
+        free = shutil.disk_usage(path).free
+        if free < wanted + DISK_MARGIN:
+            return f"{free / 1024 ** 3:.1f} GB free on {path}, {(wanted + DISK_MARGIN) / 1024 ** 3:.1f} GB needed"
+    return None
+
+
+def fetch_portal_media(db: Session, payload: dict) -> None:
+    """A reporter's file from Cloudflare R2 (app/services/media_edge.py) -> Storage; ftp_upload then saves it in the
+    story's folder. R2 keeps its copy until the file is on the drive (media_edge.collect confirms it then)."""
+    from app.services import media_edge
+    media = db.get(Media, payload["media_id"])
+    if media is None or media.state != "downloading" or not (media.external_ref or "").startswith(media_edge.REF_PREFIX):
+        return
+    limit = get_settings().portal_media_max_mb * 1024 * 1024
+    if (media.size_bytes or 0) > limit:
+        raise GiveUp(f"Over {get_settings().portal_media_max_mb} MB.")
+    short = _disk_short(media.size_bytes or 0)
+    if short:
+        log.warning("portal file %s waits: %s", media.id, short, extra={"item_id": str(media.item_id)})
+        raise RetryLater(600, f"Not enough disk space: {short}")
+    upload_id = media.external_ref[len(media_edge.REF_PREFIX):]
+    db.commit()  # no transaction stays open through a download of many minutes
+    chunks = media_edge.stream(upload_id, media.size_bytes)
+    try:
+        _to_storage(db, media, chunks, media.content_type, limit)
+    finally:
+        chunks.close()  # a download stopped part way (size limit, Storage error) closes its connection now
+    item = db.get(Item, media.item_id, with_for_update=True)
+    if item is not None and item.intake_state in ("on_ftp", "ftp_failed"):
+        media_edge.reopen(db, item)  # its other files were saved meanwhile (a move ended): this one goes too
+        db.commit()
 
 
 def media_download_failed(db: Session, payload: dict, error: str) -> None:
@@ -1112,6 +1170,7 @@ HANDLERS = {
     "ftp_rename": (ftp_rename, ftp_rename_failed),
     "portal_move": (portal_move, portal_move_failed),
     "fetch_whatsapp_media": (fetch_whatsapp_media, media_download_failed),
+    "fetch_portal_media": (fetch_portal_media, media_download_failed),
     "fetch_mail": (fetch_mail, None),
     "fetch_mail_attachment": (fetch_mail_attachment, media_download_failed),
     "purge_storage": (purge_storage, None),

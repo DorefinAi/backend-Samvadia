@@ -1,7 +1,7 @@
 """Background worker (Render Background Worker, same code as the API).
 
     python -m app.worker                                     all queues, with the periodic jobs (local)
-    python -m app.worker --queues default,media              Render vartmaan-worker (intake, FTP, periodic jobs)
+    python -m app.worker --queues default,media,checks,portal_media   Render vartmaan-worker (intake, FTP, periodic jobs)
     python -m app.worker --queues previews --no-schedule     Render vartmaan-previews (footage previews only)
     python -m app.worker --queues gpu --no-schedule          later, on the GPU box
 
@@ -51,12 +51,15 @@ def schedule(no_schedule: bool) -> list[tuple[float, Callable[[], None]]]:
         periodic.append((max(5, s.whatsapp_edge_seconds), whatsapp_edge.pull))
     if s.portal_pull_enabled:  # reporters' stories from the cloud portal (portal_cloud/README.md)
         periodic.append((max(10, s.portal_pull_seconds), _queue("portal_pull")))
+    if s.media_edge_url and s.media_edge_key:  # reporters' files waiting in Cloudflare R2 (cloudflare/media-edge)
+        from app.services import media_edge
+        periodic.append((max(5, s.media_edge_seconds), media_edge.collect))
     return periodic
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m app.worker")
-    parser.add_argument("--queues", default=",".join(ALL_QUEUES), help="comma-separated: default,media,previews,gpu,cloud")
+    parser.add_argument("--queues", default=",".join(ALL_QUEUES), help="comma-separated: " + ",".join(ALL_QUEUES))
     parser.add_argument("--no-schedule", action="store_true",
                         help="take jobs only: no periodic jobs and no reset_stale (extra workers)")
     args = parser.parse_args()
@@ -76,6 +79,11 @@ def main() -> None:
         # FTP upload and an upload never waits behind a check
         threading.Thread(target=work_forever, args=([], ["checks"]), daemon=True, name="checks").start()
         queues = [q for q in queues if q != "checks"]
+    if "portal_media" in queues and len(queues) > 1:
+        # Portal files (up to 5 GB from Cloudflare R2) download in a loop of their own: WhatsApp, mail and the FTP
+        # uploads never wait behind one
+        threading.Thread(target=work_forever, args=([], ["portal_media"]), daemon=True, name="portal-media").start()
+        queues = [q for q in queues if q != "portal_media"]
     work_forever(periodic, queues)
     log.info("worker stopped cleanly")
 

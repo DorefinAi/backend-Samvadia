@@ -50,7 +50,8 @@ STORY_STATES = ("waiting", "ready")
 STORY_KINDS = ("original", "update", "kill")
 # previews: thumbnails and 480p clips of FTP footage (long transcodes kept off the intake/FTP queues)
 # checks: the duplicate check, in its own loop so it never delays an upload (and an upload never delays it)
-QUEUES = ("default", "media", "gpu", "cloud", "previews", "checks")
+# portal_media: reporters' portal files from Cloudflare R2 (up to 5 GB), in a loop of their own
+QUEUES = ("default", "media", "gpu", "cloud", "previews", "checks", "portal_media")
 # story: news for the desk · press_release · day_plan · not_a_story: bounces, bulletins, newsletters
 ITEM_KINDS = ("story", "press_release", "day_plan", "not_a_story")
 # not_checked: nothing to match on (no district or no reporter slug, or not a story) · waiting: looked for on the

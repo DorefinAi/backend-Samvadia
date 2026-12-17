@@ -23,14 +23,17 @@ BACKOFF_SECONDS = [10, 60, 300]
 # default: metadata and database work · media: downloads, FTP · previews: thumbnails and 480p clips of FTP footage
 # (minutes of ffmpeg each, kept apart so they never delay an intake download or FTP upload)
 # gpu / cloud: AI steps (box first, API fallback)
+# portal_media: reporters' portal files from Cloudflare R2 (up to 5 GB each), in a loop of their own so a long download
+# never holds up WhatsApp, mail or the FTP uploads
 QUEUE_FOR = {
-    "fetch_whatsapp_media": "media", "fetch_mail_attachment": "media", "ftp_upload": "media",
+    "fetch_whatsapp_media": "media", "fetch_mail_attachment": "media", "fetch_portal_media": "portal_media",
+    "ftp_upload": "media",
     "ftp_rename": "media", "portal_move": "media", "purge_storage": "media", "purge_previews": "media",
     "footage_previews": "previews",
     "duplicate_check": "checks",
     "brain_embed": "gpu",
 }
-ALL_QUEUES = ["default", "media", "previews", "gpu", "cloud", "checks"]
+ALL_QUEUES = ["default", "media", "previews", "gpu", "cloud", "checks", "portal_media"]
 STALE_AFTER = timedelta(minutes=30)
 # The job this thread is running (run_one sets it), for heartbeat() and current_job_started()
 _current: contextvars.ContextVar[tuple[int, datetime] | None] = contextvars.ContextVar("current_job", default=None)

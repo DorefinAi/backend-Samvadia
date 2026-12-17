@@ -1,0 +1,35 @@
+name = "samvadia-media-edge"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+# Only media.vartamaanai.com answers: no <name>.workers.dev address and no preview addresses.
+workers_dev = false
+preview_urls = false
+
+routes = [{ pattern = "media.vartamaanai.com", custom_domain = true }]
+
+[vars]
+# The reporter portal's address(es), comma separated: browsers elsewhere get no CORS answer.
+ALLOWED_ORIGINS = "https://finreporter.vartamaanai.com"
+# Largest file a reporter may send: 5 GiB.
+MAX_BYTES = "5368709120"
+# All files waiting or arriving together: 6 GiB (R2's free 10 GB is shared with other buckets, and R2 bills, never refuses).
+HELD_CAP_BYTES = "6442450944"
+# New uploads per hour, all reporters together.
+HOURLY_UPLOADS = "300"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "samvadia-reporter-media"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "samvadia-media"
+database_id = "b80293c9-19a1-48c5-a4e5-0bc9a8c9e0e0"
+
+# Every 10 minutes: delete files not collected in 7 days, drop uploads never finished in 24 h, forget finished rows after
+# 30 days. (R2 itself also drops unfinished uploads after a day: a lifecycle rule set by deploy.ps1.)
+[triggers]
+crons = ["*/10 * * * *"]
+
+# Secrets (never written here): OFFICE_KEY, SUPABASE_URL, SUPABASE_KEY (the portal's public publishable key).
+# deploy.ps1 sets them from testing\local-dev\media.env and the portal's .env.local.

@@ -104,6 +104,13 @@ class Settings(BaseSettings):
     whatsapp_edge_url: str = ""
     whatsapp_edge_key: str = ""
     whatsapp_edge_seconds: int = 10
+    # Reporters' photos/videos/audio from the portal wait in Cloudflare R2 (cloudflare/media-edge/README.md) until the
+    # worker collects them onto their story (app/services/media_edge.py). Empty URL = not used.
+    media_edge_url: str = ""
+    media_edge_key: str = ""
+    media_edge_seconds: int = 15
+    portal_media_max_mb: int = 5120  # the Worker's MAX_BYTES; a portal file is never cut at MAX_UPLOAD_MB
+    media_edge_alert_gb: float = 6.0  # warn when this much waits in R2 (the free plan holds 10 GB, shared by all buckets)
     graph_api_version: str = "v21.0"
     # Messages from one number join the same story while they come within this many seconds of the story's FIRST
     # message (and their photos, videos and voice notes are saved into it); a later message starts a new story in the

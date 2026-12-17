@@ -885,11 +885,13 @@ def retry_media(media_id: uuid.UUID, caller: Caller = Depends(require("desk.revi
     if media is None:
         raise HTTPException(404, "File not found.")
     _item(db, media.item_id, lock=True, caller=caller)  # 409 for a merged story (a merge moves its files to the target)
-    if media.state != "failed" or media.source == "portal":
-        raise HTTPException(409, "Only a failed WhatsApp or email download can be retried.")
+    from_r2 = media.source == "portal" and (media.external_ref or "").startswith("r2:")  # app/services/media_edge.py
+    if media.state != "failed" or (media.source == "portal" and not from_r2):
+        raise HTTPException(409, "Only a failed WhatsApp, email or portal download can be retried.")
     media.state, media.error = "downloading", None
-    task = "fetch_whatsapp_media" if media.source == "whatsapp" else "fetch_mail_attachment"
-    enqueue(db, task, {"media_id": str(media.id)})
+    task = ("fetch_portal_media" if from_r2 else
+            "fetch_whatsapp_media" if media.source == "whatsapp" else "fetch_mail_attachment")
+    enqueue(db, task, {"media_id": str(media.id)}, max_attempts=6 if from_r2 else 4)  # as media_edge.take
     item = db.get(Item, media.item_id)
     if item.intake_state in ("on_ftp", "ftp_failed"):
         # back to collecting, or finalize skips the item and the file never reaches FTP
