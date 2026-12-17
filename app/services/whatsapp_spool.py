@@ -1,13 +1,17 @@
-"""Stores the deliveries the receiver (app/webhook_receiver.py) kept in WHATSAPP_SPOOL_DIR.
+"""Keeps WhatsApp deliveries in WHATSAPP_SPOOL_DIR and stores them.
 
-drain() runs in the worker every few seconds. A delivery is deleted only after it is stored, so nothing is lost when
+spool() writes one raw delivery (the Cloudflare edge puller, app/services/whatsapp_edge.py, calls it for each delivery
+it collects, before confirming it to Cloudflare). drain() runs in the worker every few seconds. A delivery is deleted only after it is stored, so nothing is lost when
 the database is down or the worker restarts: the file stays and the next run tries it again. A file that is not JSON
 goes to bad/ (kept for a person, never retried). Storing is the API's own code (app.api.webhooks), including its
 per-message savepoints, duplicate check and kept failures.
 """
+import hashlib
 import json
 import logging
+import os
 import time
+import uuid
 from pathlib import Path
 
 from app.config import get_settings
@@ -17,6 +21,23 @@ log = logging.getLogger("whatsapp_spool")
 _MAX_PER_RUN = 200
 _MAX_TRIES = 20  # a delivery that fails this many runs in a row is set aside in bad/, so it cannot block the ones behind it
 _tries: dict[str, int] = {}
+
+
+def spool(raw: bytes) -> Path:
+    """Write one delivery so that a reader never sees half of it: a temp name first, then an atomic rename. The name
+    sorts by arrival time, so deliveries are stored in the order they came."""
+    folder = Path(get_settings().whatsapp_spool_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    # the uuid tail: two identical deliveries in one clock tick never share a name
+    name = f"{time.time_ns()}_{hashlib.sha256(raw).hexdigest()[:10]}_{uuid.uuid4().hex[:6]}.json"
+    tmp = folder / f".{name}.{uuid.uuid4().hex}.tmp"
+    with open(tmp, "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    final = folder / name
+    os.replace(tmp, final)
+    return final
 
 
 def drain() -> int:

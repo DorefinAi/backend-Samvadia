@@ -1,0 +1,20 @@
+name = "samvadia-whatsapp-edge"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+# Only wa.vartamaanai.com answers: no <name>.workers.dev address and no preview addresses.
+workers_dev = false
+preview_urls = false
+
+# Meta's webhook lives on this host, on Cloudflare: nothing on the office PC takes Meta's calls.
+routes = [{ pattern = "wa.vartamaanai.com", custom_domain = true }]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "samvadia-whatsapp"
+database_id = "42e516fc-789c-442e-b3c6-47e96b8d3e76"
+
+# Once a day: delete deliveries nobody collected for 7 days.
+[triggers]
+crons = ["17 3 * * *"]
+
+# Secrets (never written here): APP_SECRET, VERIFY_TOKEN, PULL_KEY. deploy.ps1 sets them from whatsapp.env.

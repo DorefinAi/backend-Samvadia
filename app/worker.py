@@ -45,7 +45,10 @@ def schedule(no_schedule: bool) -> list[tuple[float, Callable[[], None]]]:
             periodic.append((s.mail_reconcile_seconds, _queue("mail_reconcile")))
     periodic.append((300, _queue("retry_intake_failures")))  # kept WhatsApp failures, WhatsApp silence alert
     from app.services import whatsapp_spool
-    periodic.append((3, whatsapp_spool.drain))  # deliveries kept by the separate WhatsApp receiver (a folder check)
+    periodic.append((3, whatsapp_spool.drain))  # deliveries collected from the Cloudflare edge (a folder check)
+    if s.whatsapp_edge_url and s.whatsapp_edge_key:  # Meta's webhook on Cloudflare (cloudflare/whatsapp-edge)
+        from app.services import whatsapp_edge
+        periodic.append((max(5, s.whatsapp_edge_seconds), whatsapp_edge.pull))
     if s.portal_pull_enabled:  # reporters' stories from the cloud portal (portal_cloud/README.md)
         periodic.append((max(10, s.portal_pull_seconds), _queue("portal_pull")))
     return periodic

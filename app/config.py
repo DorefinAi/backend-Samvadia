@@ -46,8 +46,8 @@ class Settings(BaseSettings):
     # The newsroom share mounted on this PC (for example A:\), read in place of the FTP for listings and footage
     # downloads, because the FTP login cannot download. Writes stay limited to FTP_WRITE_ROOT / FOOTAGE_PREVIEW_DIR.
     newsroom_drive_dir: str = ""
-    # Where the separate WhatsApp receiver (app/webhook_receiver.py) keeps deliveries until the worker stores them.
-    # Receiver and worker must use the same folder.
+    # Where WhatsApp deliveries collected from the Cloudflare edge wait until the worker stores them: written by
+    # whatsapp_edge.pull and read by whatsapp_spool.drain, both in the worker.
     whatsapp_spool_dir: str = ".local/whatsapp-spool"
     # Samvadia's own uploads go to FTP_BASE_DIR/<slug>/. Everything outside FTP_WRITE_ROOT is read-only:
     # makedirs, put, rename and delete there are refused in code (app/services/ftp.py).
@@ -99,6 +99,11 @@ class Settings(BaseSettings):
     whatsapp_verify_token: str = ""
     whatsapp_app_secret: str = ""
     whatsapp_token: str = ""
+    # Meta's webhook is a Cloudflare Worker (cloudflare/whatsapp-edge/README.md); nothing on this PC takes Meta's calls.
+    # The worker collects the kept deliveries from it. Empty URL = not used.
+    whatsapp_edge_url: str = ""
+    whatsapp_edge_key: str = ""
+    whatsapp_edge_seconds: int = 10
     graph_api_version: str = "v21.0"
     # Messages from one number join the same story while they come within this many seconds of the story's FIRST
     # message (and their photos, videos and voice notes are saved into it); a later message starts a new story in the
