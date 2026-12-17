@@ -170,13 +170,20 @@ def test_a_district_switched_off_in_the_portal_stays_off(desk, cloud):  # noqa: 
 def test_the_locations_are_copied_and_bad_codes_reported(desk, cloud):  # noqa: F811
     from app.db import session_scope
     from app.models import Location
+    from sqlalchemy import delete
+
     from app.services import portal_cloud
-    with session_scope() as db:
-        db.add(Location(code="X1", name="Bad code", active=True))
-        db.add(Location(code="OFFZZ", name="Off", active=False))
-        db.flush()
-        sent, skipped, gone = portal_cloud.sync_locations(db)
-        assert "JPR" in sent and "X1" in skipped and "OFFZZ" not in sent
+    try:
+        with session_scope() as db:
+            db.execute(delete(Location).where(Location.code.in_(("X1", "OFFZZ"))))  # left by an earlier run
+            db.add(Location(code="X1", name="Bad code", active=True))
+            db.add(Location(code="OFFZZ", name="Off", active=False))
+            db.flush()
+            sent, skipped, gone = portal_cloud.sync_locations(db)
+            assert "JPR" in sent and "X1" in skipped and "OFFZZ" not in sent
+    finally:  # districts are not emptied between tests (conftest keeps them): leave none behind
+        with session_scope() as db:
+            db.execute(delete(Location).where(Location.code.in_(("X1", "OFFZZ"))))
     assert "JPR" in cloud.locations and cloud.locations["JPR"]["active"] is True
     assert cloud.locations["JPR"]["name"] and "X1" not in cloud.locations
 
