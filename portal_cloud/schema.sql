@@ -85,3 +85,7 @@ drop policy if exists "active locations" on public.portal_locations;
 create policy "active locations" on public.portal_locations for select to authenticated using (active);
 revoke all on public.portal_locations from anon, authenticated;
 grant select on public.portal_locations to authenticated;
+
+-- The office (service-role key). Newer Supabase projects grant nothing to service_role by themselves (grant_office.sql).
+grant usage on schema public to service_role;
+grant select, insert, update on public.submissions, public.portal_reporters, public.portal_locations to service_role;

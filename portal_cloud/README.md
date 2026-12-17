@@ -25,7 +25,10 @@ reporter's video ─────────────── FTP (as today, ne
 - A reporter can read only their own profile and their own stories.
 - A reporter can insert only the text columns, and only while their profile is active. Updates and deletes are not
   allowed.
-- The office uses the service-role key, kept only in the office's environment.
+- The office uses the service-role key (the project's secret key, `sb_secret_…`), kept only in the office's
+  environment. Newer Supabase projects grant tables to `service_role` only when told: `schema.sql` ends with the grant,
+  and `grant_office.sql` holds it alone for a project set up without it. Without it every office call answers 403
+  "permission denied" (16 Dec 2026). The publishable key (`sb_publishable_…`) is the portal's, never the office's.
 
 ## Login
 
