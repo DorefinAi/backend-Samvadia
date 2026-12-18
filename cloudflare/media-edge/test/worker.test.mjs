@@ -61,16 +61,24 @@ const EXPIRED = login("user-1", { exp: Math.floor(Date.now() / 1000) - 10 });
 const STRANGER = login("user-2");
 
 // Supabase stand-in: GOOD owns SUB only; STRANGER owns nothing; anything else is not a login.
-let supabaseDown = false, supabaseCalls = 0;
+// A wrong call is recorded, not thrown: the Worker would catch a throw and answer 503, hiding the mistake.
+// supabaseAnswer, when set, is the raw body can_attach returns (to test answers other than true/false).
+let supabaseDown = false, supabaseCalls = 0, supabaseAnswer = null;
+const wrongSupabaseCalls = [];
 globalThis.fetch = async (url, init) => {
   supabaseCalls++;
   if (supabaseDown) return new Response("", { status: 503 });
+  if (!String(url).endsWith("/rest/v1/rpc/can_attach") || init.method !== "POST") {
+    wrongSupabaseCalls.push(`${init.method} ${url}`);
+    return new Response("", { status: 400 });
+  }
+  if (supabaseAnswer !== null) return new Response(supabaseAnswer, { status: 200 });
   const auth = init.headers.authorization;
   if (auth !== `Bearer ${GOOD}` && auth !== `Bearer ${STRANGER}`) return new Response("{}", { status: 401 });
-  assert.ok(String(url).endsWith("/rest/v1/rpc/can_attach") && init.method === "POST");
   const yes = auth === `Bearer ${GOOD}` && JSON.parse(init.body).p_submission === SUB;
   return new Response(JSON.stringify(yes), { status: 200 });
 };
+test.after(() => assert.deepEqual(wrongSupabaseCalls, [], "the Worker called Supabase the wrong way"));
 
 const env = (extra = {}) => ({ DB: d1(), BUCKET: r2(), OFFICE_KEY: KEY, SUPABASE_URL: "https://sb.test", SUPABASE_KEY: "pub",
   ALLOWED_ORIGINS: ORIGIN, PART_BYTES: "10", MAX_BYTES: "1000", ...extra });
@@ -147,6 +155,19 @@ test("logins: missing, expired, someone else's story, Supabase down", async () =
     assert.equal((await call(e, "POST", "/uploads", { body: { ...body, submission_id: SUB }, token: login("u9") })).status, 503);
   } finally { supabaseDown = false; }
   assert.equal((await call(env({ SUPABASE_URL: "" }), "POST", "/uploads", { body })).status, 503);
+});
+
+test("can_attach: only a JSON true lets a file in", async () => {
+  const body = { submission_id: SUB, filename: "a.jpg", size: 5 };
+  const cases = [["null", 404], ['"true"', 404], ["1", 404], ["[true]", 404], ["not json", 503]];
+  for (const [answer, status] of cases) {
+    supabaseAnswer = answer;
+    try {
+      // a fresh login each time, so the Worker's cache of earlier yes answers does not apply
+      const r = await call(env(), "POST", "/uploads", { body, token: login(`u-${answer}`) });
+      assert.equal(r.status, status, `can_attach answered ${answer}`);
+    } finally { supabaseAnswer = null; }
+  }
 });
 
 test("a login's check is remembered for a few minutes, not asked on every part", async () => {

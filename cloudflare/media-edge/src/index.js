@@ -21,8 +21,9 @@
 //   POST   /uploads/:id/complete         joins the parts; the file is then "ready" for the office
 //   DELETE /uploads/:id                  the reporter removes it (not once the office has it)
 //   GET    /uploads?submission_id=...    the story's files
-// Every reporter call is checked against Supabase with the reporter's own login: the story must be one that login can
-// read (the portal's "own stories" rule), so a login can only add files to its own stories.
+// Every reporter call is checked against Supabase with the reporter's own login, through the can_attach() function:
+// true only for a story that login sent in the last 3 days from an active reporter login, so a login can only add
+// files to its own recent stories.
 const MiB = 1024 * 1024;
 const PART_BYTES = 50 * MiB; // under the free plan's 100 MB request limit; R2 wants equal parts (5 MiB at least)
 const DEFAULT_MAX_BYTES = 5 * 1024 * MiB;
