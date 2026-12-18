@@ -67,8 +67,9 @@ globalThis.fetch = async (url, init) => {
   if (supabaseDown) return new Response("", { status: 503 });
   const auth = init.headers.authorization;
   if (auth !== `Bearer ${GOOD}` && auth !== `Bearer ${STRANGER}`) return new Response("{}", { status: 401 });
-  const rows = auth === `Bearer ${GOOD}` && String(url).includes(`id=eq.${SUB}`) ? [{ id: SUB }] : [];
-  return new Response(JSON.stringify(rows), { status: 200 });
+  assert.ok(String(url).endsWith("/rest/v1/rpc/can_attach") && init.method === "POST");
+  const yes = auth === `Bearer ${GOOD}` && JSON.parse(init.body).p_submission === SUB;
+  return new Response(JSON.stringify(yes), { status: 200 });
 };
 
 const env = (extra = {}) => ({ DB: d1(), BUCKET: r2(), OFFICE_KEY: KEY, SUPABASE_URL: "https://sb.test", SUPABASE_KEY: "pub",

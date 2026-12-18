@@ -35,7 +35,8 @@ on the account), Worker requests up to 100 MB (hence 50 MB parts).
 
 Every call: `Authorization: Bearer <the reporter's Supabase access token>`. A token that is not a signed-in user's live
 token from the portal's Supabase (`role` authenticated, `exp`, `iss`) is refused at once. Otherwise the Worker asks Supabase, with that token,
-for the submission: only a story the login can read (`own stories`) can get files. CORS is open to `ALLOWED_ORIGINS`
+`rpc/can_attach(p_submission)`: only a story this login sent in the last 3 days, while the login is active, can get files
+(the login cannot read stories itself; `send_story` returns the new story's `id`). CORS is open to `ALLOWED_ORIGINS`
 only (wrangler.toml). Errors are plain text, meant to be shown to the reporter.
 
 | Call | Body | Answer |

@@ -9,7 +9,7 @@ routes = [{ pattern = "media.vartamaanai.com", custom_domain = true }]
 
 [vars]
 # The reporter portal's address(es), comma separated: browsers elsewhere get no CORS answer.
-ALLOWED_ORIGINS = "https://finreporter.vartamaanai.com"
+ALLOWED_ORIGINS = "https://firstreporter.pages.dev,https://finreporter.vartamaanai.com"
 # Largest file a reporter may send: 5 GiB.
 MAX_BYTES = "5368709120"
 # All files waiting or arriving together: 6 GiB (R2's free 10 GB is shared with other buckets, and R2 bills, never refuses).

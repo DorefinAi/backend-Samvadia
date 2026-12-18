@@ -108,21 +108,25 @@ async function ownsStory(env, token, submissionId) {
   if (hit && hit > Date.now()) return "ok";
   let r;
   try {
-    r = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/rest/v1/submissions?id=eq.${submissionId}&select=id`, {
-      headers: { apikey: env.SUPABASE_KEY, authorization: `Bearer ${token}` },
+    // can_attach (portal Supabase, 18 Dec 2026): true only for a story this login sent in the last 3 days. The login
+    // cannot read stories itself (portal v2), so the check is a yes/no function, never a table read.
+    r = await fetch(`${env.SUPABASE_URL.replace(/\/$/, "")}/rest/v1/rpc/can_attach`, {
+      method: "POST",
+      headers: { apikey: env.SUPABASE_KEY, authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ p_submission: submissionId }),
     });
   } catch {
     return "down";
   }
   if (r.status === 401 || r.status === 403) return "login";
   if (!r.ok) return "down";
-  let rows;
+  let yes;
   try {
-    rows = await r.json();
+    yes = await r.json();
   } catch {
     return "down";
   }
-  if (!Array.isArray(rows) || rows.length !== 1) return "not_yours";
+  if (yes !== true) return "not_yours";
   if (allowed.size > 1000) allowed.clear();
   allowed.set(k, Date.now() + CHECK_CACHE_MS);
   return "ok";
