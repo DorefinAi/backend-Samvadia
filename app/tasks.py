@@ -11,6 +11,7 @@ purge_storage          retry Storage deletes that failed after a good FTP upload
 purge_previews         delete thumbnails/previews past their keep time (services/previews.py, footage_previews.py)
 footage_scan           look for reporters' own footage on the newsroom FTP (read-only), see services/footage.py
 footage_previews       thumbnails and 480p clips of one item's FTP footage (RETR only), see footage_previews.py
+desk_media_previews    thumbnail/preview of a file the desk attached from the PC (services/desk_uploads.py)
 """
 import logging
 import os
@@ -1095,6 +1096,26 @@ def footage_scan(db: Session, payload: dict) -> None:
         remote.close()
 
 
+def desk_media_previews(db: Session, payload: dict) -> None:
+    """The thumbnail and preview of a file the desk attached from the PC (app/api/desk.py complete_upload), read back
+    from Storage: the API stores the file, this worker makes what a WhatsApp file gets right after its download
+    (_to_storage). On the previews queue, so a long transcode never delays an intake download or an FTP upload.
+    A file already gone to the FTP (approved and saved first) gets none: nothing is read from the newsroom drive."""
+    media = db.get(Media, payload["media_id"])
+    if media is None or media.state != "in_storage" or media.storage_deleted_at is not None or media.thumb_key:
+        return
+    workdir = tempfile.mkdtemp(prefix="vai-")
+    try:
+        try:
+            local = storage.download(media.storage_key, os.path.join(workdir, "f"))
+        except (OSError, httpx.HTTPError) as e:  # moved to the FTP meanwhile: the file is safe there, only no preview
+            log.info("no preview for desk file %s: %s", media.id, e, extra={"item_id": str(media.item_id)})
+            return
+        previews.attach(db, media, local.path)  # logs and swallows its own failures
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 def make_footage_previews(db: Session, payload: dict) -> None:
     """Thumbnails and 480p clips of one item's FTP footage, one file at a time (queue "previews")."""
     footage_previews.run(db, payload["item_id"])
@@ -1118,6 +1139,9 @@ def cleanup(db: Session, payload: dict) -> None:
     from app.api.webhooks import PENDING_TICK_HOURS, PENDING_TICK_PREFIX
     db.execute(delete(KV).where(KV.key.startswith(PENDING_TICK_PREFIX, autoescape=True),
                                 KV.updated_at < now() - timedelta(hours=PENDING_TICK_HOURS)))
+    # The desk's file uploads left unfinished for a day: their parts leave the disk (app/services/desk_uploads.py)
+    from app.services import desk_uploads
+    desk_uploads.purge_stale(db, now())
 
 
 def mail_reconcile(db: Session, payload: dict) -> None:
@@ -1243,6 +1267,7 @@ HANDLERS = {
     "purge_previews": (purge_previews, None),
     "footage_scan": (footage_scan, None),
     "footage_previews": (make_footage_previews, footage_previews_failed),
+    "desk_media_previews": (desk_media_previews, None),
     "cleanup": (cleanup, None),
     "duplicate_check": (duplicate_check, None),
     "brain_embed": (brain_embed, None),

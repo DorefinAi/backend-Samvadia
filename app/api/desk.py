@@ -1,37 +1,43 @@
 """Assignment desk: inbox, edit, reporter picker, approve / reject / reopen, retries, districts,
-FTP footage (recheck, set by hand, read-only browse)."""
+FTP footage (recheck, set by hand, read-only browse), the "+ New story" form and its file uploads."""
+import asyncio
 import logging
 import posixpath
 import re
+import threading
 import uuid
+from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import get_settings
-from app.db import get_db
-from app.events import item_changed
-from app.intake import (MagicBusy, _picked_subject, slug_choices, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
+from app.db import SessionLocal, get_db
+from app.events import emit, item_changed
+from app.intake import (HEADLINE_MAX, MagicBusy, _picked_subject, add_media, finalize, new_item, slug_choices, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
                          slug_for, start_move, start_upload, moves_on_approve)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
 from app.brain import tags as brain_tags
 from app.models import (
     CATEGORIES, FOOTAGE_STATES, ITEM_KINDS, PRIORITIES, REVIEW_STATES, STORY_TYPES, ApproveReason, Audit, Decision,
-    DecisionAction, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, ReporterPhone, Story,
+    DecisionAction, DeskUpload, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, ReporterPhone, Story,
 )
-from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, require
+from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, load_caller, require
 from app.serialize import district_out, item_out, merged_from_of, reporter_out, story_out
 from app.services import district_suggest
 from app.services import districts as district_service
-from app.services import duplicates, edits
+from app.services import desk_uploads, duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services import merge as merge_service
+from app.services.filenames import safe_name
 from app.services.slug import SlugError, slug_error
 from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
 from app.stories import collected_at_subquery, create_story, latest_story
@@ -189,10 +195,7 @@ def list_items(
 @router.get("/items/{item_id}")
 def get_item(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view", ("page.inbox",))),
              db: Session = Depends(get_db)):
-    item = _item(db, item_id)
-    unread = reads.unread_counts(db, caller.user.id, [item.id]).get(item.id, 0)
-    dupes = duplicates.matches_for(db, [item.id]).get(item.id, [])
-    return {"item": {**item_out(item, full=True, desk=True), "unread_count": unread, "duplicates": dupes}}
+    return {"item": _item_json(db, caller, _item(db, item_id))}
 
 
 @router.get("/items/{item_id}/events")
@@ -1138,6 +1141,439 @@ def fetch_runs(limit: int = Query(30, le=200), caller: Caller = Depends(require(
             "mail_poll_seconds": poll}
 
 
+# --- new story and desk uploads ----------------------------------------------------------------------
+# Owner, 19 Dec 2026: stories from a WhatsApp group the API cannot read are typed in by the desk ("+ New story"), with
+# files from the PC (sent in parts, app/services/desk_uploads.py) and/or a footage folder already on the newsroom drive.
+# The story is like any other once made: the slug is built (or typed), it waits "ready" for Approve.
+
+BODY_MAX = 20000  # as ItemPatch.body and the reporter portal
+
+
+class NewStoryIn(BaseModel):
+    """Types only here: lengths and choices are checked in the endpoint, so a wrong field gets a plain sentence."""
+    client_id: uuid.UUID  # made by the form once; the same form sent again returns the story it made
+    reporter_id: uuid.UUID
+    headline: str
+    body: str = ""
+    district_code: str | None = None
+    category: str | None = None
+    priority: str = "normal"
+    slug: str | None = None  # empty: built from the reporter, city, subject and type, as for any story
+    footage_path: str | None = None  # a folder or file on the newsroom drive, as PUT .../footage takes
+
+
+def _item_json(db: Session, caller: Caller, item: Item) -> dict:
+    """The story as GET /desk/items/{id} gives it."""
+    unread = reads.unread_counts(db, caller.user.id, [item.id]).get(item.id, 0)
+    dupes = duplicates.matches_for(db, [item.id]).get(item.id, [])
+    return {**item_out(item, full=True, desk=True), "unread_count": unread, "duplicates": dupes}
+
+
+def _desk_story(db: Session, client_id: uuid.UUID) -> Item | None:
+    return db.scalar(select(Item).where(Item.source == "desk", Item.conversation_key == f"desk:{client_id}"))
+
+
+def _new_story_fields(db: Session, body: NewStoryIn) -> tuple[str, str, str | None, str | None]:
+    """headline, body, district code, slug: checked and trimmed. 422 with a sentence on the first bad field."""
+    headline, text = body.headline.strip(), body.body.strip()
+    if not headline:
+        raise HTTPException(422, "Type a headline.")
+    if len(headline) > HEADLINE_MAX:
+        raise HTTPException(422, f"The headline is {len(headline)} characters; at most {HEADLINE_MAX}.")
+    if len(text) > BODY_MAX:
+        raise HTTPException(422, f"The story text is {len(text)} characters; at most {BODY_MAX}.")
+    if body.category is not None and body.category not in CATEGORIES:
+        raise HTTPException(422, f"category must be one of {', '.join(CATEGORIES)}.")
+    if body.priority not in PRIORITIES:
+        raise HTTPException(422, f"priority must be one of {', '.join(PRIORITIES)}.")
+    if body.district_code is not None and len(body.district_code) > 8:
+        raise HTTPException(422, f"Unknown district {body.district_code.strip().upper()[:20]}.")
+    district_code = _district_code(db, body.district_code)
+    slug = (body.slug or "").strip() or None
+    if slug:
+        error = slug_error(slug)
+        if error:
+            raise HTTPException(422, error)
+    if body.footage_path is not None and len(body.footage_path) > 1000:
+        raise HTTPException(422, "The footage path is too long.")
+    return headline, text, district_code, slug
+
+
+@router.post("/items", status_code=201)
+def new_story(body: NewStoryIn, response: Response, caller: Caller = Depends(require("desk.review")),
+                 db: Session = Depends(get_db)):
+    """The "+ New story" form: a story the desk types in for a reporter (source desk). The slug is built (or the
+    typed one checked) and the story waits ready for Approve, like any other; a slug that cannot be built leaves it
+    needs_desk with its note. footage_path: the footage picked by hand (as PUT .../footage). 201 {"item"}; the same
+    client_id again: 200 with the story it made (never a second one). 404: unknown or inactive reporter. 422: a bad
+    field (a sentence). Files from the PC follow with POST /desk/items/{id}/uploads."""
+    existing = _desk_story(db, body.client_id)
+    if existing is not None:
+        response.status_code = 200
+        return {"item": _item_json(db, caller, existing)}
+    reporter = db.get(Reporter, body.reporter_id)
+    if reporter is None or not reporter.active:
+        raise HTTPException(404, "Reporter not found.")
+    headline, text, district_code, slug = _new_story_fields(db, body)
+    footage_path = (body.footage_path or "").strip() or None
+    match = None
+    if footage_path:  # listed before the story exists: nothing is created if the path is wrong
+        match = _footage_pick(db, caller, footage_path, district_code or reporter.district_code)
+        reporter = db.get(Reporter, body.reporter_id)  # _footage_pick committed: read again
+
+    try:
+        with db.begin_nested():  # the same client_id sent twice at once: the unique index stops the second
+            item = new_item(db, source="desk", reporter=reporter, sender_name=reporter.name,
+                            sender_contact=reporter.phone or reporter.email,
+                            conversation_key=f"desk:{body.client_id}", received_at=now(), headline=headline,
+                            body=text)
+    except IntegrityError:
+        db.rollback()
+        existing = _desk_story(db, body.client_id)
+        if existing is None:
+            raise
+        response.status_code = 200
+        return {"item": _item_json(db, caller, existing)}
+    item.kind, item.category, item.priority = "story", body.category, body.priority
+    if district_code:  # the desk's pick: a human district, never overwritten by the rules
+        brain_tags.apply(db, item, {"district_code": district_code})
+    district_suggest.refresh(db, item)  # only a story with no district gets one (switch on)
+    if slug:
+        item.slug, item.slug_edited = same_slug_ci(db, item, slug), True  # a slug in use shares its folder
+        too_long = save_path_note(db, item, item.slug)  # the same check as a slug typed in edit_item
+        if too_long:
+            raise HTTPException(422, too_long.replace(" Nothing was saved.", ""))
+    if match is not None:
+        _apply_footage_pick(db, item, match)
+    finalize(db, item)  # the slug (built or typed), then ready for Approve, or needs_desk with its note
+    db.add(Audit(actor_id=caller.user.id, action="item.create", target_type="item", target_id=str(item.id),
+                 before=None, after=_snapshot(item)))
+    item_changed(db, item, "item.created")
+    db.commit()
+    db.refresh(item)
+    return {"item": _item_json(db, caller, item)}
+
+
+class UploadIn(BaseModel):
+    filename: str
+    size: int
+    content_type: str | None = None  # used only for a file ending with no known type (desk_uploads.TYPES)
+
+
+# Part PUTs (review, 19 Dec 2026): each streams up to 50 MB, so only a few at once (they share the API's threads and
+# the tunnel), and one that stops sending is dropped rather than kept waiting forever.
+PARTS_AT_ONCE = 3
+PARTS_PER_USER = 2
+PART_STALL_SECONDS = 60.0
+_parts_lock = threading.Lock()
+_parts_running: dict[uuid.UUID, int] = {}  # user id -> part PUTs streaming now
+
+
+def _take_part_slot(user_id: uuid.UUID) -> bool:
+    with _parts_lock:
+        if sum(_parts_running.values()) >= PARTS_AT_ONCE or _parts_running.get(user_id, 0) >= PARTS_PER_USER:
+            return False
+        _parts_running[user_id] = _parts_running.get(user_id, 0) + 1
+        return True
+
+
+def _free_part_slot(user_id: uuid.UUID) -> None:
+    with _parts_lock:
+        left = _parts_running.get(user_id, 0) - 1
+        if left > 0:
+            _parts_running[user_id] = left
+        else:
+            _parts_running.pop(user_id, None)
+
+
+def _upload(db: Session, upload_id: uuid.UUID, lock: bool = False) -> DeskUpload:
+    upload = db.get(DeskUpload, upload_id, with_for_update=lock, populate_existing=lock)
+    if upload is None:
+        raise HTTPException(404, "Upload not found.")
+    return upload
+
+
+def _upload_out(upload: DeskUpload) -> dict:
+    return {"upload_id": str(upload.id), "part_size": upload.part_size, "parts": upload.parts,
+            "parts_done": sorted(set(upload.parts_done or [])), "state": upload.state,
+            "media_id": str(upload.media_id) if upload.media_id else None}
+
+
+def _story_for_files(db: Session, item_id: uuid.UUID) -> tuple[Item, uuid.UUID | None]:
+    """The story a desk file goes to, locked: the story itself, or the story it was merged into (with the merged one's
+    id, kept on the file as origin_item_id so an un-merge gives it back). 404 when there is none."""
+    item = db.get(Item, item_id, with_for_update=True, populate_existing=True)
+    if item is None:
+        raise HTTPException(404, "Item not found.")
+    if item.merged_into is not None:
+        return db.get(Item, item.merged_into, with_for_update=True, populate_existing=True), item.id
+    return item, None
+
+
+REFUSED_FOR_FILES = ("rejected", "duplicate")
+
+
+def _refuse_new_files(db: Session, item: Item) -> None:
+    """409 unless the story may take a new file: undecided, or approved and not yet in the feed (its files are still
+    on their way; one that lands after the upload is picked up by it, tasks._ftp_upload). Rejected and duplicate
+    stories never take one."""
+    if item.review_state in UNDECIDED:
+        return
+    if item.review_state == "approved":
+        story = latest_story(db, item)
+        if story is None or story.state == "waiting":
+            return
+        raise HTTPException(409, "This story is in the feed already. Send the new file as an update.")
+    raise HTTPException(409, f"This story is {item.review_state}; files can be added only before the desk decides.")
+
+
+@router.post("/items/{item_id}/uploads", status_code=201)
+def start_upload_file(item_id: uuid.UUID, body: UploadIn, caller: Caller = Depends(require("desk.review")),
+                      db: Session = Depends(get_db)):
+    """Start sending one file from the PC to a story, in parts of part_size bytes (the Cloudflare tunnel takes at most
+    100 MB per request). 201 {upload_id, part_size, parts, parts_done: []}. A merged story's file goes to the story it
+    was merged into. 409: the story is rejected, a duplicate, or approved and already in the feed. 413: over
+    MAX_UPLOAD_MB. 415: not a photo, video or audio file. 429: too many files being sent at once (5 per person, 20 in
+    all, DESK_UPLOAD_OPEN_GB together). 507: not enough free disk."""
+    target, _ = _story_for_files(db, item_id)
+    _refuse_new_files(db, target)
+    name = safe_name(body.filename)
+    if not name:
+        raise HTTPException(422, "The file has no name.")
+    ext = desk_uploads.extension(name)
+    if ext not in desk_uploads.EXTENSIONS:
+        raise HTTPException(415, f"{name} is not a photo, video or audio file. Allowed: "
+                                 f"{', '.join(sorted(desk_uploads.EXTENSIONS))}.")
+    if body.size <= 0:
+        raise HTTPException(422, f"{name} is empty.")
+    if body.size > get_settings().max_upload_mb * 1024 * 1024:
+        raise HTTPException(413, f"{name} is over {get_settings().max_upload_mb} MB. Send it by FTP instead.")
+    db.execute(desk_uploads.LIMIT_LOCK)  # two starts at once never both take the last place
+    why = desk_uploads.too_many(db, caller.user.id, body.size)
+    if why:
+        raise HTTPException(429, why)
+    short = desk_uploads.disk_short(body.size)
+    if short:
+        raise HTTPException(507, short)
+    upload = DeskUpload(id=uuid.uuid4(), item_id=item_id, created_by=caller.user.id, filename=name,
+                        content_type=desk_uploads.content_type_for(name, body.content_type), size_bytes=body.size,
+                        part_size=desk_uploads.PART_SIZE, parts=desk_uploads.part_count(body.size), parts_done=[],
+                        state="uploading")
+    db.add(upload)
+    db.commit()
+    out = _upload_out(upload)
+    return {k: out[k] for k in ("upload_id", "part_size", "parts", "parts_done")}
+
+
+def _part_check(request: Request, upload_id: uuid.UUID, n: int) -> tuple[DeskUpload | None, uuid.UUID]:
+    """Sign-in, permission and the upload, in a short session of its own that is closed before the body is read: no
+    pooled connection waits while up to 50 MB stream in. Returns (the upload, the caller's user id); the upload is None
+    when the file is stored already (the part was sent again: nothing to do)."""
+    with SessionLocal() as db:
+        caller = load_caller(db, request)
+        if not caller.can("desk.review"):
+            raise HTTPException(403, "Your role cannot do this.")
+        upload = _upload(db, upload_id)
+        if upload.state == "done":
+            return None, caller.user.id
+        if upload.state == "cancelled":
+            raise HTTPException(409, "This upload was cancelled. Start the file again.")
+        if upload.state == "joining":
+            raise HTTPException(409, "This file is being put together now: its parts can no longer change.")
+        if not 1 <= n <= upload.parts:
+            raise HTTPException(422, f"Part {n} does not exist: this file has parts 1 to {upload.parts}.")
+        db.expunge(upload)
+        return upload, caller.user.id
+
+
+def _part_done(upload_id: uuid.UUID, n: int) -> None:
+    with SessionLocal() as db:
+        upload = _upload(db, upload_id, lock=True)  # waits for a cancel running now
+        if upload.state == "cancelled":
+            db.rollback()
+            desk_uploads.part_path(upload_id, n).unlink(missing_ok=True)
+            raise HTTPException(409, "This upload was cancelled. Start the file again.")
+        if upload.state == "uploading":
+            desk_uploads.mark_done(db, upload_id, n)
+        db.commit()
+
+
+class PartStalled(Exception):
+    """No byte of the part for PART_STALL_SECONDS."""
+
+
+async def _stream_part(chunks: AsyncIterator[bytes], writer: desk_uploads.PartWriter, stall: float) -> None:
+    """The body into the part file: disk writes off the event loop, a megabyte at a time. PartStalled when no byte
+    comes for `stall` seconds (a phone that lost its network keeps the request open otherwise)."""
+    it = chunks.__aiter__()
+    buffer = bytearray()
+    while True:
+        try:
+            chunk = await asyncio.wait_for(it.__anext__(), stall)
+        except StopAsyncIteration:
+            break
+        except TimeoutError:
+            raise PartStalled from None
+        buffer += chunk
+        if len(buffer) >= 1024 * 1024:
+            data, buffer = bytes(buffer), bytearray()
+            await run_in_threadpool(writer.write, data)
+    await run_in_threadpool(writer.write, bytes(buffer))
+    await run_in_threadpool(writer.finish)
+
+
+@router.put("/uploads/{upload_id}/parts/{n}")
+async def put_upload_part(upload_id: uuid.UUID, n: int, request: Request):
+    """One part of the file: the raw request body, exactly part_size bytes (the last part what is left), with the
+    session cookie and X-CSRF as other desk calls. Sending a part again is fine (it replaces it). 200 {"n": n}.
+    408: no byte for 60 s. 409: the upload was cancelled or is being joined. 422: wrong size or part number.
+    503 (Retry-After): 3 parts are streaming already (2 per person)."""
+    upload, user_id = await run_in_threadpool(_part_check, request, upload_id, n)
+    if upload is None:
+        return {"n": n}
+    if not _take_part_slot(user_id):
+        raise HTTPException(503, "Busy, try again.", headers={"Retry-After": "5"})
+    try:
+        writer = await run_in_threadpool(desk_uploads.PartWriter, upload, n)
+        try:
+            await _stream_part(request.stream(), writer, PART_STALL_SECONDS)
+        except desk_uploads.WrongSize as e:
+            raise HTTPException(422, str(e))
+        except PartStalled:
+            raise HTTPException(408, f"Part {n} stopped arriving for {PART_STALL_SECONDS:g} seconds. Send it again.")
+        finally:
+            await run_in_threadpool(writer.close)
+    finally:
+        _free_part_slot(user_id)
+    await run_in_threadpool(_part_done, upload_id, n)
+    return {"n": n}
+
+
+@router.get("/uploads/{upload_id}")
+def get_upload(upload_id: uuid.UUID, caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
+    """Where an upload stands: {upload_id, parts, parts_done, state (uploading | joining | done | cancelled),
+    media_id}. After a dropped connection the desk sends only the parts not in parts_done; after a Complete that got
+    no answer it polls until state is done (joining = still being put together)."""
+    out = _upload_out(_upload(db, upload_id))
+    return {k: out[k] for k in ("upload_id", "parts", "parts_done", "state", "media_id")}
+
+
+def _cancel_for_story(db: Session, upload: DeskUpload, item: Item, key: str | None = None):
+    """The story was rejected or marked a duplicate after the file started: the upload is cancelled, its parts (and a
+    file already stored for it) deleted, 409."""
+    upload.state, upload.storage_key = "cancelled", None
+    db.commit()
+    desk_uploads.drop_stored(key)
+    desk_uploads.remove_parts(upload.id)
+    raise HTTPException(409, f"This story is {item.review_state} now, so the file was not added.")
+
+
+def _back_to_uploading(db: Session, upload_id: uuid.UUID, key: str) -> None:
+    """A join that failed: the upload can be completed again (only if it is still this join's)."""
+    db.rollback()
+    upload = _upload(db, upload_id, lock=True)
+    if upload.state == "joining" and upload.storage_key == key:
+        upload.state, upload.storage_key = "uploading", None
+        upload.parts_done = desk_uploads.on_disk(upload)
+    db.commit()
+
+
+@router.post("/uploads/{upload_id}/complete")
+def complete_upload(upload_id: uuid.UUID, caller: Caller = Depends(require("desk.review")),
+                    db: Session = Depends(get_db)):
+    """Join the parts and add the file to the story, stored like any other (in_storage, then to the FTP with the story's
+    other files). 200 {"media_id"}; completing again gives the same media_id.
+    202 {"upload_id", "state": "joining", "media_id": null}: another Complete is putting it together now (poll GET).
+    409 {"missing": [...]} (also in detail) while parts are missing; 409 when cancelled, or when the story was rejected
+    or marked a duplicate since the file started (the parts are deleted). 507: not enough free disk.
+    Synchronous, but holding nothing while the file is copied (review, 19 Dec 2026): the row is set joining and
+    committed, the parts are joined with no lock and no database connection, then one short transaction adds the media
+    row. A Complete cut off by the tunnel (100 s) still finishes here; the desk polls GET until done."""
+    upload = _upload(db, upload_id, lock=True)
+    if upload.state == "done":
+        return {"media_id": str(upload.media_id) if upload.media_id else None}
+    if upload.state == "joining":
+        db.rollback()
+        return JSONResponse(status_code=202, content={"upload_id": str(upload.id), "state": "joining",
+                                                      "media_id": None})
+    if upload.state == "cancelled":
+        raise HTTPException(409, "This upload was cancelled. Start the file again.")
+    gone = desk_uploads.missing(upload)
+    if gone:
+        message = f"{len(gone)} part(s) of {upload.filename} have not arrived: send them, then complete again."
+        return JSONResponse(status_code=409, content={"missing": gone, "detail": {
+            "code": "missing_parts", "message": message, "missing": gone}})
+    target, _ = _story_for_files(db, upload.item_id)
+    if target.review_state in REFUSED_FOR_FILES:
+        _cancel_for_story(db, upload, target)
+    short = desk_uploads.disk_short(upload.size_bytes)
+    if short:
+        raise HTTPException(507, short)
+    media_id = uuid.uuid4()
+    key = f"items/{upload.item_id}/{media_id}"
+    upload.state, upload.storage_key = "joining", key
+    db.commit()  # the row lock and the connection go back before the copy
+
+    try:
+        local = desk_uploads.join(upload, key, upload.content_type or "application/octet-stream")
+    except desk_uploads.WrongSize as e:
+        _back_to_uploading(db, upload_id, key)
+        raise HTTPException(409, str(e))
+    except OSError as e:
+        log.exception("desk upload %s could not be joined", upload_id)
+        _back_to_uploading(db, upload_id, key)
+        raise HTTPException(503, f"The file could not be stored ({type(e).__name__}). Try Complete again.")
+    except BaseException:
+        _back_to_uploading(db, upload_id, key)
+        raise
+
+    upload = _upload(db, upload_id, lock=True)
+    if upload.state != "joining" or upload.storage_key != key:
+        # cancelled, or reset by the clean-up as a dead join, while this one ran: what it stored is not used
+        db.rollback()
+        desk_uploads.drop_stored(key)
+        raise HTTPException(409, "This upload changed while it was being put together. Check it and try again.")
+    item, origin = _story_for_files(db, upload.item_id)  # merged meanwhile: the story it is part of now
+    if item.review_state in REFUSED_FOR_FILES:
+        _cancel_for_story(db, upload, item, key)
+    media = add_media(db, item, source="desk", state="in_storage", original_name=upload.filename,
+                      content_type=upload.content_type, size_bytes=local.size, received_at=now(), media_id=media_id)
+    media.storage_key = key  # where the join wrote it (the story it was sent to, if it is merged since)
+    media.sha256, media.origin_item_id = local.sha256, origin
+    upload.state, upload.media_id, upload.storage_key = "done", media.id, None
+    if item.intake_state in ("on_ftp", "ftp_failed"):
+        # its other files were saved meanwhile (approved while this one was on its way): this one goes too, as a
+        # retried download does (retry_media). While an upload runs ("uploading"), it picks the file up itself
+        # (tasks._ftp_upload: "more file(s) arrived during the upload").
+        item.intake_state, item.intake_note = "collecting", None
+        schedule_finalize(db, item)  # the file is whole already: nothing to wait for
+    emit(db, "desk", "media.in_storage", {"item_id": str(item.id), "media_id": str(media.id)})
+    enqueue(db, "desk_media_previews", {"media_id": str(media.id)}, dedupe_key=f"desk_media_previews:{media.id}")
+    db.add(Audit(actor_id=caller.user.id, action="item.desk_upload", target_type="item", target_id=str(item.id),
+                 before=None, after={"media_id": str(media.id), "upload_id": str(upload.id),
+                                     "original_name": upload.filename, "size_bytes": local.size}))
+    item_changed(db, item)
+    db.commit()
+    desk_uploads.remove_parts(upload.id)
+    return {"media_id": str(media.id)}
+
+
+@router.delete("/uploads/{upload_id}")
+def cancel_upload(upload_id: uuid.UUID, caller: Caller = Depends(require("desk.review")),
+                  db: Session = Depends(get_db)):
+    """Stop sending a file: the parts are deleted. Cancelling again is fine. 409 while it is being put together, and
+    once the file is on the story (remove it there instead)."""
+    upload = _upload(db, upload_id, lock=True)
+    if upload.state == "done":
+        raise HTTPException(409, "This file is already on the story.")
+    if upload.state == "joining":
+        raise HTTPException(409, "This file is being put together now. Wait a moment, then remove it from the story.")
+    upload.state = "cancelled"
+    db.commit()
+    desk_uploads.remove_parts(upload.id)
+    return {"upload_id": str(upload.id), "state": "cancelled"}
+
+
 # --- FTP footage ------------------------------------------------------------------------------------
 
 class FootageIn(BaseModel):
@@ -1154,6 +1590,37 @@ def _connect():
 
 def _footage_snapshot(item: Item) -> dict:
     return {"footage": footage.footage_out(item)}
+
+
+def _footage_pick(db: Session, caller: Caller, raw_path: str, district_code: str | None) -> footage.Match:
+    """The footage at a path the desk picked by hand, checked and listed: a folder or file inside a district folder
+    (422 otherwise), in the story's own district unless the caller is an admin (409), present on the FTP (422).
+    Commits the session first, so no row lock is held while the FTP answers. Shared by PUT .../footage and the
+    "+ New story" form (POST /desk/items)."""
+    path = _safe_path(raw_path)
+    district = footage.under_district(path, district_service.load(db))
+    if district is None or path.count("/") < 2:
+        raise HTTPException(422, "Pick a folder or file inside a district folder.")
+    # Footage from another district's folder is almost always a mis-click; admins may still pick it.
+    if district_code and district.code != district_code and not caller.can("ftp.manage"):
+        raise HTTPException(409, f"{path} is in {district.name}'s folder, but this story is from "
+                                 f"{district_code}. Fix the story's district, or ask an admin to pick it.")
+    db.commit()  # no lock held while the FTP answers
+    remote = _connect()
+    try:
+        match = footage.files_at(footage.Lister(remote, ttl=0), path)
+    finally:
+        remote.close()
+    if match is None:
+        raise HTTPException(422, f"{path} is not on the FTP server.")
+    return match
+
+
+def _apply_footage_pick(db: Session, item: Item, match: footage.Match) -> None:
+    """Set a hand-picked footage (status manual) on a story locked by the caller, and queue its previews."""
+    item.footage_status, item.footage_path = "manual", match.path
+    item.footage_files, item.footage_bytes, item.footage_checked_at = match.files, match.bytes, now()
+    footage_previews.queue(db, item, refresh=True)
 
 
 @router.post("/items/{item_id}/footage/recheck")
@@ -1207,29 +1674,12 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
         if item.footage_status == "waiting":
             item.footage_wait_until = max(item.received_at + footage.wait_hours(), now() + footage.wait_hours())
     else:
-        path = _safe_path(body.path)
-        district = footage.under_district(path, district_service.load(db))
-        if district is None or path.count("/") < 2:
-            raise HTTPException(422, "Pick a folder or file inside a district folder.")
-        # Footage from another district's folder is almost always a mis-click; admins may still pick it.
-        if item.district_code and district.code != item.district_code and not caller.can("ftp.manage"):
-            raise HTTPException(409, f"{path} is in {district.name}'s folder, but this story is from "
-                                     f"{item.district_code}. Fix the story's district, or ask an admin to pick it.")
-        db.commit()  # no lock held while the FTP answers
-        remote = _connect()
-        try:
-            match = footage.files_at(footage.Lister(remote, ttl=0), path)
-        finally:
-            remote.close()
-        if match is None:
-            raise HTTPException(422, f"{path} is not on the FTP server.")
+        match = _footage_pick(db, caller, body.path, item.district_code)  # commits: no lock held while the FTP answers
         item = db.get(Item, item_id, with_for_update=True, populate_existing=True)
         _refuse_merged(item, caller)  # merged while the FTP answered
         if body.version != item.version:
             raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
-        item.footage_status, item.footage_path = "manual", match.path
-        item.footage_files, item.footage_bytes, item.footage_checked_at = match.files, match.bytes, now()
-        footage_previews.queue(db, item, refresh=True)
+        _apply_footage_pick(db, item, match)
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.footage", target_type="item", target_id=str(item.id),
                  before=before, after=_footage_snapshot(item)))
@@ -1266,12 +1716,33 @@ def search_footage(item_id: uuid.UUID, q: str = Query("", max_length=200), days:
     code = (district or item.district_code or "").upper()
     if not code:
         raise HTTPException(422, "This story has no district. Choose one to search.")
+    parsed = item.parsed if isinstance(item.parsed, dict) else {}  # JSONB: not trusted to be an object
+    dates = footage_search.search_dates(footage_search.received_day_of(item.received_at), parsed.get("date"), days)
+    return _search_footage(db, code, dates=dates, days=days, q=q, hint=item.reporter_slug or item.slug or "",
+                           fresh=fresh, what=f"item {item_id}")
+
+
+@router.get("/footage/search")
+def search_footage_new(q: str = Query("", max_length=200), days: int = Query(1, ge=0, le=7),
+                       district: str | None = Query(None, max_length=16), fresh: bool = False,
+                       caller: Caller = Depends(require("desk.review", ("page.inbox",))),
+                       db: Session = Depends(get_db)):
+    """The same search with no story yet: the folder picker of the "+ New story" form (owner, 19 Dec 2026). The days
+    are counted around today (IST); district is required (422 without it). Same answer as the story's search."""
+    code = (district or "").upper()
+    if not code:
+        raise HTTPException(422, "Choose a district to search.")
+    dates = footage_search.search_dates(footage_search.received_day_of(now()), None, days)
+    return _search_footage(db, code, dates=dates, days=days, q=q, hint="", fresh=fresh, what="a new story")
+
+
+def _search_footage(db: Session, code: str, *, dates, days: int, q: str, hint: str, fresh: bool, what: str) -> dict:
+    """One district's folders on those dates, matched against q (and the slug hint). 422 for a district with no FTP
+    folder, 503 when too many searches run at once, 502 when the FTP cannot be read. Commits first: nothing is held
+    while the FTP answers."""
     chosen = next((d for d in district_service.load(db) if d.code.upper() == code), None)
     if chosen is None or not chosen.ftp_folder:
         raise HTTPException(422, f"No FTP folder for district {code}.")
-    parsed = item.parsed if isinstance(item.parsed, dict) else {}  # JSONB: not trusted to be an object
-    dates = footage_search.search_dates(footage_search.received_day_of(item.received_at), parsed.get("date"), days)
-    hint = item.reporter_slug or item.slug or ""
     db.commit()  # nothing held while the FTP answers
     remote = footage_search.LazyRemote(_connect)  # logs in only if a folder is not in the listing cache
     try:
@@ -1286,7 +1757,7 @@ def search_footage(item_id: uuid.UUID, q: str = Query("", max_length=200), days:
     except HTTPException:
         raise  # _connect's 502: the FTP server cannot be reached
     except Exception as e:
-        log.exception("footage search failed: item %s, district %s", item_id, chosen.code)
+        log.exception("footage search failed: %s, district %s", what, chosen.code)
         raise HTTPException(502, f"Reading the FTP server failed: {type(e).__name__}.")
     finally:
         remote.close()

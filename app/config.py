@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     supabase_service_key: str = ""
     storage_bucket: str = "intake"
     max_upload_mb: int = 500
+    # The desk's file uploads (app/services/desk_uploads.py): at most this many GB announced by uploads still being
+    # sent or joined, all together, so the parts never fill the disk (review, 19 Dec 2026)
+    desk_upload_open_gb: float = 6.0
     # "local" keeps files in LOCAL_STORAGE_DIR instead of Supabase (python -m app.devstack sets it)
     storage_backend: str = "supabase"
     local_storage_dir: str = ".local/storage"
@@ -125,7 +128,9 @@ class Settings(BaseSettings):
     # message (and their photos, videos and voice notes are saved into it); a later message starts a new story in the
     # same chat. A fixed window: messages in a row do not stretch it (desk module B, 8 Dec 2026; was 240 s of quiet
     # since the last message). The story closes (finalize) when the window ends. The desk merges by hand beyond it.
-    whatsapp_merge_seconds: int = 300
+    # Owner, 19 Dec 2026: 0 by default. The desk clubs messages by hand (select several, Merge), so every WhatsApp
+    # message is its own story and closes at once. Set a number of seconds to group a burst automatically again.
+    whatsapp_merge_seconds: int = 0
 
     # The desk's decisions, comma-separated codes of decision_actions. Owner, 2 Dec 2026: only approve (send to
     # Octopus) and reject (with a reason); a duplicate is the reject reason "duplicate". The others (hold,

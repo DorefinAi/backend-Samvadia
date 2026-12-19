@@ -295,8 +295,11 @@ def _open_item(db: Session, source: str, conversation_key: str, received_at: dat
 
 def add_media(db: Session, item: Item, *, source: str, state: str, message: Message | None = None,
               original_name: str | None = None, content_type: str | None = None, external_ref: str | None = None,
-              size_bytes: int | None = None, received_at: datetime | None = None) -> Media:
-    media_id = uuid.uuid4()
+              size_bytes: int | None = None, received_at: datetime | None = None,
+              media_id: uuid.UUID | None = None) -> Media:
+    """media_id: chosen by the caller when the file is stored under its key before the row exists (the desk's
+    uploads, app/services/desk_uploads.py); else a new one."""
+    media_id = media_id or uuid.uuid4()
     media = Media(
         id=media_id, item_id=item.id, message_id=message.id if message else None, source=source,
         original_name=original_name, content_type=content_type, kind=kind_of(content_type),

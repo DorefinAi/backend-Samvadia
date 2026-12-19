@@ -5,6 +5,7 @@ messages   every raw message that fed an item, kept as received (training data)
 media      every file: Supabase Storage stop-over, then FTP <base>/<slug>/<original name>
 decisions  append-only desk decisions (training labels)
 decision_actions, reject_reasons, approve_reasons   the desk's choices with English/Hindi labels (seeded in 0005)
+desk_uploads  a file the desk sends to a story in parts, until it is joined into a media row (0026)
 locations  the districts: slug city codes, Hindi names, aliases reporters type, the newsroom FTP top folder
 """
 import uuid
@@ -21,7 +22,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db import Base
 
 ROLES = ("super_admin", "admin", "assignment_desk", "chief_editor", "reporter")
-SOURCES = ("portal", "outlook", "whatsapp")
+# desk: typed in by the desk with "+ New story", for a WhatsApp group the API cannot read (owner, 19 Dec 2026; 0026)
+SOURCES = ("portal", "outlook", "whatsapp", "desk")
 MESSAGE_DIRECTIONS = ("in", "out")  # out: a reply the newsroom sent from its WhatsApp Business app (0024)
 DELIVERY_STATUSES = ("sent", "delivered", "read", "failed")  # an out reply's WhatsApp ticks, in order (0024)
 PRIORITIES = ("normal", "high", "breaking")
@@ -215,6 +217,8 @@ class Item(Base):
         CheckConstraint("cardinality(entities) <= 3", name="items_entities_max3"),  # 0016
         Index("items_received_idx", "received_at"),
         Index("items_conversation_idx", "source", "conversation_key"),
+        # one story per "+ New story" form sent: conversation_key is desk:<client_id> (0026)
+        Index("items_desk_client_key", "conversation_key", unique=True, postgresql_where=text("source = 'desk'")),
         Index("items_kind_received_idx", "kind", "received_at"),
         Index("items_slug_key_idx", "slug_key"),
         Index("items_slug_lower_idx", text("lower(slug)")),  # same_slug_ci: one folder per slug, any case
@@ -407,6 +411,41 @@ class Media(Base):
     updated_at: Mapped[datetime] = _updated()
 
     item: Mapped[Item] = relationship(back_populates="media", foreign_keys=[item_id])
+
+
+# joining: Complete is joining the parts into Storage (no row lock held meanwhile); the clean-up resets a dead one
+DESK_UPLOAD_STATES = ("uploading", "joining", "done", "cancelled")
+
+
+class DeskUpload(Base):
+    """One file the desk sends to a story in parts (app/services/desk_uploads.py, 0026): the Cloudflare tunnel takes at
+    most 100 MB per request. The parts wait on disk until the file is joined and stored as a media row (media_id)."""
+    __tablename__ = "desk_uploads"
+    __table_args__ = (
+        CheckConstraint(_in("state", DESK_UPLOAD_STATES), name="desk_uploads_state_check"),
+        CheckConstraint("size_bytes > 0", name="desk_uploads_size_bytes_check"),
+        CheckConstraint("part_size > 0", name="desk_uploads_part_size_check"),
+        CheckConstraint("parts > 0", name="desk_uploads_parts_check"),
+        Index("ix_desk_uploads_item", "item_id"),
+        Index("ix_desk_uploads_open", "updated_at", postgresql_where=text("state IN ('uploading', 'joining')")),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    filename: Mapped[str] = mapped_column(Text, nullable=False)
+    content_type: Mapped[str | None] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    part_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    parts: Mapped[int] = mapped_column(Integer, nullable=False)
+    parts_done: Mapped[list[int]] = mapped_column(ARRAY(Integer), nullable=False, server_default=text("'{}'"),
+                                                  default=list)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, server_default="uploading", default="uploading")
+    media_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("media.id", ondelete="SET NULL"))
+    # While joining: the Storage key the file is being written to, so the clean-up can delete a half-stored one
+    storage_key: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
 
 
 class DecisionAction(Base):

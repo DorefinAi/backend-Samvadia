@@ -27,6 +27,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "X-CSRF", "Last-Event-ID"],
+    # the desk's part uploads are cross-origin XHRs: the browser shows a 503's Retry-After only when exposed
+    expose_headers=["Retry-After"],
 )
 
 for module in (auth, reporter, desk, media, admin, webhooks, events, feed):

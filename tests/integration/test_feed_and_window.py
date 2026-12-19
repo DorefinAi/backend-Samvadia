@@ -3,6 +3,7 @@ and the WhatsApp story window (5 minutes from the story's first message; desk mo
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from lxml import etree
 
 NOW = datetime.now(timezone.utc)
@@ -70,7 +71,15 @@ def _wa(text, at, wa_id="919800000001", n=[0]):
         return item.id, created
 
 
-def test_a_whatsapp_story_takes_five_minutes_from_its_first_message():
+@pytest.fixture
+def five_minute_window(monkeypatch):
+    """These tests are about the automatic window. Owner, 19 Dec 2026: it is off by default (WHATSAPP_MERGE_SECONDS=0,
+    the desk clubs messages by hand), so they set the 300 s they were written for."""
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "whatsapp_merge_seconds", 300)
+
+
+def test_a_whatsapp_story_takes_five_minutes_from_its_first_message(five_minute_window):
     """Desk module B (8 Dec 2026): a fixed window of WHATSAPP_MERGE_SECONDS (300) from the story's FIRST message;
     messages in a row never stretch it (it used to be 4 minutes of quiet since the last one)."""
     from app.config import get_settings
@@ -91,7 +100,7 @@ def test_a_whatsapp_story_takes_five_minutes_from_its_first_message():
     assert created and other not in (first, later)  # one chat per number
 
 
-def test_a_message_sent_before_the_open_story_but_delivered_second_joins_it():
+def test_a_message_sent_before_the_open_story_but_delivered_second_joins_it(five_minute_window):
     """Review P2: WhatsApp delivers out of order; a message stamped before the story's first one still joins while
     the story is open (within one window of it), and becomes its first message."""
     from app.db import session_scope
@@ -111,7 +120,7 @@ def test_a_message_sent_before_the_open_story_but_delivered_second_joins_it():
     assert created and older != first
 
 
-def test_finalize_waits_for_the_end_of_the_window_from_the_first_message():
+def test_finalize_waits_for_the_end_of_the_window_from_the_first_message(five_minute_window):
     from types import SimpleNamespace
 
     from app.api.webhooks import finalize_delay
@@ -124,7 +133,7 @@ def test_finalize_waits_for_the_end_of_the_window_from_the_first_message():
     assert finalize_delay(item, at=first + timedelta(hours=1)) == 0
 
 
-def test_a_burst_delivered_late_gets_its_window_from_when_we_got_it():
+def test_a_burst_delivered_late_gets_its_window_from_when_we_got_it(five_minute_window):
     """Review P3: the phone was offline for an hour; the burst arrives now. The window runs from our receipt of its
     first message, so the rest of the burst still joins before the story closes (it used to close at once)."""
     from types import SimpleNamespace
@@ -142,7 +151,7 @@ def test_a_burst_delivered_late_gets_its_window_from_when_we_got_it():
     assert finalize_delay(ahead, at=got) == 360
 
 
-def test_the_webhook_schedules_finalize_at_the_end_of_the_window(monkeypatch):
+def test_the_webhook_schedules_finalize_at_the_end_of_the_window(monkeypatch, five_minute_window):
     from sqlalchemy import select
 
     from app.api.webhooks import store_one

@@ -47,14 +47,15 @@ MAX_ERROR = 300
 IST_SHIFT = literal_column("interval '5 hours 30 minutes'")
 
 SOURCE_LABELS = {"whatsapp": "Received on WhatsApp", "outlook": "Received by email",
-                 "portal": "Sent from the reporter portal"}
+                 "portal": "Sent from the reporter portal", "desk": "Typed in by the desk"}
 # Failed jobs, by kind (summary.failures), and which stage's `failed` count each feeds
 JOB_LABELS = {"ftp_upload": "FTP upload", "ftp_rename": "FTP folder rename",
               "fetch_whatsapp_media": "WhatsApp file download", "fetch_mail_attachment": "Email attachment download",
               "fetch_portal_media": "Portal file download",
               "fetch_mail": "Outlook mailbox poll", "finalize_item": "Slug and intake",
               "purge_storage": "Storage clean-up", "footage_scan": "FTP footage scan", "cleanup": "Clean-up",
-              "purge_previews": "Preview clean-up", "footage_previews": "FTP footage previews"}
+              "purge_previews": "Preview clean-up", "footage_previews": "FTP footage previews",
+              "desk_media_previews": "Desk file previews"}
 STAGE_JOBS = {"intake": ("fetch_whatsapp_media", "fetch_mail_attachment", "fetch_portal_media", "fetch_mail",
                          "finalize_item"),
               "ftp": ("ftp_upload", "ftp_rename")}

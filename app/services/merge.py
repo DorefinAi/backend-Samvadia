@@ -7,7 +7,9 @@ apart, a second email) and the desk joins them into one.
 The target is the earliest story (received_at). The others' messages and files move to it, each row keeping where it
 came from (messages.origin_item_id / media.origin_item_id); the others keep their rows with review_state 'merged' and
 merged_into = the target, so the desk list hides them and an un-merge can bring them back. The target's body becomes
-every story's current body in received_at order, a blank line between; its headline stays. Approving the target
+every story's current body in received_at order, a blank line between; its headline stays, unless it is empty: then
+the first headline of the others, in time order (owner, 19 Dec 2026). A target with a reporter but no slug yet gets
+one built from the merged text (finalize); a slug it has is kept. Approving the target
 uploads every file and publishes ONE story; the merged ones never reach the feed.
 
 Not a desk decision (no decisions row, no training label): audit rows only.
@@ -128,7 +130,8 @@ def _footage_state(item: Item) -> dict:
 
 
 def _target_state(item: Item) -> dict:
-    return {"headline": item.headline, "body": item.body, "reporter_slug": item.reporter_slug,
+    return {"headline": item.headline, "body": item.body, "intake_note": item.intake_note,
+            "reporter_slug": item.reporter_slug,
             "slug_key": item.slug_key, "parsed": item.parsed, "review_state": item.review_state,
             "version": item.version, **_footage_state(item)}
 
@@ -239,6 +242,11 @@ def merge(db: Session, user_id: uuid.UUID, refs: list[tuple[uuid.UUID, int]],
         db.expire(o, ["messages", "media"])
 
     target.body = "\n\n".join(b for b in ((i.body or "").strip() for i in items) if b)
+    if not (target.headline or "").strip():
+        # Owner, 19 Dec 2026: the desk clubs WhatsApp messages by hand, and the first one is often only a photo. The
+        # story then takes the first headline of the stories merged into it, in time order; un-merge gives the empty
+        # one back (the item.merge row keeps it).
+        target.headline = next((o.headline for o in others if (o.headline or "").strip()), target.headline)
     copied_slug = None
     if not target.slug and not target.reporter_slug:
         source = next((o for o in others if o.reporter_slug), None)
@@ -251,6 +259,13 @@ def merge(db: Session, user_id: uuid.UUID, refs: list[tuple[uuid.UUID, int]],
     district_suggest.refresh(db, target)  # the text changed
     if copied_slug and target.intake_state in ("collecting", "needs_desk"):
         schedule_finalize(db, target)  # builds the slug from the copied reporter's slug
+    # A target with a reporter but no slug yet (its slug could not be built from a photo-only first message) gets one
+    # built from the merged text, by the same finalize as any story (owner, 19 Dec 2026). A slug it already has is
+    # kept: the desk may have read it, and the reporter may be filming under it.
+    slug_built = (not copied_slug and not target.slug and target.reporter_id is not None
+                  and target.intake_state == "needs_desk")
+    if slug_built:
+        schedule_finalize(db, target)
 
     # the desk list places the target at its newest piece (models.Item.last_piece_at)
     newest = max(i.last_piece_at or i.received_at for i in items)
@@ -264,7 +279,7 @@ def merge(db: Session, user_id: uuid.UUID, refs: list[tuple[uuid.UUID, int]],
         o.version += 1
     db.add(Audit(actor_id=user_id, action="item.merge", target_type="item", target_id=str(target.id), before=before,
                  after={"headline": target.headline, "body": target.body, "merged": [str(i) for i in other_ids],
-                        "slug_copied_from": copied_slug, **_footage_state(target)}))
+                        "slug_copied_from": copied_slug, "slug_built": slug_built, **_footage_state(target)}))
 
     ids = [i.id for i in items]
     db.execute(duplicates.LOCK)  # items locked first, then the duplicate lock: the order duplicates.py allows
@@ -343,6 +358,7 @@ def unmerge(db: Session, user_id: uuid.UUID, target_id: uuid.UUID, version: int 
 
     first = _first_merge(db, target.id)
     was = (first.before or {}) if first is not None else {}
+    rebuild = False
     before = {**_target_state(target), "merged": [str(m.id) for m in members]}
     ids = [m.id for m in members]
     db.flush()
@@ -355,13 +371,27 @@ def unmerge(db: Session, user_id: uuid.UUID, target_id: uuid.UUID, version: int 
 
     if was:
         later = _later_text(db, target, first)  # the reporter's replies since the merge: never dropped
-        target.headline = was.get("headline", target.headline) or target.headline
+        if isinstance(was.get("headline"), str):
+            set_by_merge = (first.after or {}).get("headline")
+            filled = not was["headline"].strip() and isinstance(set_by_merge, str) and set_by_merge != was["headline"]
+            # An empty headline the merge filled from another story comes back only while the story still has the one
+            # the merge set: a headline the desk typed after the merge stays (review, 19 Dec 2026). Any other headline
+            # is restored as before (edits after a merge are lost, LOST_EDITS).
+            if not filled or target.headline == set_by_merge:
+                target.headline = was["headline"]
         body = was.get("body", target.body) or ""
         target.body = "\n\n".join(x for x in (body.strip(), *later) if x) if later else body
         copied = (first.after or {}).get("slug_copied_from")
         if copied:  # only what the merge set; a slug found or typed since stays
             for field in SLUG_FIELDS:
                 setattr(target, field, was.get(field))
+        if (first.after or {}).get("slug_built") and not target.slug_edited and target.intake_state in (
+                "needs_desk", "ready"):
+            # the slug the merge had built from the merged text: built again from the story's own text (or parked
+            # for the desk as before). A slug the desk typed since stays.
+            target.slug, target.intake_state = None, "needs_desk"
+            target.intake_note = was.get("intake_note") or "Building the slug again after the un-merge."
+            rebuild = True
         if "footage_status" in was:
             target.footage_status, target.footage_path = was["footage_status"], was.get("footage_path")
             target.footage_files, target.footage_bytes = list(was.get("footage_files") or []), \
@@ -384,6 +414,9 @@ def unmerge(db: Session, user_id: uuid.UUID, target_id: uuid.UUID, version: int 
     db.add(Audit(actor_id=user_id, action="item.unmerge", target_type="item", target_id=str(target.id),
                  before=before, after={**_target_state(target), "restored": [str(m.id) for m in members]}))
     _requeue(db, [target, *members])
+    if rebuild:
+        from app.intake import schedule_finalize  # late: intake imports the services this one does
+        schedule_finalize(db, target)
     for item in (target, *members):
         item_changed(db, item)
     db.flush()

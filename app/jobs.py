@@ -30,6 +30,7 @@ QUEUE_FOR = {
     "ftp_upload": "media",
     "ftp_rename": "media", "portal_move": "media", "purge_storage": "media", "purge_previews": "media",
     "footage_previews": "previews",
+    "desk_media_previews": "previews",  # a file the desk attached: its thumbnail/preview (minutes of ffmpeg for a video)
     "duplicate_check": "checks",
     "brain_embed": "gpu",
 }

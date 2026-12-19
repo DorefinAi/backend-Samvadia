@@ -919,7 +919,9 @@ def test_r4_paging_by_list_at_as_the_desk_does_misses_nothing(desk):  # noqa: F8
     assert page["counts"]["all"] == 6
 
 
-def test_r5_a_message_joins_the_story_whose_window_holds_it(desk):  # noqa: F811
+def test_r5_a_message_joins_the_story_whose_window_holds_it(desk, monkeypatch):  # noqa: F811
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "whatsapp_merge_seconds", 300)  # the automatic window (off by default since 19 Dec)
     from app.db import session_scope
     from app.intake import add_message
     from app.models import Item
