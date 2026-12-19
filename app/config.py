@@ -69,7 +69,16 @@ class Settings(BaseSettings):
     portal_save_text_file: bool = True
     # Testing: story uploads and folder renames go to this local folder instead of the FTP, laid out as on the FTP
     # (FTP_UPLOAD_DIR/Vartamaan_DND/<slug>/...). The newsroom FTP is still read for footage. Empty = the FTP.
+    # SAVE_ON_NEWSROOM_DRIVE (below) wins over it.
     ftp_upload_dir: str = ""
+    # Owner, 19 Dec 2026: approved stories' own files are saved on the newsroom share itself (NEWSROOM_DRIVE_DIR, A:\),
+    # the same drive the district folders and footage are read from, in <District>\<Month>\<Day>\<SLUG> named the way
+    # each district already names its folders (app/services/save_place.py). The share must be there: when it is not, a
+    # save waits and tries again, it never writes anywhere else.
+    save_on_newsroom_drive: bool = False
+    # With SAVE_ON_NEWSROOM_DRIVE: a test folder on the share (for example Vartamaan_DND\SAMVADIA_TEST) that gets the same
+    # district layout inside it. Empty = the real district folders.
+    save_test_folder: str = ""
     # The Windows folder the FTP's "/" is on disk, and the longest full path a saved file may have there
     # (FTP_DISK_ROOT\<District>\<Month>\<DDMMYY>\<SLUG>\<file>, 40 characters allowed for the file name). A story whose
     # folder would go past it is parked for the desk to type a shorter slug, before anything is written

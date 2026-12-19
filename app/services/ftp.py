@@ -46,6 +46,10 @@ class BrokenCopy(IOError):
         self.path = path
 
 
+class DriveUnreachable(OSError):
+    """The newsroom share (NEWSROOM_DRIVE_DIR) is not there: a save must wait for it, never go somewhere else."""
+
+
 class NameTaken(FileExistsError):
     """write_once: the server refused a new file because one of that name appeared after the folder was listed."""
 
@@ -135,7 +139,7 @@ _story_folder: contextvars.ContextVar[str | None] = contextvars.ContextVar("ftp_
 
 @contextmanager
 def story_writes(district_folder: str | None = None, story_folder: str | None = None) -> Iterator[None]:
-    local = bool(get_settings().ftp_upload_dir)
+    local = bool(upload_dir())
     top = _write_root_for(district_folder) if not local and get_settings().ftp_district_writes else None
     tokens = (_local_story_writes.set(local), _district_top.set(top),
               _story_folder.set(clean_path(story_folder) if story_folder else None))
@@ -163,7 +167,7 @@ def _write_root_for(folder: str | None) -> str | None:
 
 def district_writes_allowed() -> bool:
     """Story files may go to the districts' own folders: the local test folder, or FTP_DISTRICT_WRITES on."""
-    return bool(get_settings().ftp_upload_dir) or get_settings().ftp_district_writes
+    return bool(upload_dir()) or get_settings().ftp_district_writes
 
 
 def write_roots() -> list[str]:
@@ -451,10 +455,14 @@ class SftpRemote:
 
 
 class LocalDirRemote:
-    """The Remote calls on a local folder laid out as the FTP (FTP_UPLOAD_DIR, testing): /Vartamaan_DND/SLUG/a.mp4 is
-    <root>/Vartamaan_DND/SLUG/a.mp4. The same write rules apply, and no path can leave the root."""
+    """The Remote calls on a local folder laid out as the FTP (FTP_UPLOAD_DIR, testing; or the newsroom share):
+    /Vartamaan_DND/SLUG/a.mp4 is <root>/Vartamaan_DND/SLUG/a.mp4. The same write rules apply, and no path can leave the
+    root. must_exist: inside this folder (the share's root), the root must already be there: a share that is not
+    connected raises DriveUnreachable instead of reading as empty or being made on this PC's disk."""
 
-    def __init__(self, root: str):
+    def __init__(self, root: str, must_exist: str | None = None):
+        if must_exist is not None and not _is_dir(must_exist):
+            raise DriveUnreachable(f"The newsroom drive {must_exist} is not reachable.")
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
 
@@ -527,12 +535,39 @@ class LocalDirRemote:
         pass
 
 
-def connect_upload() -> Remote:
-    """Where story files are written: the local FTP_UPLOAD_DIR when set (testing), else the FTP."""
+def _is_dir(path: str) -> bool:
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
+def upload_dir() -> str:
+    """The folder story files are written to instead of the FTP, "" for the FTP: the newsroom share (or its test folder)
+    with SAVE_ON_NEWSROOM_DRIVE, else FTP_UPLOAD_DIR. A test folder that would leave the share is refused."""
     s = get_settings()
-    folder = s.ftp_upload_dir.strip()
+    if not s.save_on_newsroom_drive:
+        return s.ftp_upload_dir.strip()
+    drive = s.newsroom_drive_dir.strip()
+    if not drive:
+        raise RuntimeError("SAVE_ON_NEWSROOM_DRIVE needs NEWSROOM_DRIVE_DIR (the newsroom share, for example A:\\).")
+    test = s.save_test_folder.strip().strip("\\/")
+    if not test:
+        return drive
+    parts = re.split(r"[\\/]+", test)
+    if any(p in ("", ".", "..") or not _FOLDER_NAME.fullmatch(p) or p.split(".")[0].rstrip().upper() in _RESERVED
+           for p in parts):
+        raise RuntimeError(f"SAVE_TEST_FOLDER {test!r} must be plain folder names inside the newsroom drive.")
+    return str(Path(drive, *parts))
+
+
+def connect_upload() -> Remote:
+    """Where story files are written: the newsroom share (SAVE_ON_NEWSROOM_DRIVE) or FTP_UPLOAD_DIR, else the FTP.
+    The share not connected: DriveUnreachable (the caller waits and tries again)."""
+    s = get_settings()
+    folder = upload_dir()
     if folder:
-        return LocalDirRemote(folder)
+        return LocalDirRemote(folder, must_exist=s.newsroom_drive_dir.strip() if s.save_on_newsroom_drive else None)
     if s.ftp_write_user and s.ftp_write_password:  # the write login; reads and listings keep the read login
         return connect(s.model_copy(update={"ftp_user": s.ftp_write_user, "ftp_password": s.ftp_write_password}))
     return connect(s)
@@ -543,7 +578,7 @@ def connect(s: Settings | None = None) -> Remote:
         s = get_settings()
         drive = s.newsroom_drive_dir.strip()
         if drive:
-            return LocalDirRemote(drive)
+            return LocalDirRemote(drive, must_exist=drive)
     if s.ftp_protocol == "sftp":
         return SftpRemote(s)
     if s.ftp_protocol in ("ftp", "ftps"):

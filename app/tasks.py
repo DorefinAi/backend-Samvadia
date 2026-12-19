@@ -90,7 +90,7 @@ def _ftp_upload(db: Session, payload: dict) -> None:
     item = _item(db, payload)
     if item is None or not item.slug:
         return
-    if not get_settings().ftp_host and not get_settings().ftp_upload_dir:  # not set up yet: wait for FTP_HOST
+    if not get_settings().ftp_host and not ftp.upload_dir():  # not set up yet: wait for FTP_HOST
         raise RetryLater(300, "FTP_HOST is not set")
     if not item.ftp_folder:
         if item.arrival_save:
@@ -114,8 +114,8 @@ def _ftp_upload(db: Session, payload: dict) -> None:
             raise RetryLater(5, "the FTP folder was renamed while this upload waited")
         files = db.scalars(select(Media).where(Media.item_id == item.id, Media.state == "in_storage")
                            .order_by(Media.received_at, Media.created_at)).all()
+        remote = _connect_upload(db, item)
         workdir = tempfile.mkdtemp(prefix="vai-")
-        remote = ftp.connect_upload()
         try:
             remote.makedirs(folder)
             listed = set(remote.listdir(folder))
@@ -162,6 +162,11 @@ def _ftp_upload(db: Session, payload: dict) -> None:
                     db.rollback()
             if item.arrival_save and get_settings().portal_save_text_file:
                 _write_story_text(db, item, remote, folder, taken, workdir)
+        except OSError as e:
+            if _drive_gone():  # the share went away during the save: wait for it, as before the save began
+                db.rollback()
+                _drive_wait(db, item, ftp.DriveUnreachable(f"The newsroom drive went away during the save ({e})."))
+            raise
         finally:
             remote.close()
             shutil.rmtree(workdir, ignore_errors=True)
@@ -170,6 +175,7 @@ def _ftp_upload(db: Session, payload: dict) -> None:
         Media.item_id == item.id, Media.state.in_(("in_storage", *WAITING_STATES))))
     if pending:
         raise RetryLater(15, f"{pending} more file(s) arrived during the upload")
+    _drive_back(db, item)  # the files are saved: no longer waiting for the drive
     if item.review_state == "approved" and moves_on_approve(item):
         start_move(db, item)  # an approved portal story: its folder moves to the district's real place first
         return
@@ -308,6 +314,50 @@ def _story_day(item: Item):
     return came
 
 
+DRIVE_WAIT_NOTE = "Waiting for the newsroom drive:"
+
+
+def _drive_gone() -> bool:
+    """Saving on the newsroom share (SAVE_ON_NEWSROOM_DRIVE) and the share is not there now."""
+    s = get_settings()
+    return s.save_on_newsroom_drive and not ftp._is_dir(s.newsroom_drive_dir.strip())
+
+
+def _drive_wait(db: Session, item: Item, why: Exception):
+    """The newsroom share is not there: the desk sees one waiting line above the story's other notes (kept, never
+    repeated), and the job tries again in two minutes. Nothing is written anywhere else meanwhile. Always raises."""
+    line = f"{DRIVE_WAIT_NOTE} {why} The files are saved as soon as it is back."
+    rest = _without_drive_wait(item.intake_note)
+    note = (f"{line}\n{rest}" if rest else line)[:500]
+    if item.intake_note != note:
+        item.intake_note = note
+        item_changed(db, item)
+        db.commit()
+    log.warning("slug %s: %s", item.slug, why, extra={"slug": item.slug, "item_id": str(item.id)})
+    raise RetryLater(120, str(why)) from why
+
+
+def _without_drive_wait(note: str | None) -> str | None:
+    """The note without the drive-waiting line (the desk's other notes stay)."""
+    kept = [x for x in (note or "").split("\n") if x and not x.startswith(DRIVE_WAIT_NOTE)]
+    return "\n".join(kept) or None
+
+
+def _drive_back(db: Session, item: Item) -> None:
+    """The save got through: the waiting line goes, the other notes stay."""
+    if item.intake_note and DRIVE_WAIT_NOTE in item.intake_note:
+        item.intake_note = _without_drive_wait(item.intake_note)
+        item_changed(db, item)
+
+
+def _connect_upload(db: Session, item: Item):
+    """ftp.connect_upload, or wait for the newsroom share (_drive_wait)."""
+    try:
+        return ftp.connect_upload()
+    except ftp.DriveUnreachable as e:
+        _drive_wait(db, item, e)
+
+
 def _where_to_save(db: Session, item: Item) -> bool:
     """At approve (FTP_UPLOAD_ON=approve). Owner, 3 Dec 2026, and 7 Dec 2026 ("the WhatsApp files are always saved"):
     set item.ftp_folder to the district's folder for the story's day, in the district's own naming (save_place), or
@@ -318,9 +368,13 @@ def _where_to_save(db: Session, item: Item) -> bool:
     from app.services import save_place
 
     lister = None
-    if get_settings().ftp_host:
+    if get_settings().ftp_host or get_settings().save_on_newsroom_drive:  # the drive is read for its district folders
         try:
             lister = footage.Lister(ftp.connect(), ttl=0)
+        except ftp.DriveUnreachable as e:
+            if get_settings().save_on_newsroom_drive:
+                _drive_wait(db, item, e)  # tells the desk and waits, the same as the save itself
+            raise RetryLater(300, f"FTP not reachable to look for the footage: {type(e).__name__}: {e}") from e
         except Exception as e:
             raise RetryLater(300, f"FTP not reachable to look for the footage: {type(e).__name__}: {e}") from e
     try:
@@ -423,9 +477,10 @@ def _write_story_text(db: Session, item: Item, remote: ftp.Remote, folder: str, 
 
 
 def _drive_path(rel: str) -> "Path":
-    """The newsroom drive's (A:\\) path of an FTP path ("/JAIPUR/DEC/..."), refused when it would leave the drive."""
+    """The newsroom drive's (A:\\) path of an FTP path ("/JAIPUR/DEC/..."), refused when it would leave the drive.
+    Saving on the drive with SAVE_TEST_FOLDER: inside that test folder, where the files were saved."""
     from pathlib import Path
-    root = Path(get_settings().newsroom_drive_dir).resolve()
+    root = Path(ftp.upload_dir() if get_settings().save_on_newsroom_drive else get_settings().newsroom_drive_dir).resolve()
     path = (root / rel.lstrip("/\\")).resolve()
     if root != path and root not in path.parents:
         raise GiveUp(f"{rel} is outside the newsroom drive")
@@ -552,6 +607,7 @@ def portal_move(db: Session, payload: dict) -> None:
         _desk_note(db, item, f"Not moved ({why}): the files stay in {old}")
     if not quiet:
         item.intake_state = "on_ftp"
+        _drive_back(db, item)
         item_changed(db, item)
         release_waiting(db, item)
     db.commit()
@@ -579,13 +635,13 @@ def _ftp_rename(db: Session, payload: dict) -> None:
     ftp.check_writable(new)
     if new.lower() == old.lower():
         return  # only the letter case changed: the newsroom FTP (Windows) sees the same folder, so keep it
-    if not get_settings().ftp_host and not get_settings().ftp_upload_dir:
+    if not get_settings().ftp_host and not ftp.upload_dir():
         raise RetryLater(300, "FTP_HOST is not set")
     with _folder_lock(old, new):
         media_rows = db.scalars(select(Media).where(Media.item_id == item.id, Media.ftp_path.isnot(None))).all()
         shared = db.scalar(select(Item.id).where(func.lower(Item.ftp_folder) == old.lower(), Item.id != item.id)
                            .limit(1)) is not None
-        remote = ftp.connect_upload()
+        remote = _connect_upload(db, item)
         try:
             if not shared and remote.exists(old) and not remote.exists(new):
                 remote.rename(old, new)
@@ -610,9 +666,15 @@ def _ftp_rename(db: Session, payload: dict) -> None:
                     taken.add(name)
                     media.file_name, media.ftp_path = name, posixpath.join(new, name)
                     db.commit()
+        except OSError as e:
+            if _drive_gone():
+                db.rollback()
+                _drive_wait(db, item, ftp.DriveUnreachable(f"The newsroom drive went away during the rename ({e})."))
+            raise
         finally:
             remote.close()
         item.ftp_folder = new  # committed before the lock is released, so a waiting upload sees the new folder
+        _drive_back(db, item)
         item_changed(db, item)
         db.commit()
 
