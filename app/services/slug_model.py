@@ -19,10 +19,11 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import httpx
@@ -225,15 +226,61 @@ Call = Callable[[list[dict]], str]
 KEEP_LOADED = -1  # the one model stays in memory: the desk's Generate button must answer at once (owner, 22 Dec 2026)
 
 
-def load() -> None:
-    """Put the model in memory (no words asked). Never raises: without it the first Generate is only slower."""
+KEEP_EVERY_SECONDS = 60
+HOLD_HOURS = 24
+
+
+def hold_file() -> Path:
+    """Training needs the whole graphics card: while this file is there (and not forgotten), the model is left out."""
+    return Path(get_settings().slug_model_context_file or DEFAULT_CONTEXT).with_name("hold")
+
+
+def held() -> bool:
+    try:
+        return time.time() - hold_file().stat().st_mtime < HOLD_HOURS * 3600
+    except OSError:
+        return False
+
+
+def stays_loaded() -> bool:
+    """Ollama has the model in memory with no time to leave it. Raises when Ollama does not answer."""
+    s = get_settings()
+    r = httpx.get(f"{s.slug_llm_url.rstrip('/')}/api/ps", timeout=10)
+    r.raise_for_status()
+    name = s.slug_model_name.removesuffix(":latest")
+    mine = next((m for m in r.json().get("models") or [] if str(m.get("name", "")).removesuffix(":latest") == name), None)
+    year = str((mine or {}).get("expires_at") or "")[:4]
+    return year.isdigit() and int(year) > datetime.now().year + 1
+
+
+def keep_loaded(stop: threading.Event | None = None) -> None:
+    """Runs for as long as the API does: whatever unloads the model or gives it a time to leave (another program's call,
+    a restart of Ollama), it is back within a minute."""
+    stop, down = stop or threading.Event(), False
+    while True:
+        try:
+            down = not held() and not stays_loaded() and not load(quiet=down)
+        except Exception as e:  # noqa: BLE001  Ollama is down: said once, not every minute
+            if not down:
+                log.warning("slug model cannot be checked: %s: %s", type(e).__name__, e)
+            down = True
+        if stop.wait(KEEP_EVERY_SECONDS):
+            return
+
+
+def load(quiet: bool = False) -> bool:
+    """Put the model in memory (no words asked). True when it is. Never raises: without it the
+    first Generate is only slower. quiet: a failure was said already."""
     s = get_settings()
     try:
         httpx.post(f"{s.slug_llm_url.rstrip('/')}/api/generate", timeout=120, json={
             "model": s.slug_model_name, "keep_alive": KEEP_LOADED, "options": {"num_ctx": NUM_CTX}}).raise_for_status()
         log.info("slug model %s is loaded", s.slug_model_name)
+        return True
     except Exception as e:  # noqa: BLE001
-        log.warning("slug model not loaded at start: %s: %s", type(e).__name__, e)
+        if not quiet:
+            log.warning("slug model not loaded: %s: %s", type(e).__name__, e)
+        return False
 
 
 def ollama_call(messages: list[dict], temperature: float = 0) -> str:
@@ -252,6 +299,8 @@ def model_words(rules: "S.SubjectPick", *, reporter: str | None, city: str | Non
     temperature > 0 gives a different answer each time (the desk's magic button); 0 is the answer the slug is built from.
     rules: slug_subject.pick(...) for this story. db_usual: the reporter's latest subjects from the database, newest first."""
     if not rules.sentences or not rules.candidates:
+        return []
+    if call is None and held():  # training has the graphics card: asking would load the model beside it
         return []
     started = time.monotonic()
     try:

@@ -18,7 +18,7 @@ async def lifespan(app: FastAPI):
     # Here, not at import: uvicorn has configured its loggers by now (dictConfig would drop a handler added earlier)
     opslog.install("samvadia-api", "api")
     if get_settings().slug_model_enabled:
-        threading.Thread(target=slug_model.load, name="slug-model-load", daemon=True).start()  # takes seconds: not waited for
+        threading.Thread(target=slug_model.keep_loaded, name="slug-model", daemon=True).start()  # not waited for
     yield
     opslog.flush()
 
