@@ -359,6 +359,19 @@ def _connect_upload(db: Session, item: Item):
         _drive_wait(db, item, e)
 
 
+def _test_suffix(db: Session, item: Item) -> str:
+    """SAVE_FOLDER_SUFFIX when the story was approved by one of SAVE_FOLDER_SUFFIX_USERS (a live save test), else ""."""
+    from app.models import Decision, User
+
+    s = get_settings()
+    users = s.save_folder_suffix_user_list
+    if not s.save_folder_suffix or not users:
+        return ""
+    approver = db.scalar(select(User.username).join(Decision, Decision.user_id == User.id).where(
+        Decision.item_id == item.id, Decision.action == "approve").order_by(Decision.created_at.desc()).limit(1))
+    return s.save_folder_suffix if approver and approver.casefold() in users else ""
+
+
 def _where_to_save(db: Session, item: Item) -> bool:
     """At approve (FTP_UPLOAD_ON=approve). Owner, 3 Dec 2026, and 7 Dec 2026 ("the WhatsApp files are always saved"):
     set item.ftp_folder to the district's folder for the story's day, in the district's own naming (save_place), or
@@ -404,7 +417,7 @@ def _where_to_save(db: Session, item: Item) -> bool:
         words = " ".join(x for x in (item.reporter_slug, item.slug, (item.parsed or {}).get("city_token")) if x)
         spot = save_place.place(lister, district, _story_day(item), item.slug, slug_words=words,
                                 fallback_root=get_settings().ftp_base_dir)
-        item.ftp_folder = spot.folder
+        item.ftp_folder = spot.folder + _test_suffix(db, item)
         log.info("slug %s: saving in %s (%s)", item.slug, spot.folder, spot.how,
                  extra={"slug": item.slug, "item_id": str(item.id)})
         return True

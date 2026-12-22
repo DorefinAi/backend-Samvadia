@@ -1,4 +1,5 @@
 """Every setting in one place, read from environment variables (or a local .env)."""
+import re
 from datetime import datetime
 from functools import lru_cache
 from uuid import UUID
@@ -82,6 +83,14 @@ class Settings(BaseSettings):
     # With SAVE_ON_NEWSROOM_DRIVE: a test folder on the share (for example Vartamaan_DND\SAMVADIA_TEST) that gets the same
     # district layout inside it. Empty = the real district folders.
     save_test_folder: str = ""
+    # Live save test (owner, 21 Dec 2026): added to the end of the story's own folder name at Approve, for example
+    # _VARTAMAAN_TESTING -> <District>\<Month>\<Day>\<SLUG>_VARTAMAAN_TESTING, so test saves in the real district
+    # folders are easy to find and delete by hand. Letters, digits, _ and - only. Empty = the plain slug.
+    save_folder_suffix: str = ""
+    # Who gets SAVE_FOLDER_SUFFIX: the desk logins (usernames, comma separated) whose approvals are test approvals. Only
+    # their approvals are tagged; everyone else's save as usual. Empty = nobody is tagged (owner, 21 Dec 2026: a real
+    # story approved on the shared desk login during the test was tagged too).
+    save_folder_suffix_users: str = ""
     # The Windows folder the FTP's "/" is on disk, and the longest full path a saved file may have there
     # (FTP_DISK_ROOT\<District>\<Month>\<DDMMYY>\<SLUG>\<file>, 40 characters allowed for the file name). A story whose
     # folder would go past it is parked for the desk to type a shorter slug, before anything is written
@@ -294,6 +303,18 @@ class Settings(BaseSettings):
         if value not in ("close", "approve"):
             raise ValueError(f"FTP_UPLOAD_ON {value!r}: use close or approve")
         return value
+
+    @field_validator("save_folder_suffix")
+    @classmethod
+    def _suffix_is_plain(cls, value: str) -> str:
+        value = (value or "").strip()
+        if value and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", value):
+            raise ValueError(f"SAVE_FOLDER_SUFFIX {value!r}: letters, digits, _ and - only (at most 40)")
+        return value
+
+    @property
+    def save_folder_suffix_user_list(self) -> set[str]:
+        return {u.strip().casefold() for u in self.save_folder_suffix_users.split(",") if u.strip()}
 
     @field_validator("feed_since")
     @classmethod

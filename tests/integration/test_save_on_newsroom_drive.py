@@ -101,6 +101,39 @@ def test_a_missing_drive_makes_the_save_wait_and_tells_the_desk(drive, desk, mon
     assert (drive / "JAIPUR" / "DEC" / "031226" / slug).is_dir()
 
 
+def test_the_save_folder_suffix_tags_only_the_storys_own_folder(drive, desk, monkeypatch):  # noqa: F811
+    """Live save test (owner, 21 Dec 2026): a test login's approval -> <SLUG>_VARTAMAAN_TESTING in the real day folder."""
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "save_folder_suffix", "_VARTAMAAN_TESTING")
+    monkeypatch.setattr(get_settings(), "save_folder_suffix_users", "Tester, DESK1")  # any letter case
+    item_id = _jaipur_story(monkeypatch)
+    _approve(desk, item_id)
+    state, slug, folder = _state(item_id)
+    assert state == "on_ftp" and folder == f"/JAIPUR/DEC/031226/{slug}_VARTAMAAN_TESTING"
+    assert [p.name for p in (drive / "JAIPUR" / "DEC" / "031226").iterdir()] == [f"{slug}_VARTAMAAN_TESTING"]
+
+
+@pytest.mark.parametrize("users", ["tester", ""])
+def test_other_logins_approvals_are_never_tagged(drive, desk, monkeypatch, users):  # noqa: F811
+    """The shared desk login approving real news during a test saves as usual; no test login named = nobody tagged."""
+    from app.config import get_settings
+    monkeypatch.setattr(get_settings(), "save_folder_suffix", "_VARTAMAAN_TESTING")
+    monkeypatch.setattr(get_settings(), "save_folder_suffix_users", users)
+    item_id = _jaipur_story(monkeypatch)
+    _approve(desk, item_id)
+    state, slug, folder = _state(item_id)
+    assert state == "on_ftp" and folder == f"/JAIPUR/DEC/031226/{slug}"
+
+
+@pytest.mark.parametrize("bad", ["_A\\B", "..", "x y", "a:b", "A" * 41])
+def test_a_save_folder_suffix_with_path_characters_is_refused(bad):
+    from pydantic import ValidationError
+
+    from app.config import Settings
+    with pytest.raises(ValidationError, match="SAVE_FOLDER_SUFFIX"):
+        Settings(save_folder_suffix=bad)
+
+
 @pytest.mark.parametrize("bad", ["..\\outside", "Vartamaan_DND\\..\\..", "a:b", "x\\CON"])
 def test_a_test_folder_outside_the_drive_is_refused(drive, monkeypatch, bad):
     from app.config import get_settings
