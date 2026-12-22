@@ -322,7 +322,7 @@ def test_stories_search(owner, rows):
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
     items = r.json()["items"]
     assert [i["slug"] for i in items] == ["101126_UDR_100%_AV", "101126_AJM_ROAD_AV_RAM", "101126_UDR_FIRE_AV_SUNITA"]
-    assert set(items[0]) == {"slug", "headline", "receivedAt", "stage", "state"}
+    assert set(items[0]) == {"id", "slug", "headline", "receivedAt", "stage", "state"}
     assert items[0]["receivedAt"] == ist(DAY, 10).isoformat()
     assert all(i["state"] in ("on_track", "stuck", "failed", "done") for i in items)
 
@@ -408,6 +408,31 @@ def test_story_stuck_at_desk(owner, rows):
     assert steps["desk"]["state"] == "waiting" and "Unknown sender" in steps["desk"]["detail"]
     assert steps["ftp"]["state"] == "waiting" and steps["ftp"]["at"] is None  # not reached yet
     assert steps["feed"]["state"] == "waiting" and steps["octopus"]["at"] is None
+
+
+def test_a_story_without_a_slug_is_found_by_its_id(owner, rows):
+    rows.item(ago(300), slug=None, headline="नाव पलटी", intake_state="needs_desk")
+    stuck = owner.get("/owner/ops/summary").json()["stuck"]
+    assert [(s["slug"], s["headline"]) for s in stuck] == [(None, "नाव पलटी")]
+    hit = owner.get("/owner/ops/stories", params={"date": "all", "q": "नाव"}).json()["items"][0]
+    assert hit["slug"] is None and hit["id"] == stuck[0]["id"]
+    body = owner.get(f"/owner/ops/story/{hit['id']}").json()
+    assert (body["id"], body["slug"], body["state"]) == (hit["id"], None, "stuck")
+    assert owner.get("/owner/ops/story/00000000-0000-0000-0000-00000000dead").status_code == 404
+
+
+def test_log_lines_are_kept_ops_log_keep_days(rows, monkeypatch):
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.models import OpsLog
+    from app.tasks import cleanup
+    monkeypatch.setattr(get_settings(), "ops_log_keep_days", 30)
+    with session_scope() as db:
+        for days in (29, 31):
+            db.add(OpsLog(at=ago(days * 1440), system="samvadia-api", level="info", logger="t", message=f"{days} days old"))
+        db.flush()
+        cleanup(db, {})
+        assert [r.message for r in db.query(OpsLog).filter(OpsLog.message.like("%days old"))] == ["29 days old"]
 
 
 def test_story_failed_and_rejected(owner, rows):
@@ -642,7 +667,7 @@ def test_migration_0009_round_trip(stack):
     """0009 only adds login_event: down to 0008 drops just that table (and the later migrations' own tables:
     0011 footage_previews, 0012 item_reads, 0013 duplicate_matches, 0014 intake_failures,
     0016 story_events, ai_runs, producer_memory, model_registry, 0020 reporter_phones, known_numbers,
-    0026 desk_uploads),
+    0026 desk_uploads, 0027 contact_matches, message_days, brain_stories),
     and back up restores them."""
     from alembic import command
     from alembic.config import Config
@@ -662,7 +687,9 @@ def test_migration_0009_round_trip(stack):
                                                                            "intake_failures", "story_events",
                                                                            "ai_runs", "producer_memory",
                                                                            "model_registry", "reporter_phones",
-                                                                           "known_numbers", "desk_uploads"}
+                                                                           "known_numbers", "desk_uploads",
+                                                                           "contact_matches", "message_days",
+                                                                           "brain_stories"}
         command.upgrade(cfg, "head")
         assert set(inspect(app.db.engine).get_table_names()) == before
     finally:  # alembic.ini's logging config switches loggers off; later tests read them (even if this one failed)

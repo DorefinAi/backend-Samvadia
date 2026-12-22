@@ -300,7 +300,12 @@ def _city(db: Session, item: Item) -> str | None:
 # --- GET /owner/ops/story/{slug} ------------------------------------------------------------------------------------
 
 def find_item(db: Session, slug: str) -> Item | None:
-    """Several items can share a slug (one slug, one FTP folder): the newest one received. Any letter case."""
+    """Several items can share a slug (one slug, one FTP folder): the newest one received. Any letter case. A story with
+    no slug yet is asked for by its id."""
+    try:
+        return db.get(Item, uuid.UUID(slug))
+    except ValueError:
+        pass
     return db.scalar(select(Item).where(func.lower(Item.slug) == slug.lower())
                      .order_by(Item.received_at.desc(), Item.id.desc()).limit(1))
 
@@ -308,7 +313,7 @@ def find_item(db: Session, slug: str) -> Item | None:
 def story_detail(db: Session, item: Item) -> dict:
     t = traces(db, [item], now())[0]
     reporter = item.reporter.name if item.reporter else item.sender_name
-    return {"slug": item.slug, "headline": item.headline, "reporter": reporter or None, "city": _city(db, item),
+    return {"id": str(item.id), "slug": item.slug, "headline": item.headline, "reporter": reporter or None, "city": _city(db, item),
             "source": item.source, "state": t.state, "stuckAt": t.stuck_at, "steps": [s.out() for s in t.steps]}
 
 
@@ -328,7 +333,7 @@ def search(db: Session, q: str | None, day: date | None, limit: int) -> dict:
         like = _like(q)
         stmt = stmt.where(or_(Item.slug.ilike(like, escape="\\"), Item.headline.ilike(like, escape="\\")))
     items = db.scalars(stmt.order_by(Item.received_at.desc(), Item.id.desc()).limit(limit)).all()
-    return {"items": [{"slug": t.item.slug, "headline": t.item.headline, "receivedAt": iso(t.item.received_at),
+    return {"items": [{"id": str(t.item.id), "slug": t.item.slug, "headline": t.item.headline, "receivedAt": iso(t.item.received_at),
                        "stage": t.stage, "state": t.state} for t in traces(db, items, now())]}
 
 
@@ -514,7 +519,7 @@ def summary(db: Session, day: date) -> dict:
     for t in current:
         if t.stuck:
             step = t.stuck[0]
-            stuck.append({"slug": t.item.slug, "headline": t.item.headline, "stage": step.stage,
+            stuck.append({"id": str(t.item.id), "slug": t.item.slug, "headline": t.item.headline, "stage": step.stage,
                           "since": step.since, "minutes": int((at - step.since).total_seconds() // 60)})
     stuck.sort(key=lambda r: r["since"])
     for row in stuck:
