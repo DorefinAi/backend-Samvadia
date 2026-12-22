@@ -7,7 +7,7 @@ import pytest
 NOW = datetime.now(timezone.utc)
 STORY = """नमस्ते सर
 रिपोर्टर- संजय प्रजापत
-मोबाइल 9414282888
+मोबाइल 9000007002
 एंकर- जयपुर। सर्राफा बाजार में दिनदहाड़े चोरी, ग्राहक बनकर आया बदमाश ज्वेलरी लेकर फरार।
 वीओ- दुकानदारों ने चोरी के विरोध में हंगामा किया और बाजार बंद रखा।"""
 
@@ -57,7 +57,7 @@ def test_finalize_builds_the_slug_from_the_news_not_the_greeting(stack):
 
 def test_a_story_with_no_usable_words_falls_back_to_the_old_rule(stack):
     # nothing but a greeting and paperwork: the picker finds no words, the headline (first line) is used as before
-    slug, state = _finalize(_story("नमस्ते सर\nVisuals in whatsapp\nमोबाइल 9414282888"))
+    slug, state = _finalize(_story("नमस्ते सर\nVisuals in whatsapp\nमोबाइल 9000007002"))
     assert state == "uploading" and "_JPR_NAMASTE_SAR_AV_SANJAY" in slug
 
 

@@ -60,12 +60,12 @@ def test_a_known_number_names_the_sender_but_is_not_a_reporter(tmp_path):
     with open(f, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["phone", "name", "kind"])
-        w.writerow(["8619140954", "Jatin Sir (Head Assignment)", "desk"])
+        w.writerow(["9000007001", "Jatin Sir (Head Assignment)", "desk"])
     import_known_numbers(Namespace(csv=str(f), dry_run=False))
     now = datetime.now(timezone.utc)
     with session_scope() as db:
-        assert find_reporter(db, phone="918619140954") is None
-        item = new_item(db, source="whatsapp", reporter=None, sender_name="~", sender_contact="918619140954",
+        assert find_reporter(db, phone="919000007001") is None
+        item = new_item(db, source="whatsapp", reporter=None, sender_name="~", sender_contact="919000007001",
                         conversation_key="k1", received_at=now)
         assert item.sender_name == "Jatin Sir (Head Assignment)" and item.reporter_id is None
 

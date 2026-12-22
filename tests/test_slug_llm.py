@@ -12,7 +12,7 @@ from app.services.slug import build_slug, slug_error
 
 SKIP = slug_subject.district_words(seed_districts())
 STORY = """रिपोर्टर- संजय प्रजापत
-मोबाइल 9414282888
+मोबाइल 9000007002
 एंकर- चूरू। सर्राफा बाजार में दिनदहाड़े चोरी, दुकानदारों ने हंगामा किया और दुकानें बंद रखीं।"""
 
 
@@ -42,7 +42,7 @@ def test_the_model_reads_the_cleaned_opening_and_is_told_the_reporter():
     system, user = call.sent[0]
     assert system["role"] == "system" and '{"subject"' in system["content"]
     assert "सर्राफा बाजार" in user["content"]
-    assert "9414282888" not in user["content"] and "रिपोर्टर" not in user["content"]  # paperwork gone
+    assert "9000007002" not in user["content"] and "रिपोर्टर" not in user["content"]  # paperwork gone
     assert "Sanjay Prajapat" in user["content"]
 
 

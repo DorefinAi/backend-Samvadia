@@ -17,7 +17,7 @@ WORDS = ss.Lexicon.from_json({"words": {
 WHATSAPP = """नमस्ते सर
 रिपोर्टर- संजय प्रजापत
 लोकेशन- चूरू
-मोबाइल 9414282888
+मोबाइल 9000007002
 एंकर- चूरू। सर्राफा बाजार में दिनदहाड़े चोरी, पुलिस ने बताया अधिकारी मौके पर पहुंचे।
 वीओ- बाजार में दुकानदारों ने हंगामा किया और चोरी के विरोध में दुकानें बंद रखीं।"""
 
@@ -25,7 +25,7 @@ WHATSAPP = """नमस्ते सर
 def test_paperwork_labels_dateline_and_phones_are_dropped():
     lines = ss.clean_lines(WHATSAPP)
     assert lines[0].startswith("सर्राफा बाजार")  # label line, greeting, "एंकर-" and "चूरू।" gone
-    assert not any("रिपोर्टर" in l or "लोकेशन" in l or "9414" in l or "नमस्ते" in l for l in lines)
+    assert not any("रिपोर्टर" in l or "लोकेशन" in l or "90000" in l or "नमस्ते" in l for l in lines)
 
 
 def test_the_slug_line_itself_is_paperwork():
@@ -63,7 +63,7 @@ def test_numbers_and_ordinals_are_not_subject_words():
     assert not any(w[0].isdigit() for w in words)
 
 
-@pytest.mark.parametrize("text", ["", None, "नमस्ते सर", "एंकर-", "9414282888", "Visuals in whatsapp"])
+@pytest.mark.parametrize("text", ["", None, "नमस्ते सर", "एंकर-", "9000007002", "Visuals in whatsapp"])
 def test_nothing_usable_gives_no_words(text):
     assert ss.pick(text, words=WORDS).words == []
 
@@ -147,8 +147,8 @@ def test_label_words_do_not_swallow_real_opening_lines():
         assert clean_lines(paperwork) == []
 
 
-@pytest.mark.parametrize("paperwork", ["नोटः विजुअल्स व्हाट्सएप पर भेजे हैं कृपया देखें", "मोबाइल 9414282888 पर संपर्क करें आप",
-                                       "मो. नं. 9414282888 संजय प्रजापत चूरू जिला"])
+@pytest.mark.parametrize("paperwork", ["नोटः विजुअल्स व्हाट्सएप पर भेजे हैं कृपया देखें", "मोबाइल 9000007002 पर संपर्क करें आप",
+                                       "मो. नं. 9000007002 संजय प्रजापत चूरू जिला"])
 def test_field_labels_with_visarga_or_a_number_are_paperwork(paperwork):
     assert ss.clean_lines(paperwork) == []
 
@@ -170,9 +170,9 @@ def test_a_new_word_list_is_read_without_a_restart(tmp_path, monkeypatch):
 
 
 def test_phone_numbers_go_but_dates_and_times_stay():
-    lines = ss.clean_lines("आज 02-12-2026 को 10:30 - 11:00 बजे बैठक होगी, संपर्क 9414282888 या +91 94142 82888")
+    lines = ss.clean_lines("आज 02-12-2026 को 10:30 - 11:00 बजे बैठक होगी, संपर्क 9000007002 या +91 90000 07002")
     assert lines and "02-12-2026" in lines[0] and "10:30 - 11:00" in lines[0]
-    assert "9414282888" not in lines[0] and "82888" not in lines[0]
+    assert "9000007002" not in lines[0] and "07002" not in lines[0]
 
 
 @pytest.mark.parametrize("line", ["10:30 बजे कलेक्ट्रेट में बैठक होगी आज सुबह", "भीषण आग। दो मकान जलकर खाक हो गए आज",
