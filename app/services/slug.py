@@ -98,6 +98,25 @@ def build_slug(received_at: datetime, city_code: str | None, subject: str, story
     return slug
 
 
+_DATED = re.compile(r"(?<!\d)(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])(?:20)?\d\d(?!\d)|"
+                    r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])_(?:0?[1-9]|1[0-2])_(?:20)?\d\d(?!\d)|"
+                    r"(?<!\d)\d{1,2}_?(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:_|\d|$)", re.I)
+
+
+def dated(slug: str, day: str) -> str:
+    """The folder name outside a day folder: the slug, with the story's day (DDMMYY) in front when it has no date of its
+    own, so the same words on another day are another folder (owner, 22 Dec 2026)."""
+    return slug if _DATED.search(slug) else f"{day}_{slug}"
+
+
+def renamed_folder(old: str, slug: str, day: str) -> str:
+    """The folder a story moves to with a new slug: in the same place, and with its day when the old name had one put in
+    front or no day folder is above it (dated)."""
+    above, _, _ = old.rpartition("/")
+    in_day_folder = bool(re.match(r"(?:\d{1,2}|\d{6})(?!\d)", above.rpartition("/")[2]))
+    return f"{above}/{slug if in_day_folder else dated(slug, day)}"
+
+
 def slug_error(slug: str) -> str | None:
     """Why this cannot be a slug, None when it can. Any form will do that can name a folder: Octopus takes any title, and
     reporters write their own forms (owner, 22 Dec 2026)."""

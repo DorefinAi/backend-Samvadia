@@ -129,6 +129,24 @@ def test_a_district_the_ftp_does_not_have_falls_back(desk, cloud, folders):  # n
     assert state == "on_ftp" and folder == f"/Vartamaan_DND/{slug}"
 
 
+def test_an_undated_slug_without_a_district_gets_its_day(desk, cloud, folders):  # noqa: F811
+    from app.db import session_scope
+    from app.models import Item, Location
+    with session_scope() as db:
+        db.get(Location, "JPR").ftp_folder = None
+    _reporter("KAMALKANT")
+    sid = _shared(cloud)
+    _pull()
+    [item] = _items(sid)
+    with session_scope() as db:
+        row = db.get(Item, item.id)
+        row.slug, row.slug_edited = "BUS_HADSA", True
+        day = row.received_at.astimezone(IST).strftime("%d%m%y")
+    _close_and_upload(item.id)
+    state, slug, folder = _state(item.id)
+    assert (state, slug, folder) == ("on_ftp", "BUS_HADSA", f"/Vartamaan_DND/{day}_BUS_HADSA")
+
+
 # ---------------------------------------------------------------- the move at approval (PORTAL_MOVE_ON_APPROVE)
 @pytest.fixture
 def live_like(tmp_path, monkeypatch):

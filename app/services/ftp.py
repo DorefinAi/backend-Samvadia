@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Protocol
 
 from app.config import Settings, get_settings
+from app.services.slug import dated
 
 
 class FtpWriteRefused(PermissionError):
@@ -677,7 +678,7 @@ def likely_folder(district_folder: str | None, slug: str, any_of: list[str] | No
     root = _write_root_for(district_folder) if district_folder and writes else None
     if root:
         return posixpath.join(root, "SEPTEMBER", "DDMMYY", slug)
-    return posixpath.join(get_settings().ftp_base_dir, slug)
+    return posixpath.join(get_settings().ftp_base_dir, dated(slug, "DDMMYY"))
 
 
 def path_too_long(folder: str, frozen: bool = False) -> str | None:

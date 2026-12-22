@@ -35,7 +35,7 @@ from app.jobs import GiveUp, RetryLater, enqueue, now
 from app.models import KV, Event, FeedLog, Item, Job, Location, LoginEvent, Media, Message, OpsHeartbeat, OpsLog
 from app.services import footage, footage_previews, ftp, mail, missed, previews, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
-from app.services.slug import IST
+from app.services.slug import IST, dated, renamed_folder
 from app.stories import release_waiting
 
 log = logging.getLogger("tasks")
@@ -436,7 +436,7 @@ def _where_to_save_arrival(db: Session, item: Item) -> None:
     fallback = get_settings().ftp_base_dir
     district = item.district.ftp_folder if item.district is not None else None
     top = ftp._write_root_for(district) if district else None
-    folder = posixpath.join(fallback, item.slug)
+    folder = posixpath.join(fallback, dated(item.slug, _story_day(item).strftime("%d%m%y")))
     how = "fallback"
     if top and (get_settings().ftp_host or get_settings().newsroom_drive_dir):
         try:
@@ -645,7 +645,7 @@ def _ftp_rename(db: Session, payload: dict) -> None:
     if item is None or not item.slug or item.ftp_folder != old:
         return
     # The story's folder keeps its place (a district day folder, or FTP_BASE_DIR); only its own name changes
-    new = posixpath.join(posixpath.dirname(old), item.slug)
+    new = renamed_folder(old, item.slug, _story_day(item).strftime("%d%m%y"))
     ftp.check_writable(new)
     if new.lower() == old.lower():
         return  # only the letter case changed: the newsroom FTP (Windows) sees the same folder, so keep it

@@ -41,11 +41,11 @@ def lister():
     ("Jaipur", date(2026, 12, 4), "/Jaipur/DEC/041226/S", "new_day"),
     ("DIDWANA-KUCHAMAN", date(2026, 12, 4), "/DIDWANA-KUCHAMAN/DEC_2026/04_DEC/S", "new_day"),
     ("BIKANER", date(2026, 12, 3), "/BIKANER/2026/DECEMBER/031226/S", "day"),
-    ("Bhilwara", date(2026, 12, 4), "/Bhilwara/DEC/S", "month"),  # stories straight in the month
+    ("Bhilwara", date(2026, 12, 4), "/Bhilwara/DEC/041226_S", "month"),  # stories straight in the month
     ("ALWER", date(2026, 12, 3), "/ALWER/DEC/031226/S", "new_day"),  # 031126 is a typo: the right folder is made
     ("DEEG", date(2026, 12, 3), "/DEEG/dec/031226/S", "new_month"),  # no December yet: named like "nov"
     ("Empty", date(2026, 12, 3), "/Empty/DEC/031226/S", "new_month"),
-    (None, date(2026, 12, 3), "/Vartamaan_DND/S", "fallback"),
+    (None, date(2026, 12, 3), "/Vartamaan_DND/031226_S", "fallback"),
 ])
 def test_folder_for_the_day(lister, district, when, folder, how):
     p = place(lister, district, when, "S")
@@ -54,8 +54,8 @@ def test_folder_for_the_day(lister, district, when, folder, how):
 
 def test_jaipur_rural_by_tehsil_else_vartamaan_dnd(lister):
     assert place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_CHOMU_ACCIDENT_AV_X").folder == \
-        "/JAIPUR RULAR/December/CHOMU(JAIPUR)/S"
-    assert place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_SANGANER_X").folder == "/Vartamaan_DND/S"
+        "/JAIPUR RULAR/December/CHOMU(JAIPUR)/031226_S"
+    assert place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_SANGANER_X").folder == "/Vartamaan_DND/031226_S"
 
 
 # Folder names from the live FTP (found-footage paths, 28 Nov - 7 Dec 2026), the shapes the first survey missed
@@ -106,7 +106,7 @@ def test_real_folder_shapes(real, district, when, folder, how):
 
 def test_a_district_folder_not_on_the_ftp_is_never_made(real):
     p = place(real, "Jaipr", date(2026, 12, 3), "S")  # a typo in the district's folder name
-    assert (p.folder, p.how) == ("/Vartamaan_DND/S", "fallback")
+    assert (p.folder, p.how) == ("/Vartamaan_DND/031226_S", "fallback")
 
 
 class WindowsTree(Tree):
@@ -146,9 +146,9 @@ def test_day_folders_with_other_folders_are_not_a_tehsil_district(real, monkeypa
 
 def test_jaipur_rural_new_month_stays_by_tehsil(real):
     assert place(real, "JAIPUR RULAR", date(2027, 1, 2), "S", slug_words="020127_CHOMU_X").folder == \
-        "/JAIPUR RULAR/January/CHOMU(JAIPUR)/S"
+        "/JAIPUR RULAR/January/CHOMU(JAIPUR)/020127_S"
     assert place(real, "JAIPUR RULAR", date(2027, 1, 2), "S", slug_words="020127_SANGANER_X").folder == \
-        "/Vartamaan_DND/S"
+        "/Vartamaan_DND/020127_S"
 
 
 @pytest.mark.parametrize("example, was, want, out", [

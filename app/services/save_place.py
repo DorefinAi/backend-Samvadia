@@ -30,6 +30,7 @@ from datetime import date
 
 from app.services import ftp
 from app.services.footage import Lister, _month_of, folder_roles
+from app.services.slug import dated
 
 log = logging.getLogger("save_place")
 
@@ -238,8 +239,9 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
           fallback_root: str = "/Vartamaan_DND") -> Place:
     """The folder for an approved story's files (see the module text). district_folder: the district's top folder on
     the FTP (Location.ftp_folder), None when the district is unknown. slug_words: the slug and city, to find a tehsil."""
+    alone = dated(slug, want.strftime("%d%m%y"))  # its folder's name where no day folder is above it
     if not district_folder:
-        return Place(posixpath.join(fallback_root, slug), "fallback")
+        return Place(posixpath.join(fallback_root, alone), "fallback")
     top = "/" + district_folder.strip("/")
     # Letter case aside, as on the newsroom's Windows FTP (JHALAWAD in the table, Jhalawad on the server). The path keeps
     # the table's spelling, which the upload's write root comes from too; the server takes either.
@@ -247,7 +249,7 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
     if not any(e.name.casefold() == name for e in _entries(lister, posixpath.dirname(top))):
         # a district folder name that is not on the FTP (a typo, a renamed folder): never make a new top folder there
         log.warning("district folder %r is not on the FTP; slug %s goes to %s", district_folder, slug, fallback_root)
-        return Place(posixpath.join(fallback_root, slug), "fallback")
+        return Place(posixpath.join(fallback_root, alone), "fallback")
     root = _district_root(lister, top)
     month_of = date(want.year, want.month, 1)
     month_path, before = _month_for(lister, root, month_of)
@@ -263,8 +265,8 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
             if tehsils is not None:  # Jaipur Rural's new month: still by tehsil
                 t = _tehsil_for(tehsils, slug_words)
                 if t:
-                    return Place(posixpath.join(month_path, t, slug), "tehsil")
-                return Place(posixpath.join(fallback_root, slug), "fallback")
+                    return Place(posixpath.join(month_path, t, alone), "tehsil")
+                return Place(posixpath.join(fallback_root, alone), "fallback")
         created_month = True
     days = [] if created_month else _days(lister, month_path, month_of)
     for d, name in days:
@@ -275,10 +277,10 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
         if tehsils is not None:  # Jaipur Rural: sorted by tehsil
             t = _tehsil_for(tehsils, slug_words)
             if t:
-                return Place(posixpath.join(month_path, t, slug), "tehsil")
-            return Place(posixpath.join(fallback_root, slug), "fallback")
+                return Place(posixpath.join(month_path, t, alone), "tehsil")
+            return Place(posixpath.join(fallback_root, alone), "fallback")
         if any(_story_like(e.name) for e in _entries(lister, month_path)):  # Bhilwara, Barmer: straight in the month
-            return Place(posixpath.join(month_path, slug), "month")
+            return Place(posixpath.join(month_path, alone), "month")
     # a new day folder, in the usual style of this month's day folders (or of the month before)
     example = _usual_day(days)
     if example is None and before is not None:

@@ -2,7 +2,6 @@
 FTP footage (recheck, set by hand, read-only browse), the "+ New story" form and its file uploads."""
 import asyncio
 import logging
-import posixpath
 import re
 import threading
 import uuid
@@ -39,7 +38,7 @@ from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services import merge as merge_service
 from app.services.filenames import safe_name
 from app.services.reporter_slug import typed_slug
-from app.services.slug import SlugError, house_words, slug_error
+from app.services.slug import SlugError, house_words, renamed_folder, slug_error
 from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
 from app.stories import collected_at_subquery, create_story, latest_story
 
@@ -325,7 +324,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     if item.slug and item.slug != old_slug:
         # The new slug's files must fit FTP_PATH_MAX: in the renamed folder (its place kept), or where the upload will
         # most likely save them; refused here, before a rename or an upload could fail on it
-        too_long = (ftp.path_too_long(posixpath.join(posixpath.dirname(ftp.clean_path(old_folder)), item.slug))
+        too_long = (ftp.path_too_long(renamed_folder(ftp.clean_path(old_folder), item.slug, "DDMMYY"))
                     if old_folder else save_path_note(db, item, item.slug))
         if too_long:
             raise HTTPException(422, too_long.replace(" Nothing was saved.", ""))
@@ -457,7 +456,7 @@ def reset_slug(item_id: uuid.UUID, caller: Caller = Depends(require("desk.review
         raise HTTPException(422, str(e))
     _refuse_slug_change(db, item, old_slug)
     if old_folder and item.slug != old_slug:
-        too_long = ftp.path_too_long(posixpath.join(posixpath.dirname(ftp.clean_path(old_folder)), item.slug))
+        too_long = ftp.path_too_long(renamed_folder(ftp.clean_path(old_folder), item.slug, "DDMMYY"))
         if too_long:  # the same check as a slug typed in edit_item
             raise HTTPException(422, too_long.replace(" Nothing was saved.", ""))
         enqueue(db, "ftp_rename", {"item_id": str(item.id), "old_folder": old_folder})
