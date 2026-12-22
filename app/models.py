@@ -660,7 +660,7 @@ class FeedLog(Base):
 
 class OpsLog(Base):
     """Every log line at OPS_LOG_LEVEL and up, already redacted (app/opslog.py). Sentry pulls it through
-    GET /owner/logs with id as the cursor. Kept 14 days (cleanup)."""
+    GET /owner/logs with id as the cursor. Kept OPS_LOG_KEEP_DAYS (cleanup)."""
     __tablename__ = "ops_log"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)

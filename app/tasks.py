@@ -1143,8 +1143,8 @@ def cleanup(db: Session, payload: dict) -> None:
     db.execute(delete(Event).where(Event.created_at < now() - timedelta(hours=24)))
     db.execute(delete(Job).where(Job.status == "done", Job.updated_at < now() - timedelta(days=7)))
     db.execute(delete(FeedLog).where(FeedLog.at < now() - timedelta(days=90)))
-    # Ops log (dev-docs/ops-logs-contract.md): lines 14 days, processes not heard from in 7 days
-    db.execute(delete(OpsLog).where(OpsLog.at < now() - timedelta(days=14)))
+    # Ops log (dev-docs/ops-logs-contract.md): lines OPS_LOG_KEEP_DAYS, processes not heard from in 7 days
+    db.execute(delete(OpsLog).where(OpsLog.at < now() - timedelta(days=max(1, get_settings().ops_log_keep_days))))
     db.execute(delete(OpsHeartbeat).where(OpsHeartbeat.beat_at < now() - timedelta(days=7)))
     # Sign-ins (dev-docs/ops-status-contract.md section 5): 90 days
     db.execute(delete(LoginEvent).where(LoginEvent.at < now() - timedelta(days=LOGIN_EVENT_KEEP_DAYS)))
