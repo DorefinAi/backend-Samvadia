@@ -106,7 +106,7 @@ class Settings(BaseSettings):
     # (slug_subject.py) answer whenever the LLM fails, is slower than the timeout or gives junk. Off: rules only.
     slug_llm_enabled: bool = False
     slug_llm_url: str = "http://localhost:11434"  # Ollama
-    slug_llm_model: str = "samvadia-model:latest"
+    slug_llm_model: str = "samvadia-slug:latest"  # one model for Samvadia (owner, 22 Dec 2026)
     slug_llm_timeout_seconds: float = 20
     # The TRAINED slug model (app/services/slug_model.py, Ollama model samvadia-slug) and its mix with the rules; asked
     # before slug_llm_enabled's stock model. Off: rules (and the stock model if slug_llm_enabled) only.

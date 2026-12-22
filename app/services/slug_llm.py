@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 
 PROMPT_CHARS = 1500  # the opening sent to the model; reporters take their slug words from the first lines
 NUM_PREDICT = 250
-NUM_CTX = 2048
+NUM_CTX = 4096  # as slug_model: another size makes Ollama load the one model again
 WORD_MAX_CHARS = 16
 HINT_WORDS = 8  # the rules' ranked words shown to the model
 LLM_WORDS = 2  # the LLM's words kept in front of the rules' top word

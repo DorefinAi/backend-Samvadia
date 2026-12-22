@@ -125,7 +125,7 @@ def test_ollama_call_sends_think_false_json_and_a_bigger_num_predict(monkeypatch
     body = sent["json"]
     assert sent["url"].endswith("/api/chat") and body["think"] is False and body["format"] == "json"
     assert body["stream"] is False and body["options"]["num_predict"] >= 250
-    assert body["model"] == "samvadia-model:latest" and sent["timeout"] == 20
+    assert body["model"] == "samvadia-slug:latest" and sent["timeout"] == 20
 
 
 def test_ollama_5xx_is_retried_then_gives_nothing(monkeypatch):
