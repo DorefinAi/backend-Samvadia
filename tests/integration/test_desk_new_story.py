@@ -244,8 +244,8 @@ def test_a_file_in_parts_becomes_a_file_of_the_story(desk, local_ftp, storage_di
 def test_uploads_are_checked_before_they_start(desk, local_ftp, storage_dir, monkeypatch):  # noqa: F811
     from app.config import get_settings
     item = _create(desk, _form(_reporter()))["item"]
-    r = desk.post(f"/desk/items/{item['id']}/uploads", json={"filename": "notes.pdf", "size": 10})
-    assert r.status_code == 415 and "not a photo, video or audio" in r.json()["detail"]
+    r = desk.post(f"/desk/items/{item['id']}/uploads", json={"filename": "notes.docm", "size": 10})
+    assert r.status_code == 415 and "not a photo, video, audio file or document" in r.json()["detail"]
     monkeypatch.setattr(get_settings(), "max_upload_mb", 1)
     r = desk.post(f"/desk/items/{item['id']}/uploads", json={"filename": "a.mp4", "size": 2 * 1024 * 1024})
     assert r.status_code == 413 and "over 1 MB" in r.json()["detail"]

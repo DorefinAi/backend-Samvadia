@@ -43,6 +43,13 @@ def local_path(key: str) -> Path:
     return path
 
 
+def original_path(key: str) -> Path | None:
+    """A stored original on this PC, to be read in place (never copied), or None when it is not there. The office runner
+    (testing/local-dev/stack.py) keeps originals in its own folder and replaces this, as it does download()."""
+    path = local_path(key)
+    return path if path.is_file() else None
+
+
 def local_token(key: str) -> str:
     return hmac.new(_LOCAL_SECRET, key.encode(), hashlib.sha256).hexdigest()
 

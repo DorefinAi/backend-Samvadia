@@ -48,7 +48,7 @@ MAX_OPEN = 20
 OPEN_STATES = ("uploading", "joining")
 DISK_KEEP_MIN = 2 * 1024 ** 3  # always this much free, or 3x the file when that is more
 CONTENT_TYPE_MAX = 100
-# Photos, videos and audio, as WhatsApp groups send them (owner, 19 Dec 2026), and the type each ending is stored
+# Photos, videos and audio, as WhatsApp groups send them (owner, 19 Dec 2026), documents, and the type each ending is stored
 # with: the kind of a file decides its preview, and a browser sends "" or application/octet-stream for .mts, .amr,
 # .heic. The browser's own type is used only for an ending missing here (none today).
 TYPES = {
@@ -58,6 +58,13 @@ TYPES = {
     "mkv": "video/x-matroska", "avi": "video/x-msvideo", "webm": "video/webm", "mts": "video/mp2t",
     "mp3": "audio/mpeg", "m4a": "audio/mp4", "aac": "audio/aac", "wav": "audio/wav", "ogg": "audio/ogg",
     "opus": "audio/opus", "amr": "audio/amr",
+    # Documents (owner, 22 Dec 2026): press notes and orders go out with the story like any other file. The macro types
+    # (docm, xlsm, pptm), html and svg stay out; the old doc, xls and ppt can hold macros too, but press notes use them.
+    "pdf": "application/pdf", "doc": "application/msword", "xls": "application/vnd.ms-excel",
+    "ppt": "application/vnd.ms-powerpoint", "txt": "text/plain",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 EXTENSIONS = frozenset(TYPES)
 

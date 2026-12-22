@@ -2,7 +2,7 @@
 from sqlalchemy.orm import object_session
 
 from app.models import Decision, Item, Location, Media, Message, Reporter, Story, User
-from app.services import footage_previews
+from app.services import footage_previews, originals
 from app.services.footage import footage_out
 from app.services.previews import preview_live
 from app.services.quoting import strip_quoted
@@ -50,7 +50,9 @@ def media_out(m: Media) -> dict:
             "origin_item_id": str(m.origin_item_id) if m.origin_item_id else None,
             "width": m.width, "height": m.height, "duration_seconds": m.duration_seconds,
             "thumb_url": f"/media/{m.id}/thumb" if m.thumb_key else None,
-            "preview_url": f"/media/{m.id}/preview" if preview_live(m) else None}
+            "preview_url": f"/media/{m.id}/preview" if preview_live(m) else None,
+            # a document's original, to read or download (app/services/originals.py); null for photos, videos and audio
+            "file_url": f"/media/{m.id}/file" if originals.readable(m) else None}
 
 
 def message_out(m: Message) -> dict:

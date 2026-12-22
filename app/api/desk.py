@@ -1342,7 +1342,7 @@ def start_upload_file(item_id: uuid.UUID, body: UploadIn, caller: Caller = Depen
         raise HTTPException(422, "The file has no name.")
     ext = desk_uploads.extension(name)
     if ext not in desk_uploads.EXTENSIONS:
-        raise HTTPException(415, f"{name} is not a photo, video or audio file. Allowed: "
+        raise HTTPException(415, f"{name} is not a photo, video, audio file or document. Allowed: "
                                  f"{', '.join(sorted(desk_uploads.EXTENSIONS))}.")
     if body.size <= 0:
         raise HTTPException(422, f"{name} is empty.")

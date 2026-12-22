@@ -2,6 +2,8 @@
 
     GET /media/{id}/thumb     image/jpeg, ~320px
     GET /media/{id}/preview   image/jpeg (~1600px) or video/mp4 (480p); Range requests answered (206) for seeking
+    GET /media/{id}/file      a document's original (app/services/originals.py): a PDF opens in the browser, any other
+                              type is only ever a download, so nothing a sender wrote runs on this address
 
 The reporter's own footage on the newsroom FTP (app/services/footage_previews.py), the same two files:
 
@@ -16,6 +18,7 @@ cannot be reached).
 """
 import logging
 import uuid
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
@@ -25,7 +28,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models import FootagePreview, Item, Media
 from app.security import Caller, require
-from app.services import footage_previews, storage
+from app.services import footage_previews, originals, storage
 from app.services.previews import preview_content_type, preview_live
 
 router = APIRouter(prefix="/media", tags=["media previews"])
@@ -93,6 +96,36 @@ def preview(media_id: uuid.UUID, caller: Caller = Depends(_desk_view), db: Sessi
     if not preview_live(media):
         raise HTTPException(404, "No preview for this file, or it has expired.")
     return _serve(media.preview_key, preview_content_type(media.preview_key), PREVIEW_CACHE, PREVIEW_LINK_SECONDS)
+
+
+@router.get("/{media_id}/file")
+def original(media_id: uuid.UUID, caller: Caller = Depends(_desk_view), db: Session = Depends(get_db)):
+    media = _media(db, media_id)
+    if not originals.readable(media):
+        raise HTTPException(404, "This file cannot be opened here.")
+    db.close()  # the drive may be slow: no database connection held meanwhile (as footage_thumb)
+    pdf, name = originals.is_pdf(media), originals.name_of(media)
+    path = None
+    try:
+        if originals.in_storage(media):
+            if not storage.is_local():
+                link = _serve(media.storage_key, "", PREVIEW_CACHE, THUMB_LINK_SECONDS)
+                if not pdf:
+                    link.headers["location"] += f"&download={quote(name)}"
+                return link
+            path = storage.original_path(media.storage_key)  # in place: a big PDF is asked for in many pieces
+        if path is None and originals.on_drive(media):
+            path = originals.drive_file(media)
+    except ValueError:  # a key outside the storage folder
+        path = None
+    except OSError as e:
+        log.warning("opening the document %s: %s", media_id, e)
+        raise HTTPException(502, "The file could not be read. Try again.") from None
+    if path is None:
+        raise HTTPException(404, "The file is not there any more.")
+    return FileResponse(path, media_type=originals.PDF if pdf else "application/octet-stream", filename=name,
+                        content_disposition_type="inline" if pdf else "attachment",
+                        headers={"Cache-Control": PREVIEW_CACHE, "X-Content-Type-Options": "nosniff"})
 
 
 # --- FTP footage ------------------------------------------------------------------------------------
