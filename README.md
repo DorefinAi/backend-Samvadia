@@ -11,7 +11,7 @@ portal / email / WhatsApp
   -> item saved: text in Postgres, files in Supabase Storage (temporary)
   -> email/WhatsApp files: thumbnail + 1600px/480p preview kept in Storage under previews/<media id>/
      (Pillow, ffmpeg; GET /media/<id>/thumb|preview; purged after PREVIEW_KEEP_DAYS / THUMB_KEEP_DAYS)
-  -> slug: the reporter's own slug made folder-safe, else built as DDMMYY_CITY_SUBJECT_TYPE_REPORTER
+  -> slug: the reporter's own slug made folder-safe; else the desk presses Generate in New story (DDMMYY_CITY_SUBJECT_TYPE_REPORTER)
   -> worker creates FTP <FTP_BASE_DIR>/<slug>/ and uploads files under their original names
   -> size check, then the Storage copy is deleted
   -> desk reviews: edit, pick reporter, approve (send to Octopus) / reject (reason codes)
@@ -29,8 +29,9 @@ portal / email / WhatsApp
   - WhatsApp photos, videos and voice notes arrive without a name. They are named by time, e.g. `20261017-1042_01.jpg`.
 - **Who is the reporter**
   - The sender is matched to the reporter list by phone (WhatsApp) or email (Outlook).
-  - If the sender is unknown, or the slug has no usable subject, the item waits as `needs_desk`, and `intake_note` says why.
-  - Once the desk picks a reporter, the slug is built and the upload runs.
+  - A story without the reporter's own slug waits as `needs_desk`; `intake_note` says what else is missing (an unknown sender).
+  - The desk makes its slug with Generate (`POST /desk/slug/generate`: rules + trained model) or types one, in any form that can name a folder.
+  - Only a reporter-app story gets a built slug on arrival (rules only): reporters name their video on the FTP after it.
 - **Grouping messages**
   - WhatsApp messages from one sender within `WHATSAPP_MERGE_SECONDS` (default 300) of the story's first message become one item (a fixed window: messages in a row do not stretch it); the next message starts a new story in the same chat. The desk can merge stories by hand (`POST /desk/items/merge`).
   - Email replies in the same thread within 3 days join the same item.

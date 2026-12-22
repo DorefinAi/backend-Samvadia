@@ -170,6 +170,11 @@ def folder_safe(reporter_slug: str) -> str:
     return _ascii_folder(slug_part(reporter_slug))
 
 
+def typed_slug(text: str | None) -> str:
+    """What the desk typed as a slug, folder-safe and whole: spaces and signs become _, Hindi is written in English."""
+    return _ascii_folder(text or "")
+
+
 def folder_slug(reporter_slug: str | None) -> str | None:
     """folder_safe(), or None when the result is too thin to name a folder."""
     safe = folder_safe(reporter_slug or "")

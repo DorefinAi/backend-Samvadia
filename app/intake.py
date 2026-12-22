@@ -1,8 +1,9 @@
 r"""What every channel shares: find or create the item, add messages and files, build the slug,
 and hand the item to the FTP upload job.
 
-    message/file arrives -> item (collecting) -> finalize -> slug -> uploading -> on_ftp
-                                                       \-> needs_desk (reporter or subject missing)
+    message/file arrives -> item (collecting) -> finalize -> the reporter's own slug -> uploading -> on_ftp
+                                                       \-> needs_desk (no slug yet, or no reporter): the desk presses
+                                                           Generate in New story (slug_idea) or types one
 
 Every email and WhatsApp message is also read for the slug the reporter typed (app/services/reporter_slug.py),
 the district and the item kind (app/services/triage.py). With a reporter's slug the folder name comes from it,
@@ -13,6 +14,7 @@ import logging
 import random
 import threading
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, func, or_, select
@@ -331,11 +333,12 @@ def same_slug_ci(db: Session, item: Item, base: str) -> str:
                      .order_by(Item.created_at).limit(1)) or base
 
 
-def _picked_subject(db: Session, item: Item, reporter: Reporter, release=None) -> str | None:
+def _picked_subject(db: Session, item: Item, reporter: Reporter, release=None, model: bool = True) -> str | None:
     """The slug's subject words picked from the story text (app/services/slug_subject.py): the words reporters
     would use, not the first words of the message. None when nothing usable is found; the caller falls back.
     release: called after everything is read from the database and before the trained model is asked (up to the
-    model timeout); nothing of the session is used after it (the desk's open-time generation passes db.rollback)."""
+    model timeout); nothing of the session is used after it (the desk's open-time generation passes db.rollback).
+    model=False: the rules only."""
     text = item.body or ""
     if item.headline and item.headline.strip() not in text:
         text = f"{item.headline}\n{text}"
@@ -347,13 +350,14 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter, release=None) -
         rules = slug_subject.pick(text, skip=skip, max_words=get_settings().slug_subject_max_words,
                                   received=item.received_at.astimezone(IST).date(), words=lex, reporter=who)
         words = rules.words
-        if get_settings().slug_model_enabled:  # the trained model mixed with the rules (slug_model.py); the rules' when it gives none
-            who_name, city, usual = reporter.slug_code or reporter.name, item.city_code or reporter.city_code, _reporter_usual(db, reporter, item)
+        if model and get_settings().slug_model_enabled:  # the trained model mixed with the rules (slug_model.py); the rules' when it gives none
+            who_name, city, usual = reporter.slug_code or reporter.name, item.city_code or reporter.city_code, \
+                _reporter_usual(db, reporter.email_list, reporter.name, item.id, item.received_at)
             if release:
                 release()
             words = slug_model.pick(rules, reporter=who_name, city=city, reporter_key=who, db_usual=usual, skip=skip,
                                     max_words=get_settings().slug_subject_max_words) or words
-        elif get_settings().slug_llm_enabled:  # the local LLM's words first (slug_llm.py); the rules' when it gives none
+        elif model and get_settings().slug_llm_enabled:  # the local LLM's words first (slug_llm.py); the rules' when it gives none
             words = slug_llm.pick(text, reporter.name, skip, get_settings().slug_subject_max_words,
                                   received=item.received_at.astimezone(IST).date(),
                                   hint=[c.word for c in rules.candidates]) or words
@@ -365,22 +369,22 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter, release=None) -
     return subject if subject_words(subject) else None
 
 
-def _reporter_usual(db: Session, reporter: Reporter, item: Item) -> list[str]:
+def _reporter_usual(db: Session, emails: list[str], name: str | None, item_id: uuid.UUID | None, before: datetime) -> list[str]:
     """The reporter's latest typed slug subjects before this story (newest first, distinct, at most 6): the model's
     REPORTER_USUAL line. A failed read gives [] (the context file's older subjects are used)."""
     if not get_settings().slug_model_enabled:
         return []
     try:
         with db.begin_nested():
-            rows = db.execute(select(Item.parsed).where(Item.sender_contact.in_(reporter.email_list or [""]),
-                                                        Item.reporter_slug.is_not(None), Item.id != item.id,
-                                                        Item.received_at < item.received_at)
+            rows = db.execute(select(Item.parsed).where(Item.sender_contact.in_(emails or [""]),
+                                                        Item.reporter_slug.is_not(None), Item.id != item_id,
+                                                        Item.received_at < before)
                               .order_by(Item.received_at.desc()).limit(40)).scalars().all()
     except SQLAlchemyError:
         return []
     out: list[str] = []
     for parsed in rows:
-        s = slug_model.subject_text(slug_subject.reporter_words((parsed or {}).get("subject"), reporter.name))
+        s = slug_model.subject_text(slug_subject.reporter_words((parsed or {}).get("subject"), name))
         if s and s not in out:
             out.append(s)
         if len(out) >= slug_model.USUAL_N:
@@ -420,7 +424,7 @@ def slug_choices(db: Session, item: Item, release=None) -> list[dict]:
         max_words = get_settings().slug_subject_max_words
         rules = slug_subject.pick(text, skip=skip, max_words=max_words, words=lex, reporter=who,
                                   received=received_at.astimezone(IST).date())
-        usual = _reporter_usual(db, reporter, item)
+        usual = _reporter_usual(db, emails, rname, item_id, received_at)
         if release:
             release()
         words = slug_model.model_words(rules, reporter=slug_code or rname, city=city, reporter_key=who, db_usual=usual)
@@ -453,79 +457,116 @@ class MagicBusy(Exception):
     """Too many magic requests are waiting on the model: the desk is told to try again in a moment."""
 
 
-_MAGIC_SLOTS = threading.BoundedSemaphore(2)  # at most two magic requests use the model at once (the GPU is shared)
+_MAGIC_SLOTS = threading.BoundedSemaphore(2)  # at most two requests use the model at once (the GPU is shared)
+SLOT_WAIT_SECONDS = 8.0  # how long a press waits for its turn before the desk is told to try again
 _WORDS: dict[tuple, list[str]] = {}  # the model's own (temperature 0) words per story text, as in _CHOICES
 
 
+@dataclass(frozen=True)
+class SlugAsk:
+    """What a slug is made from: a story in the list, or the one being written in the desk's New story panel."""
+    text: str
+    received_at: datetime
+    story_type: str
+    city: str | None = None
+    reporter_id: uuid.UUID | None = None
+    slug_code: str | None = None
+    name: str | None = None
+    emails: tuple[str, ...] = ()
+    sender: str | None = None
+    item_id: uuid.UUID | None = None
+
+    def slug(self, subject: str) -> str:
+        return build_slug(self.received_at, self.city, subject, self.story_type, self.slug_code,
+                          get_settings().slug_subject_max_words)
+
+
 def slug_magic(db: Session, item: Item, tried: list[str], release=None) -> dict | None:
-    """The desk's magic button: a slug whose 3 subject words differ from every slug in `tried` (the one on screen and the
-    magic ones shown before); date, city, type and reporter stay. The order: the mix, the model's own words, the rules'
-    own, the rules' next-best candidate windows, then fresh sampled answers of the model (a different one each time).
-    None when nothing new is found. Works with the model off (rules variants only). Never raises. release as in slug_choices."""
+    """slug_idea for a story as it is saved. None too for one without a reporter or with the reporter's own slug."""
     reporter = item.reporter
     if reporter is None or item.reporter_slug:
         return None
     text = item.body or ""
     if item.headline and item.headline.strip() not in text:
         text = f"{item.headline}\n{text}"
-    item_id, received_at, story_type = item.id, item.received_at, item.story_type or get_settings().default_story_type
-    city = item.city_code or reporter.city_code
-    slug_code, rname, sender, emails = reporter.slug_code, reporter.name, item.sender_contact, list(reporter.email_list)
+    return slug_idea(db, SlugAsk(
+        text=text, received_at=item.received_at, story_type=item.story_type or get_settings().default_story_type,
+        city=item.city_code or reporter.city_code, reporter_id=reporter.id, slug_code=reporter.slug_code,
+        name=reporter.name, emails=tuple(reporter.email_list), sender=item.sender_contact, item_id=item.id), tried, release)
+
+
+def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict | None:
+    """A slug whose subject words differ from every slug in `tried` (the ones shown before); date, city, type and
+    reporter stay. The order: the mix of rules and model (what a first press gives), the model's own words, the rules'
+    own, the rules' next-best candidate windows, then fresh sampled answers of the model (a different one each time).
+    "model": whether the model answered; without it the rules alone still give slugs. None when nothing new is found.
+    Raises only MagicBusy. release as in slug_choices."""
     seen = {t.strip().lower() for t in tried if t}
-    stamp = (item_id, hash(text), story_type, city, reporter.id, slug_code, slug_model.context_stamp())
-    model_on = get_settings().slug_model_enabled
-    if model_on and not _MAGIC_SLOTS.acquire(blocking=False):
-        raise MagicBusy
+    stamp = (ask.item_id, hash(ask.text), ask.story_type, ask.city, ask.reporter_id, ask.slug_code, slug_model.context_stamp())
+    model_on, holding = get_settings().slug_model_enabled, False
     try:
-        skip = _district_words(db) | slug_subject.name_words(rname)
+        skip = _district_words(db) | slug_subject.name_words(ask.name)
         lex = slug_subject.lexicon()
-        who = slug_subject.reporter_key(lex, sender, *emails)
+        who = slug_subject.reporter_key(lex, ask.sender, *ask.emails)
         max_words = get_settings().slug_subject_max_words
-        rules = slug_subject.pick(text, skip=skip, max_words=max_words, words=lex, reporter=who,
-                                  received=received_at.astimezone(IST).date())
-        usual = _reporter_usual(db, reporter, item)
+        rules = slug_subject.pick(ask.text, skip=skip, max_words=max_words, words=lex, reporter=who,
+                                  received=ask.received_at.astimezone(IST).date())
+        usual = _reporter_usual(db, list(ask.emails), ask.name, ask.item_id, ask.received_at)
         if release:
             release()
         cands = [c.word for c in rules.candidates]
+        with _CHOICES_LOCK:
+            words = _WORDS.get(stamp) if model_on else None
+        asked = dict(reporter=ask.slug_code or ask.name, city=ask.city, reporter_key=who, db_usual=usual)
 
-        def make(label: str, words: list[str]) -> dict | None:
-            subject = " ".join(words)
+        def turn() -> None:  # one of the model's places, waited for only when the model is really asked
+            nonlocal holding
+            if not holding:
+                holding = _MAGIC_SLOTS.acquire(timeout=SLOT_WAIT_SECONDS)
+                if not holding:
+                    raise MagicBusy
+
+        if model_on and words is None and cands:
+            turn()
+            words = slug_model.model_words(rules, **asked)
+            if words:  # only a real answer is remembered, never a failure
+                with _CHOICES_LOCK:
+                    _WORDS[stamp] = words
+                    while len(_WORDS) > _CHOICES_MAX:
+                        _WORDS.pop(next(iter(_WORDS)))
+
+        def make(label: str, picked: list[str]) -> dict | None:
+            subject = " ".join(picked)
             if not subject_words(subject):
                 return None
             try:
-                slug = build_slug(received_at, city, subject, story_type, slug_code, max_words)
+                slug = ask.slug(subject)
             except SlugError:  # this one does not fit: try the next
                 return None
-            return None if slug.lower() in seen else {"id": "magic", "label": label, "subject": subject, "slug": slug}
+            return None if slug.lower() in seen else {"id": "magic", "label": label, "subject": subject, "slug": slug,
+                                                      "model": bool(words)}
 
-        asked = dict(reporter=slug_code or rname, city=city, reporter_key=who, db_usual=usual)
         ordered: list[tuple[str, list[str]]] = []
-        if model_on:
-            with _CHOICES_LOCK:
-                words = _WORDS.get(stamp)
-            if words is None:
-                words = slug_model.model_words(rules, **asked)
-                if words:  # only a real answer is remembered, never a failure
-                    with _CHOICES_LOCK:
-                        _WORDS[stamp] = words
-                        while len(_WORDS) > _CHOICES_MAX:
-                            _WORDS.pop(next(iter(_WORDS)))
-            if words:
-                ordered += [("Suggested", slug_model.mix(cands, words, skip, max_words)),
-                            ("Model", [w for w in words if w not in skip][:max_words])]
+        if words:
+            ordered += [("Suggested", slug_model.mix(cands, words, skip, max_words)),
+                        ("Model", [w for w in words if w not in skip][:max_words])]
         ordered.append(("Rules", rules.words))
         ordered += [("Rules", cands[i:i + max_words]) for i in range(1, 5) if len(cands[i:i + max_words]) >= 2]
+        ordered.append(("Rules", subject_words(ask.text, max_words)))  # the picker found nothing: the first words
         for label, ws in ordered:
             if (found := make(label, ws)):
                 return found
-        for _ in range(3 if model_on else 0):  # fresh answers: the model's own sampling gives a different one each time
-            words = slug_model.model_words(rules, temperature=0.8, **asked)
-            if words and (found := make("Magic", slug_model.mix(cands, words, skip, max_words))):
+        for _ in range(3 if words else 0):  # fresh answers: the model's own sampling gives a different one each time
+            turn()
+            fresh = slug_model.model_words(rules, temperature=0.8, **asked)
+            if fresh and (found := make("Magic", slug_model.mix(cands, fresh, skip, max_words))):
                 return found
+    except MagicBusy:
+        raise
     except Exception:
-        log.exception("slug magic failed for item %s", item_id, extra={"item_id": str(item_id)})
+        log.exception("making a slug failed for item %s", ask.item_id, extra={"item_id": str(ask.item_id or "")})
     finally:
-        if model_on:
+        if holding:
             _MAGIC_SLOTS.release()
     return None
 
@@ -542,7 +583,18 @@ def _district_words(db: Session) -> frozenset[str]:
     return slug_subject.district_words(districts)
 
 
-def slug_for(db: Session, item: Item, picked: str | None = None) -> str:
+def arrival_slug(db: Session, item: Item) -> str | None:
+    """The slug a story has without the desk: the one its reporter typed, or a reporter-app story's (reporters name their
+    video on the FTP after it; the rules make it). None for every other: the desk presses Generate in New story, and the
+    model is asked only then (owner, 22 Dec 2026)."""
+    if item.source == "portal" or folder_slug(item.reporter_slug):
+        return slug_for(db, item, model=False)
+    if item.reporter is None:
+        raise SlugError("Unknown sender: pick a reporter to build the slug.")
+    return None
+
+
+def slug_for(db: Session, item: Item, picked: str | None = None, model: bool = True) -> str:
     """The folder-safe form of the slug the reporter typed (ASCII, no reporter needed); only without one, the
     house slug built from the reporter, city, subject and type (picked: a subject already chosen for it, see
     desk.generate_slug). The slug is the FTP folder name and the Octopus title,
@@ -559,7 +611,7 @@ def slug_for(db: Session, item: Item, picked: str | None = None) -> str:
     reporter = item.reporter
     if reporter is None:
         raise SlugError("Unknown sender: pick a reporter to build the slug.")
-    subject = item.slug_subject or picked or _picked_subject(db, item, reporter) or item.headline or item.body
+    subject = item.slug_subject or picked or _picked_subject(db, item, reporter, model=model) or item.headline or item.body
     slug = build_slug(item.received_at, item.city_code or reporter.city_code, subject, item.story_type or get_settings().default_story_type,
                       reporter.slug_code, get_settings().slug_subject_max_words)
     return same_slug_ci(db, item, slug)
@@ -595,7 +647,7 @@ def save_path_note(db: Session, item: Item, slug: str) -> str | None:
 
 
 def finalize(db: Session, item: Item) -> None:
-    """Build the slug and queue the FTP upload, or park the item for the desk. Either way the story is closed, so
+    """Set the slug it came with and queue the FTP upload, or park the item for the desk. Either way the story is closed, so
     the duplicate check runs on it (app/services/duplicates.py)."""
     waiting = db.scalar(select(func.count()).select_from(Media).where(Media.item_id == item.id, Media.state.in_(WAITING_STATES)))
     if waiting:
@@ -605,11 +657,13 @@ def finalize(db: Session, item: Item) -> None:
         enqueue(db, "brain_embed", {"item_id": str(item.id)}, dedupe_key=f"brain_embed:{item.id}")
     if not item.slug:
         try:
-            item.slug = slug_for(db, item)
+            item.slug, note = arrival_slug(db, item), None
         except SlugError as e:
-            item.intake_state, item.intake_note = "needs_desk", str(e)
+            note = str(e)
+        if not item.slug:  # no note = nothing wrong: the desk makes its slug in New story
+            item.intake_state, item.intake_note = "needs_desk", note
             item_changed(db, item)
-            log.info("item %s needs the desk: %s", item.id, e, extra={"item_id": str(item.id)})
+            log.info("item %s needs the desk: %s", item.id, note or "no slug yet", extra={"item_id": str(item.id)})
             return
     too_long = None if item.ftp_folder or item.review_state == "approved" else save_path_note(db, item, item.slug)
     if too_long:

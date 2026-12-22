@@ -8,8 +8,8 @@ The target is the earliest story (received_at). The others' messages and files m
 came from (messages.origin_item_id / media.origin_item_id); the others keep their rows with review_state 'merged' and
 merged_into = the target, so the desk list hides them and an un-merge can bring them back. The target's body becomes
 every story's current body in received_at order, a blank line between; its headline stays, unless it is empty: then
-the first headline of the others, in time order (owner, 19 Dec 2026). A target with a reporter but no slug yet gets
-one built from the merged text (finalize); a slug it has is kept. Approving the target
+the first headline of the others, in time order (owner, 19 Dec 2026). A target with no slug yet keeps none:
+the desk makes it (22 Dec 2026); a slug it has is kept. Approving the target
 uploads every file and publishes ONE story; the merged ones never reach the feed.
 
 Not a desk decision (no decisions row, no training label): audit rows only.
@@ -259,14 +259,6 @@ def merge(db: Session, user_id: uuid.UUID, refs: list[tuple[uuid.UUID, int]],
     district_suggest.refresh(db, target)  # the text changed
     if copied_slug and target.intake_state in ("collecting", "needs_desk"):
         schedule_finalize(db, target)  # builds the slug from the copied reporter's slug
-    # A target with a reporter but no slug yet (its slug could not be built from a photo-only first message) gets one
-    # built from the merged text, by the same finalize as any story (owner, 19 Dec 2026). A slug it already has is
-    # kept: the desk may have read it, and the reporter may be filming under it.
-    slug_built = (not copied_slug and not target.slug and target.reporter_id is not None
-                  and target.intake_state == "needs_desk")
-    if slug_built:
-        schedule_finalize(db, target)
-
     # the desk list places the target at its newest piece (models.Item.last_piece_at)
     newest = max(i.last_piece_at or i.received_at for i in items)
     target.last_piece_at = newest if newest > target.received_at else None
@@ -279,7 +271,7 @@ def merge(db: Session, user_id: uuid.UUID, refs: list[tuple[uuid.UUID, int]],
         o.version += 1
     db.add(Audit(actor_id=user_id, action="item.merge", target_type="item", target_id=str(target.id), before=before,
                  after={"headline": target.headline, "body": target.body, "merged": [str(i) for i in other_ids],
-                        "slug_copied_from": copied_slug, "slug_built": slug_built, **_footage_state(target)}))
+                        "slug_copied_from": copied_slug, **_footage_state(target)}))
 
     ids = [i.id for i in items]
     db.execute(duplicates.LOCK)  # items locked first, then the duplicate lock: the order duplicates.py allows

@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import SessionLocal, get_db
 from app.events import emit, item_changed
-from app.intake import (HEADLINE_MAX, MagicBusy, _picked_subject, add_media, finalize, new_item, slug_choices, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
+from app.intake import (HEADLINE_MAX, MagicBusy, SlugAsk, _picked_subject, add_media, finalize, new_item, slug_choices, slug_idea, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
                          slug_for, start_move, start_upload, moves_on_approve)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
@@ -38,7 +38,8 @@ from app.services import desk_uploads, duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services import merge as merge_service
 from app.services.filenames import safe_name
-from app.services.slug import SlugError, slug_error
+from app.services.reporter_slug import typed_slug
+from app.services.slug import SlugError, house_words, slug_error
 from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
 from app.stories import collected_at_subquery, create_story, latest_story
 
@@ -78,6 +79,15 @@ def _edit_snapshot(item: Item) -> dict:
     """An edit's audit before / after: the story plus its 7 tags, so an edit that only changes tags shows what
     changed (review 22)."""
     return {**_snapshot(item), "brain_tags": brain_tags.tags_out(item)}
+
+
+def _typed_slug(value: str) -> str:
+    """A slug sent by the desk, in any form, made folder-safe. 422 only for one that cannot name a folder."""
+    slug = typed_slug(value)
+    error = slug_error(slug)
+    if error:
+        raise HTTPException(422, error)
+    return slug
 
 
 def _refuse_slug_change(db: Session, item: Item, old_slug: str | None) -> None:
@@ -240,7 +250,7 @@ class ItemPatch(BaseModel):
     priority: str | None = None
     tags: list[str] | None = Field(default=None, max_length=10)
     city_code: str | None = None  # this story's location, if not the reporter's city
-    slug: str | None = None  # set by hand; must pass the slug check, and stops automatic rebuilds
+    slug: str | None = None  # set by hand (any form, made folder-safe); stops automatic rebuilds
     # Brain tags (stage A2). Each one sent becomes source "human"; confirm_tags marks tags right without changing them
     beat: str | None = None
     event_id: uuid.UUID | None = None  # an existing event (story_events); null clears it
@@ -303,13 +313,12 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     old_slug, old_folder = item.slug, item.ftp_folder
     slug_inputs_changed = bool({"slug_subject", "story_type", "reporter_id", "city_code"} & fields.keys())
     if patch.slug is not None:
-        error = slug_error(patch.slug)
-        if error:
-            raise HTTPException(422, error)
-        item.slug, item.slug_edited = same_slug_ci(db, item, patch.slug), True  # a slug in use shares its folder
-    elif slug_inputs_changed and item.reporter_id and not item.slug_edited:
+        item.slug, item.slug_edited = same_slug_ci(db, item, _typed_slug(patch.slug)), True  # a slug in use shares its folder
+    elif slug_inputs_changed and item.reporter_id and not item.slug_edited and (old_slug or item.slug_subject):
+        # The words stay, the changed part follows; a story without a slug gets one when the desk asks for it
+        words = house_words(old_slug)
         try:
-            item.slug = slug_for(db, item)
+            item.slug = slug_for(db, item, words) if words or item.slug_subject or item.reporter_slug else old_slug
         except SlugError as e:
             raise HTTPException(422, str(e))
     _refuse_slug_change(db, item, old_slug)
@@ -339,6 +348,48 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+
+
+class SlugIn(BaseModel):
+    """The story as it stands in the desk's New story panel; none of it need be saved yet."""
+    text: str = Field(default="", max_length=21000)  # BODY_MAX and a headline
+    reporter_id: uuid.UUID | None = None
+    city_code: str | None = Field(default=None, max_length=8)
+    story_type: str | None = Field(default=None, max_length=8)
+    item_id: uuid.UUID | None = None  # the message it is made from: its day goes in the slug
+    tried: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=60)
+    # Only the district, type or reporter changed: the slug again with these words, the model is not asked
+    words: str | None = Field(default=None, max_length=200)
+
+
+@router.post("/slug/generate")
+def generate_new_slug(body: SlugIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))), db: Session = Depends(get_db)):
+    """The Generate button in New story: the rules pick the words, the trained model improves them, the rules build the
+    slug. Each press gives other words than those in `tried`. Nothing is saved. {"choice": {"slug", "subject", "model"}};
+    "model" false: the rules alone made it. {"choice": null}: nothing new, or "busy": true, the model has a queue."""
+    if body.story_type and body.story_type not in STORY_TYPES:
+        raise HTTPException(422, f"story_type must be one of {', '.join(STORY_TYPES)}.")
+    reporter = db.get(Reporter, body.reporter_id) if body.reporter_id else None
+    item = _item(db, body.item_id) if body.item_id else None
+    ask = SlugAsk(text=body.text.strip(), received_at=item.received_at if item else now(),
+                  story_type=body.story_type or get_settings().default_story_type,
+                  city=body.city_code or (reporter.city_code if reporter else None),
+                  reporter_id=reporter.id if reporter else None, slug_code=reporter.slug_code if reporter else None,
+                  name=reporter.name if reporter else None, emails=tuple(reporter.email_list) if reporter else (),
+                  sender=item.sender_contact if item else None, item_id=item.id if item else None)
+    if body.words:
+        db.rollback()
+        try:
+            return {"choice": {"slug": ask.slug(body.words), "subject": body.words, "model": False}}
+        except SlugError as e:
+            raise HTTPException(422, str(e))
+    try:
+        choice = slug_idea(db, ask, body.tried, release=db.rollback)  # the connection goes back before the model is asked
+    except MagicBusy:
+        return {"choice": None, "busy": True}
+    finally:
+        db.rollback()
+    return {"choice": choice and {k: choice[k] for k in ("slug", "subject", "model")}}
 
 
 class MagicIn(BaseModel):
@@ -1158,7 +1209,7 @@ class NewStoryIn(BaseModel):
     district_code: str | None = None
     category: str | None = None
     priority: str = "normal"
-    slug: str | None = None  # empty: built from the reporter, city, subject and type, as for any story
+    slug: str | None = None  # any form that can name a folder; empty: the desk still has to make one
     footage_path: str | None = None  # a folder or file on the newsroom drive, as PUT .../footage takes
 
 
@@ -1189,11 +1240,7 @@ def _new_story_fields(db: Session, body: NewStoryIn) -> tuple[str, str, str | No
     if body.district_code is not None and len(body.district_code) > 8:
         raise HTTPException(422, f"Unknown district {body.district_code.strip().upper()[:20]}.")
     district_code = _district_code(db, body.district_code)
-    slug = (body.slug or "").strip() or None
-    if slug:
-        error = slug_error(slug)
-        if error:
-            raise HTTPException(422, error)
+    slug = _typed_slug(body.slug) if (body.slug or "").strip() else None
     if body.footage_path is not None and len(body.footage_path) > 1000:
         raise HTTPException(422, "The footage path is too long.")
     return headline, text, district_code, slug
@@ -1202,9 +1249,8 @@ def _new_story_fields(db: Session, body: NewStoryIn) -> tuple[str, str, str | No
 @router.post("/items", status_code=201)
 def new_story(body: NewStoryIn, response: Response, caller: Caller = Depends(require("desk.review")),
                  db: Session = Depends(get_db)):
-    """The "+ New story" form: a story the desk types in for a reporter (source desk). The slug is built (or the
-    typed one checked) and the story waits ready for Approve, like any other; a slug that cannot be built leaves it
-    needs_desk with its note. footage_path: the footage picked by hand (as PUT .../footage). 201 {"item"}; the same
+    """The "+ New story" form: a story the desk types in for a reporter (source desk). With its slug it
+    waits ready for Approve, like any other; without one it stays needs_desk until the desk makes one. footage_path: the footage picked by hand (as PUT .../footage). 201 {"item"}; the same
     client_id again: 200 with the story it made (never a second one). 404: unknown or inactive reporter. 422: a bad
     field (a sentence). Files from the PC follow with POST /desk/items/{id}/uploads."""
     existing = _desk_story(db, body.client_id)

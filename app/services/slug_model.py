@@ -222,9 +222,23 @@ def context() -> Context | None:
 Call = Callable[[list[dict]], str]
 
 
+KEEP_LOADED = -1  # the one model stays in memory: the desk's Generate button must answer at once (owner, 22 Dec 2026)
+
+
+def load() -> None:
+    """Put the model in memory (no words asked). Never raises: without it the first Generate is only slower."""
+    s = get_settings()
+    try:
+        httpx.post(f"{s.slug_llm_url.rstrip('/')}/api/generate", timeout=120, json={
+            "model": s.slug_model_name, "keep_alive": KEEP_LOADED, "options": {"num_ctx": NUM_CTX}}).raise_for_status()
+        log.info("slug model %s is loaded", s.slug_model_name)
+    except Exception as e:  # noqa: BLE001
+        log.warning("slug model not loaded at start: %s: %s", type(e).__name__, e)
+
+
 def ollama_call(messages: list[dict], temperature: float = 0) -> str:
     s = get_settings()
-    payload = {"model": s.slug_model_name, "messages": messages, "stream": False, "think": False, "keep_alive": "30m",
+    payload = {"model": s.slug_model_name, "messages": messages, "stream": False, "think": False, "keep_alive": KEEP_LOADED,
                "options": {"temperature": temperature, "num_predict": NUM_PREDICT, "num_ctx": NUM_CTX,
                            "repeat_penalty": REPETITION_PENALTY}}
     r = httpx.post(f"{s.slug_llm_url.rstrip('/')}/api/chat", json=payload, timeout=s.slug_llm_timeout_seconds)

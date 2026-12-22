@@ -1,3 +1,4 @@
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -9,12 +10,15 @@ from app import opslog
 from app.api import admin, auth, desk, events, feed, media, owner, reporter, webhooks
 from app.config import get_settings
 from app.db import SessionLocal
+from app.services import slug_model
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Here, not at import: uvicorn has configured its loggers by now (dictConfig would drop a handler added earlier)
     opslog.install("samvadia-api", "api")
+    if get_settings().slug_model_enabled:
+        threading.Thread(target=slug_model.load, name="slug-model-load", daemon=True).start()  # takes seconds: not waited for
     yield
     opslog.flush()
 

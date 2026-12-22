@@ -44,7 +44,7 @@ def _reporter(code="RAM", city="JPR", active=True, phone="919800001111"):
 def _form(reporter_id, **over):
     body = {"client_id": str(uuid.uuid4()), "reporter_id": reporter_id, "headline": "Chomu bus accident",
             "body": "Three hurt when a bus overturned near Chomu.", "district_code": None, "category": None,
-            "priority": "normal", "slug": None, "footage_path": None}
+            "priority": "normal", "slug": "221226_JPR_BUS_HADSA_AV_RAM", "footage_path": None}
     body.update(over)
     return body
 
@@ -132,7 +132,7 @@ def test_an_unknown_or_inactive_reporter_is_a_404(desk, local_ftp):  # noqa: F81
     ("body", "x" * 20001, "at most 20000"),
     ("category", "Gossip", "category must be one of"),
     ("priority", "urgent", "priority must be one of"),
-    ("slug", "not a slug", "Slug must look like"),
+    ("slug", "??", "Slug is required"),
     ("district_code", "ZZZ", "Unknown district ZZZ"),
 ])
 def test_bad_fields_are_a_422_with_a_sentence(desk, local_ftp, field, value, says):  # noqa: F811
@@ -151,11 +151,11 @@ def test_a_typed_slug_is_kept_and_district_category_priority_are_set(desk, local
     assert item["district_decided"] is True  # the desk's pick: never overwritten by the rules
 
 
-def test_a_slug_that_cannot_be_built_leaves_the_story_with_the_desk(desk, local_ftp):  # noqa: F811
-    rid = _reporter(city=None)
-    item = _create(desk, _form(rid))["item"]
-    assert item["slug"] is None and item["intake_state"] == "needs_desk"
-    assert item["intake_note"] == "The reporter has no city code."
+def test_a_story_without_a_slug_waits_for_the_desk_and_no_slug_is_made(desk, local_ftp):  # noqa: F811
+    item = _create(desk, _form(_reporter(), slug=None))["item"]
+    assert item["slug"] is None and item["intake_state"] == "needs_desk" and item["intake_note"] is None
+    r = desk.post(f"/desk/items/{item['id']}/approve", json={})
+    assert r.status_code == 409 and "no slug yet" in r.text
 
 
 def test_a_footage_folder_is_picked_like_put_footage(desk, local_ftp, monkeypatch):  # noqa: F811

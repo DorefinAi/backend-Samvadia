@@ -2,6 +2,8 @@
 
 Format: DDMMYY_CITY_SUBJECT_TYPE_REPORTER, uppercase ASCII and underscores.
     141026_UDR_PARYATAN_SEASON_AV_SUNITA
+That is how a slug is BUILT here; one typed by the desk or a reporter may have any form that can name a folder
+(slug_error; owner, 22 Dec 2026).
 The slug is also the FTP folder name: <FTP_BASE_DIR>/<slug>/. A second story with the same slug shares that
 folder; a file name already there gets _2, _3 ...
 """
@@ -23,6 +25,10 @@ SLUG_MAX = 160
 
 SLUG_RE = re.compile(r"^\d{6}_[A-Z]{2,5}_[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:" + "|".join(STORY_TYPES)
                      + r")_[A-Z0-9]+(?:_\d+)?$", re.ASCII)  # ASCII: \d must not match Devanagari digits
+
+_SAFE = re.compile(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*", re.ASCII)
+_RESERVED = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)\d", re.I | re.A)  # Windows cannot make a folder of these names
+SLUG_MIN = 3
 
 # Words that carry no subject. Hindi ones are removed before transliteration.
 _HINDI_STOPWORDS = {
@@ -80,15 +86,12 @@ def build_slug(received_at: datetime, city_code: str | None, subject: str, story
     reporter = code(reporter_code)
     kind = code(story_type)
     words = subject_words(subject, max_words)
-    if not city:
-        raise SlugError("The reporter has no city code.")
-    if not reporter:
-        raise SlugError("Pick a reporter: the slug needs a reporter code.")
     if kind not in STORY_TYPES:
         raise SlugError(f"Story type must be one of {', '.join(STORY_TYPES)}.")
     if not words:
         raise SlugError("Add subject keywords: nothing usable in the headline.")
-    slug = "_".join([date_part(received_at), city, *words, kind, reporter])
+    # A city or a reporter code we do not have is left out: the slug still works (owner, 22 Dec 2026)
+    slug = "_".join(part for part in (date_part(received_at), city, *words, kind, reporter) if part)
     error = slug_error(slug)
     if error:
         raise SlugError(error)
@@ -96,12 +99,25 @@ def build_slug(received_at: datetime, city_code: str | None, subject: str, story
 
 
 def slug_error(slug: str) -> str | None:
+    """Why this cannot be a slug, None when it can. Any form will do that can name a folder: Octopus takes any title, and
+    reporters write their own forms (owner, 22 Dec 2026)."""
     if not slug:
         return "Slug is required."
-    # fullmatch, not match: "$" also matches before a trailing newline, so "..._SUNITA" plus a newline would
-    # pass here and then break the FTP commands that use the slug as the folder name.
-    if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
-        return "Slug must look like DDMMYY_CITY_SUBJECT_TYPE_REPORTER, e.g. 141026_UDR_PARYATAN_SEASON_AV_SUNITA."
+    # fullmatch, not match: "$" also matches before a trailing newline, which would break the FTP commands
+    if not isinstance(slug, str) or not _SAFE.fullmatch(slug):
+        return "A slug may have only English letters, numbers and _."
+    if len(slug) < SLUG_MIN or _RESERVED.fullmatch(slug):
+        return "This slug is too short to name a folder. Add a word or two."
     if len(slug) > SLUG_MAX:
-        return f"Slug is {len(slug)} characters; at most {SLUG_MAX}. Use fewer subject words."
+        return f"Slug is {len(slug)} characters; at most {SLUG_MAX}. Use fewer words."
     return None
+
+
+def house_words(slug: str | None) -> str:
+    """The subject words of a slug in our own form ("PARYATAN SEASON"), "" for any other form."""
+    if not slug or not SLUG_RE.fullmatch(slug):
+        return ""
+    parts = slug.split("_")
+    if parts[-1].isdigit() and parts[-3] in STORY_TYPES:  # ..._AV_SUNITA_2
+        parts = parts[:-1]
+    return " ".join(parts[2:-2])

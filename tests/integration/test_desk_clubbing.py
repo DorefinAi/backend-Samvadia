@@ -41,29 +41,22 @@ def test_a_headline_the_target_has_is_kept(desk):  # noqa: F811
     assert _merge(desk, a, b)["item"]["headline"] == "पहली खबर"
 
 
-def test_a_target_without_a_slug_gets_one_built_from_the_merged_text(desk, local_ftp):  # noqa: F811
+def test_a_target_without_a_slug_keeps_none_until_the_desk_makes_one(desk, local_ftp):  # noqa: F811
     from app.db import session_scope
     from app.models import Item
     rid = _reporter()
     photo = _story("", minutes_ago=30, reporter_id=rid, headline="", slug=None, intake_state="needs_desk")
     text = _story("Chomu bus accident, five hurt", minutes_ago=20, reporter_id=rid, headline="Chomu bus accident")
     item = _merge(desk, photo, text)["item"]
-    assert item["slug"] is None
-    _run("default")  # finalize, as for any story
+    _run("default")
     with session_scope() as db:
-        row = db.get(Item, uuid.UUID(photo))
-        assert row.slug and row.slug.endswith("_RAM") and "BUS" in row.slug and row.intake_state == "ready"
-        version = row.version
-    [(_, _, after)] = _audit("item.merge")
-    assert after["slug_built"] is True
-
-    r = desk.post(f"/desk/items/{photo}/unmerge", json={"version": version})
+        assert db.get(Item, uuid.UUID(photo)).slug is None
+    r = desk.patch(f"/desk/items/{photo}", json={"version": item["version"], "slug": "221226_JPR_BUS_HADSA_AV_RAM"})
     assert r.status_code == 200, r.text
-    assert r.json()["item"]["slug"] is None and r.json()["item"]["intake_state"] == "needs_desk"
-    _run("default")  # built again from its own (empty) text: parked for the desk, as before the merge
+    _run("default")
     with session_scope() as db:
         row = db.get(Item, uuid.UUID(photo))
-        assert row.slug is None and row.intake_state == "needs_desk" and row.intake_note
+        assert row.slug == "221226_JPR_BUS_HADSA_AV_RAM" and row.intake_state == "ready"
 
 
 def test_a_slug_the_target_has_is_kept_by_a_merge(desk):  # noqa: F811
@@ -71,7 +64,6 @@ def test_a_slug_the_target_has_is_kept_by_a_merge(desk):  # noqa: F811
     a = _story("one", minutes_ago=30, reporter_id=rid, slug="081226_JPR_BUS_HADSA_AV_RAM")
     b = _story("two", minutes_ago=20, reporter_id=rid, slug="081226_JPR_DOOSRI_AV_RAM")
     assert _merge(desk, a, b)["item"]["slug"] == "081226_JPR_BUS_HADSA_AV_RAM"
-    assert _audit("item.merge")[0][2]["slug_built"] is False
     assert _get(desk, a)["slug"] == "081226_JPR_BUS_HADSA_AV_RAM"
 
 

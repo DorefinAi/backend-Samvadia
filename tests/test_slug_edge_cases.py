@@ -66,18 +66,19 @@ AT = datetime(2026, 12, 11, 6, 0, tzinfo=UTC)
 
 
 @pytest.mark.parametrize("args, message", [
-    (("", "x", "AV", "R"), "no city code"),
     (("JPR", "", "AV", "R"), "nothing usable"),
     (("JPR", "x", "XX", "R"), "Story type"),
     (("JPR", "x", "SPL", "R"), "Story type"),         # SPL is a reporter's type, not one of the house types
-    (("JPR", "x", "AV", ""), "reporter"),
-    (("J", "x", "AV", "R"), "DDMMYY_CITY"),           # a one-letter city fails the pattern
-    (("JAIPURX", "x", "AV", "R"), "DDMMYY_CITY"),     # and so does a six-letter one
 ])
 def test_build_slug_refuses(args, message):
     city, subject, kind, reporter = args
     with pytest.raises(S.SlugError, match=message):
         S.build_slug(AT, city, subject, kind, reporter)
+
+
+def test_a_missing_city_or_reporter_code_is_left_out():  # owner, 22 Dec 2026: a slug, not an error
+    assert S.build_slug(AT, None, "bus hadsa", "AV", "RAM") == "111226_BUS_HADSA_AV_RAM"
+    assert S.build_slug(AT, "JAIPURX", "bus hadsa", "AV", "") == "111226_JAIPURX_BUS_HADSA_AV"
 
 
 def test_codes_are_cleaned_not_refused():
@@ -88,18 +89,26 @@ def test_codes_are_cleaned_not_refused():
 # ---------------------------------------------------------------- slug_error
 @pytest.mark.parametrize("slug", [
     "141026_UDR_X_AV_R", "141026_UDR_X_AV_R_2", "141026_UDR_A_B_C_D_E_PKG_SUNITA", "141026_UDRAJ_X_SF_R",
+    # reporters' own forms (owner, 22 Dec 2026)
+    "141026_udr_x_av_r", "141026_UDR_X_AV", "14102_UDR_X_AV_R", "221226_Jpr_Bus_Hadsa_AVB_Younus", "BUS_HADSA", "Y" * 160,
 ])
 def test_slug_error_accepts(slug):
     assert S.slug_error(slug) is None
 
 
 @pytest.mark.parametrize("slug", [
-    "141026_UDR_X_AV_R\n", "141026_udr_x_av_r", "141026_UDR_X_AV", "141026_UDR_AV_R", "14102_UDR_X_AV_R",
-    "141026_UDR_X__AV_R", "141026_UDR_X_AV_R_2_3", "141026_UDR_X Y_AV_R", "141026_UDR_X_AV_R/../x", 5, None, "",
-    "141026_UDR_X_AV_R\x00",
+    "141026_UDR_X_AV_R\n", "141026_UDR_X__AV_R", "141026_UDR_X Y_AV_R", "141026_UDR_X_AV_R/../x", 5, None, "",
+    "141026_UDR_X_AV_R\x00", "..", "_X_", "AV", "nul", "COM1", "Y" * 161,
 ])
 def test_slug_error_refuses(slug):
     assert S.slug_error(slug)
+
+
+@pytest.mark.parametrize("slug, words", [
+    ("141026_UDR_PARYATAN_SEASON_AV_SUNITA", "PARYATAN SEASON"), ("141026_UDR_AAG_PKG_RAM_2", "AAG"),
+    ("BUS_HADSA", ""), ("221226_Jpr_Bus_AV_Younus", ""), (None, "")])
+def test_house_words(slug, words):
+    assert S.house_words(slug) == words
 
 
 def test_slug_error_refuses_devanagari_digits():

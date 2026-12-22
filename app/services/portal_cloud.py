@@ -148,8 +148,8 @@ def _plain(value: str | None, limit: int = 60) -> str | None:
 def _portal_slug_agrees(slug: str, sub: dict, where) -> bool:
     """The portal's slug is used only when it says what the submission says: the day, the picked district, the story
     type and the typed reporter code. Its subject part is the portal's own words."""
-    from app.services.slug import slug_error
-    if slug_error(slug) or where is None:
+    from app.services.slug import SLUG_MAX, SLUG_RE
+    if where is None or len(slug) > SLUG_MAX or not SLUG_RE.fullmatch(slug):
         return False
     parts = slug.split("_")
     return (len(parts) >= 5 and parts[0] == str(sub.get("slug_date")) and parts[1] == where.code

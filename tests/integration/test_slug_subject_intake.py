@@ -1,5 +1,5 @@
-"""The slug subject picker inside the real slug-building path: finalize -> slug_for on Postgres, with migrations.
-No FTP is touched: finalize only queues the upload job."""
+"""The slug subject picker inside the real slug-building path: finalize -> slug_for on Postgres, with migrations. Only a
+reporter-app story gets a built slug on arrival (owner, 22 Dec 2026). No FTP is touched: finalize only queues the upload."""
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -12,7 +12,7 @@ STORY = """नमस्ते सर
 वीओ- दुकानदारों ने चोरी के विरोध में हंगामा किया और बाजार बंद रखा।"""
 
 
-def _story(body=STORY):
+def _story(body=STORY, source="portal"):
     from app.config import get_settings
     from app.db import session_scope
     from app.models import Item, Reporter
@@ -23,7 +23,7 @@ def _story(body=STORY):
         db.add(r)
         db.flush()
         at = NOW - timedelta(minutes=10)
-        item = Item(org_id=get_settings().org_id, source="whatsapp", headline=body.splitlines()[0], body=body,
+        item = Item(org_id=get_settings().org_id, source=source, headline=body.splitlines()[0], body=body,
                     intake_state="collecting", review_state="pending", received_at=at, last_message_at=at,
                     kind="story", sender_contact="919800002222", reporter_id=r.id, conversation_key="919800002222")
         db.add(item)
