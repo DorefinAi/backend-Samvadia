@@ -39,6 +39,7 @@ from app.services.districts import SEED_ALIASES, seed_districts
 from app.services.reporter_slug import parse as parse_reporter_slug
 from app.services.slug import _ENGLISH_STOPWORDS
 from app.services.translit import has_devanagari, transliterate
+from app.services.slug_facts import unsaid
 
 LEXICON_PATH = Path(__file__).with_name("slug_words.json")  # shipped with the app
 LEXICON_ENV = "SLUG_WORDS_FILE"  # optional: another word list file, read and written instead
@@ -420,6 +421,7 @@ class SubjectPick:
     words: list[str]
     candidates: list[Candidate]  # best first
     sentences: list[str]  # the cleaned opening the words were read from
+    story: str = ""  # the whole cleaned story: what a slug word may claim (slug_facts)
 
     def llm_hint(self) -> dict:
         """What an AI step should start from: the story's opening without the paperwork, the words reporters would
@@ -443,6 +445,7 @@ def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int
     if not sentences:
         return SubjectPick([], [], [])
     counts = Counter(stem(w) for line in lines for _, w in words_of(line))
+    story = text or ""  # as it came: clean_lines leaves short lines out
     found: dict[str, tuple] = {}
     for si, sentence in enumerate(sentences):
         toks = list(words_of(sentence))
@@ -452,6 +455,10 @@ def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int
                     or word in skip or s in skip or (lex.never(s) and not lex.ranker)):
                 continue
             base, alias = lex.best(s)
+            if alias and unsaid(alias, story):  # a habit, not a translation: गोताखोर is not SHAV when nobody died
+                base, alias = lex.score(s), None
+            if unsaid(alias or lex.spelling.get(s) or word, story):  # "no deaths": not a word for the slug
+                continue
             if lex.ranker:
                 score = _rank(lex.ranker, _features(lex, s, word, raw, si, wi, counts[s], base, alias,
                                                     toks[wi - 1][1] if wi else "", toks[wi + 1][1] if wi + 1 < len(toks) else "",
@@ -474,7 +481,7 @@ def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int
         if len("_".join(picked + [word])) > max_chars:
             break
         picked.append(word)
-    return SubjectPick(picked, [Candidate(w, raw, sc, si, k) for sc, si, wi, w, raw, k in ranked[:CANDIDATES]], sentences)
+    return SubjectPick(picked, [Candidate(w, raw, sc, si, k) for sc, si, wi, w, raw, k in ranked[:CANDIDATES]], sentences, story)
 
 
 # ---------------------------------------------------------------- learning from reporters' own slugs

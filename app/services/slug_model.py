@@ -30,6 +30,7 @@ import httpx
 
 from app.config import get_settings
 from app.services import slug_subject as S
+from app.services.slug_facts import unsaid
 
 log = logging.getLogger(__name__)
 
@@ -314,7 +315,7 @@ def model_words(rules: "S.SubjectPick", *, reporter: str | None, city: str | Non
                          usual=usual[:USUAL_N], similar=ctx.similar(stems_of(rules.sentences)) if ctx else [])
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
         send = call or (ollama_call if temperature == 0 else (lambda msgs: ollama_call(msgs, temperature)))
-        return clean_answer(send(messages))
+        return [w for w in clean_answer(send(messages)) if not (rules.story and unsaid(w, rules.story))]
     except httpx.TimeoutException:
         log.warning("slug model timed out after %.1fs", time.monotonic() - started)
     except Exception as e:  # noqa: BLE001  the model is down, a 4xx, bad JSON: the rules answer at once
