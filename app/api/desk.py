@@ -37,6 +37,7 @@ from app.services import desk_uploads, duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services import merge as merge_service
 from app.services.filenames import safe_name
+from app.services import same_story
 from app.services.reporter_slug import typed_slug
 from app.services.slug import SlugError, house_words, renamed_folder, slug_error
 from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
@@ -847,6 +848,44 @@ def duplicate_outcome(item_id: uuid.UUID, other_id: uuid.UUID, body: DuplicateOu
     item_changed(db, other, reporter=False)
     db.commit()
     return {"item_id": str(item.id), "duplicates": duplicates.matches_for(db, [item.id]).get(item.id, [])}
+
+
+SAME_STORY_MAX = 100  # stories asked about in one call
+
+
+@router.get("/same-story")
+def same_story_suggestions(ids: str = Query(max_length=40 * SAME_STORY_MAX, description="story ids, comma separated"),
+                           caller: Caller = Depends(require("desk.view", ("page.inbox",))),
+                           db: Session = Depends(get_db)):
+    """Pieces of the same story from the same reporter (app/services/same_story.py), for the cards on screen or one open
+    story. Combine: POST /desk/items/merge with this story and the picked ones."""
+    try:
+        wanted = list(dict.fromkeys(uuid.UUID(i) for i in ids.split(",") if i.strip()))
+    except ValueError:
+        raise HTTPException(422, "ids must be story ids, comma separated.")
+    if len(wanted) > SAME_STORY_MAX:
+        raise HTTPException(422, f"Ask about at most {SAME_STORY_MAX} stories at a time.")
+    return {"items": {str(i): s for i, s in same_story.suggest(db, caller.user.org_id, wanted).items()}}
+
+
+class SameStoryIn(BaseModel):
+    different: bool = True  # false takes the answer back
+
+
+@router.post("/items/{item_id}/same-story/{other_id}")
+def same_story_answer(item_id: uuid.UUID, other_id: uuid.UUID, body: SameStoryIn,
+                      caller: Caller = Depends(require("desk.review", ("page.inbox",))), db: Session = Depends(get_db)):
+    """The desk says two stories are not the same one: the pair is not suggested again. Neither story changes."""
+    if item_id == other_id:
+        raise HTTPException(422, "Pick two different stories.")
+    rows = {i.id: i for i in db.scalars(select(Item).where(Item.id.in_((item_id, other_id)),
+                                                           Item.org_id == caller.user.org_id))}
+    if len(rows) != 2:
+        raise HTTPException(404, "Story not found.")
+    db.add(Audit(actor_id=caller.user.id, action=same_story.ANSWER, target_type="item", target_id=str(item_id),
+                 before=None, after={"other_id": str(other_id), "different": body.different}))
+    db.commit()
+    return same_story.suggest(db, caller.user.org_id, [item_id])[item_id]
 
 
 class MergeRef(BaseModel):
