@@ -202,7 +202,7 @@ def test_english_filler_the_slug_builder_drops_is_never_picked():
 # ---------------------------------------------------------------- 7 Dec: cleaning, word links, ranker, reporter habits
 @pytest.mark.parametrize("line", [
     "Join the Conversation at First India Rajasthan: http://firstindianews.com/assets/images/facebook.png",
-    "ftp2.animedia.in USERNAME = jaipur PASSWORD = jaipur",
+    "ftp2.animedia.in USERNAME = someone PASSWORD = something",
     "Feed in ftp Jaisalmer Folder Path Is As Below",
     "खबर के वीजुअल इसी खबर के नाम से वाट्सएप पर भेजे गए है",
     "चूरू से संजय प्रजापत",
