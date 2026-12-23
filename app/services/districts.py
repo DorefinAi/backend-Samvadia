@@ -58,11 +58,12 @@ SEED: list[tuple[str, str, str, str | None, tuple[str, ...]]] = [
     ("BEA", "Beawar", "ब्यावर", "Beawar", ("BEA", "BEAWAR")),
     ("KPB", "Kotputli-Behror", "कोटपूतली-बहरोड़", "KOTPUTLI - BEHROR", ("KPB", "KOTPUTLI", "BEHROR")),
     ("KTJ", "Khairthal-Tijara", "खैरथल-तिजारा", "Khairthal-Tijara", ("KTJ", "KHAIRTHAL", "TIJARA", "KOTKASIM")),
-    ("NMK", "Neem Ka Thana", "नीम का थाना", "Neemkathana", ("NMK", "NEEMKATHANA")),
-    ("SLB", "Salumbar", "सलूंबर", "Salumbar", ("SLB", "SALUMBAR")),
+    ("NMK", "Neem Ka Thana", "नीम का थाना", "Sikar", ("NMK", "NEEMKATHANA")),
+    ("SLB", "Salumbar", "सलूंबर", "Udaipur", ("SLB", "SALUMBAR")),
     # One of the 8 districts of 2023 kept in Dec 2024 (with Beawar, Balotra, Deeg, Didwana-Kuchaman, Khairthal-Tijara,
-    # Kotputli-Behror, Salumbar). No folder of its own on the newsroom FTP yet (survey 3 Dec 2026). Migration 0017.
-    ("PHL", "Phalodi", "फलोदी", None, ("PHL", "PHALODI", "LOHAWAT")),
+    # Kotputli-Behror, Salumbar). Migration 0017.
+    # Neem Ka Thana, Salumbar and Phalodi have no folder of their own: they save in Sikar, Udaipur and Jodhpur (0029).
+    ("PHL", "Phalodi", "फलोदी", "JODHPUR", ("PHL", "PHALODI", "LOHAWAT")),
     ("SIR", "Sirohi", "सिरोही", "SIROHI", ("SIR", "SIROHI", "ABURAJ", "ABUROAD")),
     ("BLT", "Balotra", "बालोतरा", "balotra", ("BLT", "BAL", "BALOTRA", "SAMDARI")),
     ("DUD", "Dudu", "दूदू", "Dudu(Jaipur Rural)", ("DUD", "DUDU")),
