@@ -365,7 +365,7 @@ def test_switches_off_change_nothing(local_ftp, desk, monkeypatch):  # noqa: F81
     iid = _message("आज बारिश हुई और टोंक जिले में पानी भरा")
     assert _row(iid) == (None, None, {})  # nothing worked out
     meta = desk.get("/desk/meta").json()
-    assert meta["district"] == {"suggest": False, "at_approve": False}
+    assert meta["district"] == {"suggest": False, "at_approve": False, "no_district": True}
     closed = _closed(monkeypatch)  # a stored suggestion is not shown
     item = desk.get(f"/desk/items/{closed}").json()["item"]
     assert item["district_suggestion"] is None and item["district_decided"] is False
@@ -377,7 +377,7 @@ def test_switches_off_change_nothing(local_ftp, desk, monkeypatch):  # noqa: F81
 
 
 def test_meta_shows_the_switches(desk, suggest_on, at_approve):  # noqa: F811
-    assert desk.get("/desk/meta").json()["district"] == {"suggest": True, "at_approve": True}
+    assert desk.get("/desk/meta").json()["district"] == {"suggest": True, "at_approve": True, "no_district": True}
 
 
 def test_the_desk_list_carries_the_suggestion(suggest_on, desk):  # noqa: F811

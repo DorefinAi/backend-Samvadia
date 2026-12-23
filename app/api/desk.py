@@ -8,6 +8,7 @@ import unicodedata
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -39,7 +40,7 @@ from app.services import desk_uploads, duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services import merge as merge_service
 from app.services.filenames import safe_name
-from app.services import same_story
+from app.services import same_story, save_place
 from app.services.reporter_slug import typed_slug
 from app.services.slug import SlugError, house_words, renamed_folder, slug_error
 from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
@@ -609,9 +610,11 @@ def meta(caller: Caller = Depends(require("desk.view", ("page.inbox",))), db: Se
             "story_types": list(STORY_TYPES), "categories": list(CATEGORIES), "priorities": list(PRIORITIES),
             "max_seconds_on_item": MAX_SECONDS_ON_ITEM, "brain": _brain_meta(),
             "district": {"suggest": get_settings().district_suggest_enabled,
-                         "at_approve": get_settings().district_at_approve}}
+                         "at_approve": get_settings().district_at_approve,
+                         "no_district": not get_settings().save_in_districts_only}}
 
 
+NO_DISTRICT_REFUSED = "Pick a district: nothing is saved outside the district folders."
 DISTRICT_NEEDED = "Pick the story's district, or choose No district (Vartamaan_DND)."
 
 
@@ -650,6 +653,30 @@ def _brain_meta() -> dict | None:
             "max_entities": brain_tags.MAX_ENTITIES}
 
 
+def _no_folder(db: Session, item: Item, district_code: str | None) -> str | None:
+    """Why the story cannot be saved in its district's own folder (save_place.refusal). None for a story that saves
+    nothing: its folder is set already, or the reporter's footage is on the drive and it has no files of its own."""
+    from app.tasks import _story_day
+
+    location = db.get(Location, district_code) if district_code else item.district
+    if location is not None:
+        if item.ftp_folder:
+            return None
+        if item.footage_status in ("found", "manual") and item.footage_path and not item.media:
+            return None
+    # The drive may be slow: no row lock and no database connection is held while it is read
+    story = SimpleNamespace(slug=item.slug, reporter_slug=item.reporter_slug, parsed=dict(item.parsed or {}))
+    place = SimpleNamespace(ftp_folder=location.ftp_folder, name=location.name) if location is not None else None
+    day = _story_day(item)
+    db.rollback()
+    return save_place.refusal(story, place, day)
+
+
+def _saves_as(item: Item) -> tuple:
+    """What decides a story's folder: changed while the drive was read, the check says nothing about it any more."""
+    return item.district_code, item.slug, item.reporter_slug, item.ftp_folder
+
+
 @router.post("/items/{item_id}/approve")
 def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = Depends(require("desk.review")),
             db: Session = Depends(get_db)):
@@ -661,6 +688,15 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
     district_code = _district_code(db, body.district_code)
     if district_code and body.no_district:
         raise HTTPException(422, "Send district_code or no_district, not both.")
+    if body.no_district and get_settings().save_in_districts_only:
+        raise HTTPException(422, NO_DISTRICT_REFUSED)
+    why = checked = None
+    if get_settings().save_in_districts_only:
+        seen = _item(db, item_id)
+        if seen.slug and seen.review_state in UNDECIDED:
+            checked = _saves_as(seen)
+            why = _no_folder(db, seen, district_code)
+        db.rollback()  # the lock below reads the story again: never the copy from before the check
     item = _item(db, item_id, lock=True, caller=caller)
     _from(item, UNDECIDED, "approved")
     if not item.slug:
@@ -674,6 +710,10 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
     if at_approve and not district_code and not body.no_district and not district_suggest.decided(item):
         raise HTTPException(409, {"code": "district_needed", "message": DISTRICT_NEEDED,
                                   "suggestion": district_suggest.shown(item)})
+    if checked is not None and checked != _saves_as(item):
+        raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
+    if why:
+        raise HTTPException(409, {"code": "district_needed", "message": why, "suggestion": district_suggest.shown(item)})
     snapshot = _snapshot(item)  # as the desk saw it: the district picked now is part of the label, not its input
     if district_code:
         _decide_district(db, caller, item, district_code)
@@ -698,11 +738,19 @@ def set_district(item_id: uuid.UUID, body: DistrictIn, caller: Caller = Depends(
     files go to Vartamaan_DND at Approve). Optional "version": 409 when the story changed meanwhile (as PATCH).
     422 on an unknown or inactive code, 409 once the story is decided."""
     code = _district_code(db, body.code)
+    if code is None and get_settings().save_in_districts_only:
+        raise HTTPException(422, NO_DISTRICT_REFUSED)
     item = _item(db, item_id, lock=True, caller=caller)
     if body.version is not None and body.version != item.version:
         raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
-    _from(item, UNDECIDED, "given a district")
+    # An approved story whose files found no folder (SAVE_IN_DISTRICTS_ONLY) is not stuck: another district saves them
+    unsaved = (get_settings().save_in_districts_only and item.review_state == "approved"
+               and item.intake_state == "ftp_failed" and not item.ftp_folder)
+    if not unsaved:
+        _from(item, UNDECIDED, "given a district")
     _decide_district(db, caller, item, code)
+    if unsaved:
+        start_upload(db, item)
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}

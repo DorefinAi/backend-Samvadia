@@ -235,6 +235,37 @@ def _tehsil_for(tehsils: list[str], slug_words: str) -> str | None:
     return None
 
 
+def refusal(item, location, day: date) -> str | None:
+    """Why this story's files cannot be saved in this district's own folder, in words for the desk; None when they can
+    (SAVE_IN_DISTRICTS_ONLY, asked at Approve). A drive that is away is no refusal: the save waits for it."""
+    from app.services import ftp
+
+    if location is None or not location.ftp_folder:
+        return "Pick the story's district: its files are saved only in a district's folder."
+    top = ftp._write_root_for(location.ftp_folder)
+    if top is None:
+        return f"The {location.name} folder's name cannot be used. Pick another district."
+    try:
+        remote = ftp.connect()
+    except Exception as e:  # noqa: BLE001  the save itself waits for the drive and tells the desk
+        log.warning("slug %s: folder not checked before Approve: %s", item.slug, e)
+        return None
+    try:
+        words = " ".join(x for x in (item.reporter_slug, item.slug, (item.parsed or {}).get("city_token")) if x)
+        spot = place(Lister(remote), top[1:], day, item.slug, slug_words=words)
+    except ftp.DriveUnreachable:
+        return None
+    except Exception:  # noqa: BLE001  logged; the desk can still send the story to another district
+        log.exception("slug %s: the %s folder could not be read", item.slug, location.name)
+        return f"The {location.name} folder could not be read. Pick another district, or try again."
+    finally:
+        remote.close()
+    if spot.how != "fallback":
+        return None
+    return (f"No folder for this story in {location.name}: it is missing, or it is sorted by tehsil and the slug names none "
+            "of them. Put the tehsil in the slug, or pick another district.")
+
+
 def place(lister: Lister, district_folder: str | None, want: date, slug: str, slug_words: str = "",
           fallback_root: str = "/Vartamaan_DND") -> Place:
     """The folder for an approved story's files (see the module text). district_folder: the district's top folder on

@@ -44,6 +44,8 @@ def ftp_path_for(item: Item) -> str | None:
         return item.footage_path
     if item.ftp_folder:
         return item.ftp_folder
+    if get_settings().save_in_districts_only:
+        return None  # nothing is ever saved in FTP_BASE_DIR: no folder yet, no line
     return posixpath.join(get_settings().ftp_base_dir, item.slug) if item.slug else None
 
 

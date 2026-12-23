@@ -94,9 +94,9 @@ def _ftp_upload(db: Session, payload: dict) -> None:
     if not get_settings().ftp_host and not ftp.upload_dir():  # not set up yet: wait for FTP_HOST
         raise RetryLater(300, "FTP_HOST is not set")
     if not item.ftp_folder:
-        if item.arrival_save:
+        if item.arrival_save and not get_settings().save_in_districts_only:
             _where_to_save_arrival(db, item)
-        elif get_settings().ftp_upload_on == "approve":
+        elif get_settings().ftp_upload_on == "approve" or get_settings().save_in_districts_only:
             if not _where_to_save(db, item):
                 return  # the reporter's footage is on the FTP: nothing saved, the story is in the feed
         else:
@@ -417,6 +417,8 @@ def _where_to_save(db: Session, item: Item) -> bool:
         words = " ".join(x for x in (item.reporter_slug, item.slug, (item.parsed or {}).get("city_token")) if x)
         spot = save_place.place(lister, district, _story_day(item), item.slug, slug_words=words,
                                 fallback_root=get_settings().ftp_base_dir)
+        if get_settings().save_in_districts_only and spot.how == "fallback":
+            raise GiveUp("No district folder for this story, so its files were not saved. Pick its district and try again.")
         item.ftp_folder = spot.folder + _test_suffix(db, item)
         log.info("slug %s: saving in %s (%s)", item.slug, spot.folder, spot.how,
                  extra={"slug": item.slug, "item_id": str(item.id)})

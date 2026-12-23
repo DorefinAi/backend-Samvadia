@@ -703,7 +703,8 @@ def finalize(db: Session, item: Item) -> None:
         log.info("item %s needs the desk: %s", item.id, too_long, extra={"item_id": str(item.id)})
         return
     house_slug_key(db, item)
-    if get_settings().ftp_upload_on == "approve" and item.review_state != "approved" and not item.arrival_save:
+    waits = get_settings().save_in_districts_only or (get_settings().ftp_upload_on == "approve" and not item.arrival_save)
+    if waits and item.review_state != "approved":
         # The files stay here until the desk approves; approve() queues the upload (FTP_UPLOAD_ON=approve)
         item.intake_state, item.intake_note = "ready", None
         item_changed(db, item)

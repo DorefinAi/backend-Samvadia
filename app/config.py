@@ -80,6 +80,9 @@ class Settings(BaseSettings):
     # each district already names its folders (app/services/save_place.py). The share must be there: when it is not, a
     # save waits and tries again, it never writes anywhere else.
     save_on_newsroom_drive: bool = False
+    # Owner, 23 Dec 2026: nothing is saved in Vartamaan_DND. ON: a story needs a district whose folder can take it before it
+    # is approved (409 district_needed says why), "No district" is refused, and a reporter-app story waits for Approve.
+    save_in_districts_only: bool = False
     # With SAVE_ON_NEWSROOM_DRIVE: a test folder on the share (for example Vartamaan_DND\SAMVADIA_TEST) that gets the same
     # district layout inside it. Empty = the real district folders.
     save_test_folder: str = ""
