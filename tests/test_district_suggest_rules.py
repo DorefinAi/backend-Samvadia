@@ -140,3 +140,8 @@ def test_a_slug_only_first_line_is_skipped_for_the_dateline():
     slug = "071226_XYZ_BARISH_AV_RAM"
     assert suggest(f"{slug}\nटोंक। जिले में बारिश हुई", slug) == ("TNK", "dateline", "dateline टोंक")
     assert suggest("071226_XYZ_BARISH_AV_RAM\nटोंक। जिले में बारिश हुई") == ("TNK", "dateline", "dateline टोंक")
+
+
+def test_a_stringer_code_alone_on_the_first_line_in_any_letter_case():
+    assert suggest("Hun5\nनहर टूटी और खेतों में पानी भरा")[0:2] == ("HMH", "start_code")
+    assert (suggest("Hun 5 people came") or ("", ""))[1] != "start_code"

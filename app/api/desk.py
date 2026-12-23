@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import threading
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
@@ -358,6 +359,8 @@ class SlugIn(BaseModel):
     story_type: str | None = Field(default=None, max_length=8)
     item_id: uuid.UUID | None = None  # the message it is made from: its day goes in the slug
     tried: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=60)
+    # A reporter being added now, saved only when the story is sent: the code they will get, so the slug ends with it
+    new_reporter: str | None = Field(default=None, max_length=16, pattern=r"^[A-Za-z0-9]+$")
     # Only the district, type or reporter changed: the slug again with these words, the model is not asked
     words: str | None = Field(default=None, max_length=200)
 
@@ -374,7 +377,8 @@ def generate_new_slug(body: SlugIn, caller: Caller = Depends(require("desk.revie
     ask = SlugAsk(text=body.text.strip(), received_at=item.received_at if item else now(),
                   story_type=body.story_type or get_settings().default_story_type,
                   city=body.city_code or (reporter.city_code if reporter else None),
-                  reporter_id=reporter.id if reporter else None, slug_code=reporter.slug_code if reporter else None,
+                  reporter_id=reporter.id if reporter else None,
+                  slug_code=reporter.slug_code if reporter else (body.new_reporter or "").upper() or None,
                   name=reporter.name if reporter else None, emails=tuple(reporter.email_list) if reporter else (),
                   sender=item.sender_contact if item else None, item_id=item.id if item else None)
     if body.words:
@@ -1166,10 +1170,44 @@ def _apply_reporter(db: Session, reporter: Reporter, values: dict) -> None:
         reporter.active = values["active"]
 
 
+_INVISIBLE = re.compile("[\u200b-\u200f\u2028-\u202e\u2060\ufeff]")
+
+
+def _same_name(name: str) -> str:
+    return " ".join(_INVISIBLE.sub("", unicodedata.normalize("NFKC", name)).split()).casefold()
+
+
+def _desk_reporter(db: Session, body: ReporterIn) -> ReporterIn:
+    """What the desk may add: a name and a district, nothing else. The code decides whose portal stories are whose, so a
+    code anyone has or had (inactive reporters too) gets a number added; the slug's city is the district."""
+    if body.phone or body.phones or body.email or body.emails:
+        raise HTTPException(403, "Your role cannot set a reporter's numbers or addresses. Ask an admin.")
+    name = " ".join(unicodedata.normalize("NFKC", body.name).split())
+    if not _same_name(name) or any(unicodedata.category(ch) == "Cc" for ch in name):
+        raise HTTPException(422, "Enter a reporter name.")
+    district = _district_code(db, body.district_code)
+    if district is None:
+        raise HTTPException(422, "Choose the reporter's district: their stories are saved in its folder.")
+    if _same_name(name) in {_same_name(n) for n in db.scalars(select(Reporter.name).where(Reporter.active))}:
+        raise HTTPException(409, f"{name} is already in the reporter list. Pick the name there.")
+    taken = {c.upper() for c in db.scalars(select(Reporter.slug_code)) if c}
+    base = code = body.slug_code.upper()
+    n = 2
+    while code in taken:
+        code = f"{base[:16 - len(str(n))]}{n}"
+        n += 1
+    return ReporterIn(name=name, slug_code=code, district_code=district)
+
+
 @router.post("/reporters")
-def add_reporter(body: ReporterIn, caller: Caller = Depends(require("reporters.manage")), db: Session = Depends(get_db)):
+def add_reporter(body: ReporterIn, caller: Caller = Depends(require("desk.view", ANY_DESK_PAGE)), db: Session = Depends(get_db)):
     """The lead adds a new stringer from the reporter picker. Future messages from these phones/emails match
-    automatically."""
+    automatically. The desk may add one too, from New story (owner, 22 Dec 2026), but only a name and its district:
+    numbers and addresses decide whose messages are whose, so they stay with reporters.manage."""
+    if not caller.can("reporters.manage"):
+        if not caller.can("desk.review"):
+            raise HTTPException(403, "Your role cannot do this.")
+        body = _desk_reporter(db, body)
     reporter = Reporter(org_id=get_settings().org_id, name=body.name.strip(), slug_code=body.slug_code.upper())
     db.add(reporter)
     _apply_reporter(db, reporter, body.model_dump(exclude_unset=True))

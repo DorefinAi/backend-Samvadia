@@ -142,6 +142,13 @@ def clean_lines(text: str | None, received: date | None = None) -> list[str]:
     return out
 
 
+def without_paperwork(text: str | None) -> str:
+    """The text without the lines that only say who sent it ("रिपोर्टर जयपुर से"), short lines kept: what a slug may
+    fall back on when the story has no sentence to pick words from."""
+    return "\n".join(line for line in (text or "").splitlines()
+                     if not (_PAPER_LINE.match(line) or _PHONE_LABEL.match(line) or _BYLINE.match(line)))
+
+
 def _no_dateline(m: re.Match) -> str:
     """Drop a one-word dateline, or a two-word one with a district in it; keep anything else as written."""
     if m.group(2) is None or m.group(1) in _PLACES or m.group(2) in _PLACES:
@@ -161,6 +168,9 @@ OPENING_SENTENCES = 8  # how many sentences of the story the words are picked fr
 def opening(lines: list[str], n: int | None = None) -> list[str]:
     """The first n (OPENING_SENTENCES) sentences of three words or more."""
     return [s.strip() for line in lines for s in _SENTENCE.split(line) if len(s.split()) >= 3][:n or OPENING_SENTENCES]
+
+
+NAME_LEN, NAME_NEAR = 6, 0.88  # near_names
 
 
 def words_of(text: str):
@@ -189,6 +199,19 @@ def name_words(*names: str | None) -> frozenset[str]:
         for raw, word in words_of(name or ""):
             out.add(word)
             out.add(stem(word))
+    return frozenset(out)
+
+
+def near_names(text: str, *names: str | None) -> frozenset[str]:
+    """Words of the text that are the reporter's name spelled another way (ROHTASH for ROHITASH, from रोहताश): a
+    byline, never the subject. Only long words, only nearly the same ones."""
+    own = [w for name in names for _, w in words_of(name or "") if len(w) >= NAME_LEN]
+    if not own:
+        return frozenset()
+    out = set()
+    for word in {w for _, w in words_of(text) if len(w) >= NAME_LEN}:
+        if any(word[0] == n[0] and SequenceMatcher(None, word, n).ratio() >= NAME_NEAR for n in own):
+            out |= {word, stem(word)}
     return frozenset(out)
 
 
@@ -436,8 +459,11 @@ class SubjectPick:
 
 def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int = 3,
          max_chars: int = SUBJECT_MAX_CHARS, received: date | None = None,
-         words: Lexicon | None = None, reporter: str | None = None) -> SubjectPick:
-    """Subject words for the story text. skip: district_words() | name_words(reporter). Never raises on any text."""
+         words: Lexicon | None = None, reporter: str | None = None,
+         people: frozenset[str] = frozenset()) -> SubjectPick:
+    """Subject words for the story text. skip: district_words() | name_words(reporter). people: every reporter's name
+    words; a learned swap to one of them (DCP -> RAVIKANT, whose beat it was) or to a skipped word counts only when the
+    story has the word itself. Never raises on any text."""
     lex = words if words is not None else lexicon()
     mine = lex.reporters.get(reporter) if reporter else None
     lines = clean_lines(text, received)
@@ -446,6 +472,7 @@ def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int
         return SubjectPick([], [], [])
     counts = Counter(stem(w) for line in lines for _, w in words_of(line))
     story = text or ""  # as it came: clean_lines leaves short lines out
+    said = {w for _, word in words_of(story) for w in (word, stem(word))}
     found: dict[str, tuple] = {}
     for si, sentence in enumerate(sentences):
         toks = list(words_of(sentence))
@@ -455,7 +482,7 @@ def pick(text: str | None, *, skip: frozenset[str] = frozenset(), max_words: int
                     or word in skip or s in skip or (lex.never(s) and not lex.ranker)):
                 continue
             base, alias = lex.best(s)
-            if alias and unsaid(alias, story):  # a habit, not a translation: गोताखोर is not SHAV when nobody died
+            if alias and (unsaid(alias, story) or (alias in people or alias in skip) and alias not in said):  # a habit, not a translation: गोताखोर is not SHAV when nobody died
                 base, alias = lex.score(s), None
             if unsaid(alias or lex.spelling.get(s) or word, story):  # "no deaths": not a word for the slug
                 continue

@@ -12,6 +12,7 @@ the reporter's own upload (app/services/footage.py).
 """
 import logging
 import random
+import re
 import threading
 import uuid
 from dataclasses import dataclass
@@ -246,7 +247,8 @@ def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, 
 
 
 def assign_district(db: Session, item: Item, districts: list[district_service.District] | None = None) -> None:
-    """The slug's city token first, then the reporter's district, then the reporter's (or the item's) city. A district
+    """The slug's city token first, then the reporter's district, then the reporter's (or the item's) city, then the one
+    their own earlier slugs nearly always name (district_suggest.usual_district). A district
     the desk decided (set, confirmed, or a deliberate "No district") is never overwritten; a "tags are right" tick on
     a story with no district is no decision, so the rules may still set one (the tag is then the rules' again)."""
     if district_suggest.decided(item):
@@ -256,15 +258,29 @@ def assign_district(db: Session, item: Item, districts: list[district_service.Di
     found = district_service.match_token((item.parsed or {}).get("city_token"), districts)
     code = found.code if found else None
     reporter = item.reporter
+    if code and reporter and _own_district_too(item, code, reporter.district_code, districts):
+        code = reporter.district_code
     for candidate in (reporter.district_code if reporter else None, reporter.city_code if reporter else None,
                       item.city_code):
         if code is None and candidate in codes:
             code = candidate
+    if code is None and item.district_code is None:
+        code = district_suggest.usual_district(db, item, districts)
     if code and code != item.district_code:
         item.district_code = code
         item.district = db.get(Location, code)
         if (item.tag_sources or {}).get("district") == "human":  # only confirmed while empty: not the desk's pick
             item.tag_sources = {k: v for k, v in item.tag_sources.items() if k not in ("district", "district_none")}
+
+
+def _own_district_too(item: Item, code: str, home: str | None, districts: list[district_service.District]) -> bool:
+    """"bhawani mandi _ Delhi Mumbai 8 len ... _jhl 4": Delhi is a road's name, not the first word, and the slug names the
+    reporter's own district as well: that one is the story's."""
+    if not home or home == code:
+        return False
+    words = [w for w in re.split(r"[^A-Za-z\u0900-\u097f]+", item.reporter_slug or "") if w]
+    places = [d.code if (d := district_service.match_token(w, districts)) else None for w in words]
+    return bool(places) and places[0] is None and home in places
 
 
 def reporter_linked(db: Session, item: Item) -> None:
@@ -344,10 +360,10 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter, release=None, m
         text = f"{item.headline}\n{text}"
     item_id = item.id
     try:  # a picker bug must not stop the upload: the old rule still builds a slug
-        skip = _district_words(db) | slug_subject.name_words(reporter.name)
+        skip = _district_words(db) | slug_subject.name_words(reporter.name) | slug_subject.near_names(text, reporter.name)
         lex = slug_subject.lexicon()
         who = slug_subject.reporter_key(lex, item.sender_contact, *reporter.email_list)  # the reporter's own habits
-        rules = slug_subject.pick(text, skip=skip, max_words=get_settings().slug_subject_max_words,
+        rules = slug_subject.pick(text, skip=skip, people=_people(db), max_words=get_settings().slug_subject_max_words,
                                   received=item.received_at.astimezone(IST).date(), words=lex, reporter=who)
         words = rules.words
         if model and get_settings().slug_model_enabled:  # the trained model mixed with the rules (slug_model.py); the rules' when it gives none
@@ -422,7 +438,7 @@ def slug_choices(db: Session, item: Item, release=None) -> list[dict]:
         lex = slug_subject.lexicon()
         who = slug_subject.reporter_key(lex, sender, *emails)
         max_words = get_settings().slug_subject_max_words
-        rules = slug_subject.pick(text, skip=skip, max_words=max_words, words=lex, reporter=who,
+        rules = slug_subject.pick(text, skip=skip, people=_people(db), max_words=max_words, words=lex, reporter=who,
                                   received=received_at.astimezone(IST).date())
         usual = _reporter_usual(db, emails, rname, item_id, received_at)
         if release:
@@ -505,11 +521,11 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
     stamp = (ask.item_id, hash(ask.text), ask.story_type, ask.city, ask.reporter_id, ask.slug_code, slug_model.context_stamp())
     model_on, holding = get_settings().slug_model_enabled, False
     try:
-        skip = _district_words(db) | slug_subject.name_words(ask.name)
+        skip = _district_words(db) | slug_subject.name_words(ask.name) | slug_subject.near_names(ask.text, ask.name)
         lex = slug_subject.lexicon()
         who = slug_subject.reporter_key(lex, ask.sender, *ask.emails)
         max_words = get_settings().slug_subject_max_words
-        rules = slug_subject.pick(ask.text, skip=skip, max_words=max_words, words=lex, reporter=who,
+        rules = slug_subject.pick(ask.text, skip=skip, people=_people(db), max_words=max_words, words=lex, reporter=who,
                                   received=ask.received_at.astimezone(IST).date())
         usual = _reporter_usual(db, list(ask.emails), ask.name, ask.item_id, ask.received_at)
         if release:
@@ -537,8 +553,8 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
 
         def make(label: str, picked: list[str]) -> dict | None:
             subject = " ".join(picked)
-            if not subject_words(subject):
-                return None
+            if not any(any(c.isalpha() for c in w) for w in subject_words(subject)):
+                return None  # nothing, or only numbers (a phone number, a bill): not a slug
             try:
                 slug = ask.slug(subject)
             except SlugError:  # this one does not fit: try the next
@@ -552,7 +568,9 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
                         ("Model", [w for w in words if w not in skip][:max_words])]
         ordered.append(("Rules", rules.words))
         ordered += [("Rules", cands[i:i + max_words]) for i in range(1, 5) if len(cands[i:i + max_words]) >= 2]
-        ordered.append(("Rules", subject_words(ask.text, max_words)))  # the picker found nothing: the first words
+        # the picker found nothing: the first words, without the paperwork, the reporter's name and the district
+        first = [w for w in subject_words(slug_subject.without_paperwork(ask.text), 12) if w not in skip]
+        ordered.append(("Rules", first[:max_words]))
         for label, ws in ordered:
             if (found := make(label, ws)):
                 return found
@@ -569,6 +587,17 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
         if holding:
             _MAGIC_SLOTS.release()
     return None
+
+
+def _people(db: Session) -> frozenset[str]:
+    """Every reporter's name words, less the two that are topics: some entries of the list are not people."""
+    try:  # in a savepoint, like the districts below: a failed read leaves the story's own transaction alone
+        with db.begin_nested():
+            names = [n for row in db.execute(select(Reporter.name, Reporter.slug_code)) for n in row]
+    except SQLAlchemyError:
+        log.warning("reporters unreadable for the slug subject", exc_info=True)
+        return frozenset()
+    return slug_subject.name_words(*names) - {"AAG", "BJP"}
 
 
 def _district_words(db: Session) -> frozenset[str]:

@@ -175,6 +175,7 @@ def _intake_case(monkeypatch, enabled: bool, llm_words):
 
     monkeypatch.setattr(get_settings(), "slug_llm_enabled", enabled)
     monkeypatch.setattr(intake, "_district_words", lambda db: SKIP)
+    monkeypatch.setattr(intake, "_people", lambda db: frozenset())
     asked = []
 
     def fake_llm(text, reporter_name, district_words, max_words, *, received=None, hint=None, call=None):

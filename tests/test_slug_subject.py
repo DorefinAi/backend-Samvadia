@@ -266,3 +266,24 @@ def test_reporter_key_is_the_first_known_address_in_any_case():
 def test_a_reporter_needs_enough_stories_before_their_habits_count():
     lex, _ = ss.learn(_stories(3), None, ["few@x.in"] * 3)
     assert lex.reporters == {}
+
+
+def test_the_reporters_name_spelled_another_way_is_no_subject_word():
+    near = ss.near_names("रोहताश सैनी जल संसाधन विभाग का घेराव", "Rohitash Saini")
+    assert "ROHTASH" in near and "JAL" not in near and "GHERAV" not in near
+    assert ss.near_names("बारिश से सड़कें भरीं", "Ram") == frozenset()  # a short name is matched exactly, not nearly
+
+
+def test_the_line_that_says_who_sent_it_is_paperwork():
+    assert ss.without_paperwork("रिपोर्टर जयपुर से\nआग लगी") == "आग लगी"
+
+
+def test_a_learned_swap_to_a_reporters_name_needs_the_name_in_the_story():
+    """DCP was slugged RAVIKANT only because that reporter covers the police: it is no translation."""
+    from app.services import slug_subject as S
+    lex = S.Lexicon(assoc={S.stem("DCP"): ("RAVIKANT", 9)}, slugged={S.stem("DCP"): 1}, seen={S.stem("DCP"): 9})
+    people = S.name_words("Ravikant Sharma")
+    story = "साइबर ठगी गैंग का भंडाफोड़, DCP ने जानकारी दी"
+    assert "RAVIKANT" in [c.word for c in S.pick(story, words=lex).candidates]
+    assert "RAVIKANT" not in [c.word for c in S.pick(story, words=lex, people=people).candidates]
+    assert "RAVIKANT" in [c.word for c in S.pick(story + " रविकांत", words=lex, people=people).candidates]
