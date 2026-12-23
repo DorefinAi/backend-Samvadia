@@ -39,6 +39,9 @@ def schedule(no_schedule: bool) -> list[tuple[float, Callable[[], None]]]:
         (3600, _queue("purge_previews"))]  # thumbnails/previews (media and footage) past their keep time
     if s.footage_check_seconds > 0 and s.ftp_host:
         periodic.append((s.footage_check_seconds, _queue("footage_scan")))
+    if s.camera_drive_dir and s.camera_auto and s.camera_scan_seconds > 0:
+        from app.services import camera_links
+        periodic.append((max(30, s.camera_scan_seconds), camera_links.queue_scan))
     if s.mail_enabled:
         periodic.append((s.mail_poll_seconds, _queue("fetch_mail")))
         if s.mail_reconcile_seconds > 0:  # nothing missed: the mailbox against what is stored

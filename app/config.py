@@ -225,6 +225,16 @@ class Settings(BaseSettings):
     # ffmpeg threads for decoding and encoding (-threads before and after -i). 1 keeps a 1080p transcode near
     # 200 MB of RAM, which the 512 MB Render starter worker can afford; raise it on a bigger box for speed.
     preview_threads: int = 1
+    # Camera ingest (app/services/camera.py): the share the ingest team saves camera cards and Live U recordings on, read
+    # only. CAMERA_DRIVE_DIR: how this PC reaches it (empty = off). CAMERA_DRIVE_SHOWN: the address editors open, written in
+    # the story text for Octopus. CAMERA_AUTO: attach a video by itself when the message or the slug names it exactly.
+    camera_drive_dir: str = ""
+    camera_drive_shown: str = ""
+    camera_auto: bool = True
+    camera_scan_seconds: int = Field(default=120, ge=0)  # 0 = only when the desk looks
+    camera_list_cache_seconds: int = 60
+    camera_still_dir: str = ".local/camera-stills"
+    camera_still_mb: int = 1024  # oldest go first beyond this
     # FTP footage previews (app/services/footage_previews.py), on the worker's "previews" queue: the reporter's own
     # files are read from the newsroom FTP (RETR only) into a temp file, one at a time.
     footage_preview_max_files: int = 40  # image/video files per item; the rest get no thumbnail

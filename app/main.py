@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app import opslog
+from app.api import camera as camera_api
 from app.api import admin, auth, desk, events, feed, media, owner, reporter, webhooks
 from app.config import get_settings
 from app.db import SessionLocal
@@ -37,6 +38,7 @@ app.add_middleware(
 
 for module in (auth, reporter, desk, media, admin, webhooks, events, feed):
     app.include_router(module.router)
+app.include_router(camera_api.router)  # camera ingest: /desk/items/{id}/camera, /desk/camera
 app.include_router(media.footage_router)  # GET /items/{id}/footage/{key}/thumb|preview
 
 # Owner console API: mounted only when OWNER_API_KEY is set at start-up. The gate runs in front of FastAPI either way,

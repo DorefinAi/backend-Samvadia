@@ -19,6 +19,7 @@ Mapping confirmed in the 14–16 Oct tests (Final Build Plan §2.2), the product
 Channel <ttl> is 1 minute, as in the test feed.
 """
 import re
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from email.utils import format_datetime
 
@@ -59,18 +60,20 @@ def title_for(slug: str, kind: str, priority: str) -> str:
     return f"FLASH {slug}" if priority == "breaking" else slug
 
 
-def footer(*, city_hi: str, reporter: str, ftp_path: str | None, priority: str) -> str:
+def footer(*, city_hi: str, reporter: str, ftp_path: str | None, priority: str,
+           camera: Iterable[str] = ()) -> str:
     """The (( )) block under the story: reporter and bureau, the footage folder, priority, source. Never read on air."""
     # No city (an unknown sender with a hand-typed slug): no bureau
     lines = [f"संवाददाता: {reporter}, {city_hi} ब्यूरो" if city_hi else f"संवाददाता: {reporter}".rstrip(": ")]
     if ftp_path:
         lines.append(f"FTP: {ftp_path.rstrip('/')}/")
+    lines += [f"Camera ingest: {path}" for path in camera]  # the video stays on the ingest drive (23 Dec 2026)
     lines += [f"प्राथमिकता: {PRIORITY_HI.get(priority, PRIORITY_HI['normal'])}", SOURCE_LINE]
     return "((" + "\n".join(lines) + "))"
 
 
 def description_for(*, kind: str, city_hi: str, body: str, reporter: str, replaces_slug: str | None = None,
-                    ftp_path: str | None = None, priority: str = "normal") -> str:
+                    ftp_path: str | None = None, priority: str = "normal", camera: Iterable[str] = ()) -> str:
     """"City:", the story text, then the (( )) footer (reporter, FTP folder, priority, source). An UPDATE or KILL
     starts with a (( )) note naming the slug it replaces; Octopus leaves (( )) text out of the read time, so the anchor
     never reads any of it on air."""
@@ -81,7 +84,7 @@ def description_for(*, kind: str, city_hi: str, body: str, reporter: str, replac
         parts.append(f"((यह खबर रद्द है, प्रसारित न करें: {replaces_slug}))")
         return "\n\n".join(parts)
     parts += [f"{city_hi}:" if city_hi else "", body.strip(),
-              footer(city_hi=city_hi, reporter=reporter, ftp_path=ftp_path, priority=priority)]
+              footer(city_hi=city_hi, reporter=reporter, ftp_path=ftp_path, priority=priority, camera=camera)]
     return "\n\n".join(p for p in parts if p)
 
 

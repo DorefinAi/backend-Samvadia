@@ -34,6 +34,7 @@ from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, load_caller, require
 from app.serialize import district_out, item_out, merged_from_of, reporter_out, story_out
 from app.services import district_suggest
 from app.services import districts as district_service
+from app.services import camera, camera_links
 from app.services import desk_uploads, duplicates, edits
 from app.services import footage, footage_previews, footage_search, ftp, reads
 from app.services import merge as merge_service
@@ -193,8 +194,10 @@ def list_items(
     rows = footage_previews.rows_for(db, items) if full else None  # one query for the page's footage previews
     unread = reads.unread_counts(db, caller.user.id, [i.id for i in items])  # one query, the caller's own
     dupes = duplicates.matches_for(db, [i.id for i in items])  # one query: possible duplicates, best first
+    cameras = camera_links.of(db, [i.id for i in items]) if full and camera.enabled() else {}  # one query
     merged = merged_from_of(db, [i.id for i in items]) if inbox else {}  # one query: the stories merged into each
-    return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows, merged_from=merged, inbox=inbox),
+    return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows, merged_from=merged, inbox=inbox,
+                                  cameras=cameras),
                        "unread_count": unread.get(i.id, 0),
                        "duplicates": dupes.get(i.id, [])}
                       for i in items],

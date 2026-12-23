@@ -14,6 +14,7 @@ from app.config import get_settings
 from app.events import emit
 from app.jobs import now
 from app.models import FeedLog, Item, Location, Story, User
+from app.services import camera_links
 from app.services.rss import description_for, guid_for, read_seconds, title_for
 
 log = logging.getLogger("stories")
@@ -59,7 +60,8 @@ def story_text(db: Session, item: Item, kind: str, replaces_slug: str | None) ->
     # Only a reporter from the list is named; a sender's WhatsApp profile name never reaches the feed (5 Dec 2026)
     reporter_name = (reporter.name_hi or reporter.name) if reporter else UNKNOWN_REPORTER
     return description_for(kind=kind, city_hi=city_hi, body=item.body, reporter=reporter_name,
-                           replaces_slug=replaces_slug, ftp_path=ftp_path_for(item), priority=item.priority or "normal")
+                           replaces_slug=replaces_slug, ftp_path=ftp_path_for(item), priority=item.priority or "normal",
+                           camera=camera_links.paths_for(db, item))
 
 
 def create_story(db: Session, item: Item, user: User, kind: str) -> Story:

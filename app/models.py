@@ -748,6 +748,29 @@ class FootagePreview(Base):
     created_at: Mapped[datetime] = _created()
 
 
+class CameraLink(Base):
+    """A video on the camera ingest drive that belongs to a story (0028, app/services/camera_links.py). The file stays on
+    that drive. removed_at: the desk took it off, so the automatic match leaves it off."""
+    __tablename__ = "camera_links"
+    __table_args__ = (
+        CheckConstraint("how IN ('name', 'slug', 'desk')", name="camera_links_how_check"),
+        UniqueConstraint("item_id", "path", name="camera_links_once"),
+        Index("camera_links_path_idx", "path", postgresql_where=text("removed_at IS NULL")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    item_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
+    path: Mapped[str] = mapped_column(Text, nullable=False)  # from the drive's top: 2026/DECEMBER/22 DEC/NAME.MXF
+    is_dir: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
+    size_bytes: Mapped[int | None] = mapped_column(BigInteger)
+    modified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    how: Mapped[str] = mapped_column(Text, nullable=False)  # name / slug: attached by itself; desk: picked
+    added_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    created_at: Mapped[datetime] = _created()
+    removed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class ItemRead(Base):
     """Per-person read state of a desk story, like WhatsApp's: when this user last opened it, or that they marked it
     unread. No row: never opened (app/services/reads.py has the unread rule and the baseline cutoff)."""

@@ -2,7 +2,7 @@
 from sqlalchemy.orm import object_session
 
 from app.models import Decision, Item, Location, Media, Message, Reporter, Story, User
-from app.services import footage_previews, originals
+from app.services import camera, camera_links, footage_previews, originals
 from app.services.footage import footage_out
 from app.services.previews import preview_live
 from app.services.quoting import strip_quoted
@@ -119,13 +119,22 @@ def report_status(item: Item) -> str:
     return "submitted" if shown.intake_state == "collecting" else REPORT_STATUS[shown.review_state]
 
 
+def camera_out(links: list) -> list[dict]:
+    """The story's videos on the camera ingest drive."""
+    return [{"path": x.path, "name": x.path.rsplit("/", 1)[-1], "shown_path": camera.shown_path(x.path), "dir": x.is_dir,
+             "size": x.size_bytes, "modified": x.modified_at.isoformat() if x.modified_at else None, "how": x.how}
+            for x in links]
+
+
 def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows: dict | None = None,
-             merged_from: dict | None = None, inbox: bool | None = None) -> dict:
+             merged_from: dict | None = None, inbox: bool | None = None,
+             cameras: dict | None = None) -> dict:
     """desk=True adds who decided last and when; with full, also every decision (desk_events) for the chat and the
     FTP footage's thumbnails/previews. footage_rows: footage_previews.rows_for() of a whole page, fetched once by a
     list caller; a single item fetches its own. merged_from: merged_from_of() of a whole page, likewise.
     inbox: the caller may open the inbox (page.inbox), so sees which stories were merged (merged_into, merged_from,
     merged_count), as it sees text and files; default: full (callers pass full=caller.can("page.inbox")).
+    cameras: camera_links.of() of a whole page, likewise.
     list_at: where the desk list places the story (received_at, or its newest merged piece); page with it."""
     out = {
         "id": str(item.id), "source": item.source, "headline": item.headline, "slug": item.slug,
@@ -163,5 +172,9 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
             out["merged_from"] = absorbed.get(item.id, [])
             out["merged_count"] = len(out["merged_from"])
         if full:
+            if desk and camera.enabled():
+                links = cameras if cameras is not None else camera_links.of(object_session(item), [item.id])
+                out["camera"] = camera_out(links.get(item.id, []))
+                out["camera_note"] = bool(camera.notes(f"{item.headline or ''}\n{item.body or ''}"))  # it says "ingest"
             out["desk_events"] = [decision_out(d) for d in item.decisions]
     return out

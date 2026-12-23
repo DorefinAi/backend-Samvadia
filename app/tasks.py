@@ -1253,6 +1253,18 @@ def portal_pull(db: Session, payload: dict) -> None:
         raise GiveUp(f"portal cloud refused: {e}") from e
 
 
+def camera_scan(db: Session, payload: dict) -> None:
+    """Attach the camera ingest videos new stories name exactly (app/services/camera_links.py)."""
+    from app.services import camera, camera_links
+    try:
+        added = camera_links.scan(db)
+    except camera.Unreachable as e:
+        log.warning("camera ingest not checked: %s", e)  # the next scan tries again
+        return
+    if added:
+        log.info("attached %s camera video(s)", added)
+
+
 def portal_status(db: Session, payload: dict) -> None:
     """A portal story's status, slug and FTP folder back to the reporter."""
     from app.services import portal_cloud
@@ -1279,6 +1291,7 @@ HANDLERS = {
     "purge_storage": (purge_storage, None),
     "purge_previews": (purge_previews, None),
     "footage_scan": (footage_scan, None),
+    "camera_scan": (camera_scan, None),
     "footage_previews": (make_footage_previews, footage_previews_failed),
     "desk_media_previews": (desk_media_previews, None),
     "cleanup": (cleanup, None),
