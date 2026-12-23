@@ -116,7 +116,7 @@ python -m venv .venv
 cp .env.example .env                            # then fill in DATABASE_URL, Supabase, FTP
 .venv/Scripts/alembic upgrade head
 .venv/Scripts/python -m app.cli create-user --username vansh --name "Vansh" --role super_admin
-.venv/Scripts/uvicorn app.main:app --reload     # API on http://localhost:8000, docs at /docs
+.venv/Scripts/uvicorn app.main:app --reload     # API on http://localhost:8000, docs at /docs with API_DOCS_ENABLED=true
 .venv/Scripts/python -m app.worker              # in a second terminal
 ```
 

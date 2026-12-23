@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     org_id: UUID = UUID("00000000-0000-0000-0000-000000000001")
 
     cors_origins: str = "http://localhost:3000"
+    api_docs_enabled: bool = False  # /docs, /redoc and /openapi.json; keep off on a public address
     cookie_secure: bool = True
     session_days: int = 7
 

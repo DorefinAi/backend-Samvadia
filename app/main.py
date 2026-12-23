@@ -44,7 +44,9 @@ class NeverCached:
         await self.app(scope, receive, marked)
 
 
-app = FastAPI(title="Vartmaan AI backend", version="0.1.0", lifespan=lifespan)
+# The API manual (/docs) and the list of calls are not for the public address; API_DOCS_ENABLED=true shows them while developing
+_docs = {} if get_settings().api_docs_enabled else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+app = FastAPI(title="Vartmaan AI backend", version="0.1.0", lifespan=lifespan, **_docs)
 
 app.add_middleware(
     CORSMiddleware,

@@ -191,7 +191,7 @@ def main() -> None:
     from app.jobs import ALL_QUEUES, reset_stale, work_forever
 
     threading.Thread(target=work_forever, args=([(60, reset_stale)], ALL_QUEUES), daemon=True, name="worker").start()
-    print(f"\nLocal backend: http://localhost:{API_PORT}  (API docs at /docs)")
+    print(f"\nLocal backend: http://localhost:{API_PORT}  (API docs at /docs with API_DOCS_ENABLED=true)")
     print(f"FTP uploads:   {LOCAL / 'ftp'}")
     print("Sample logins are listed at the top of backend/app/devstack.py. Ctrl+C stops everything.\n")
     uvicorn.run("app.main:app", host="127.0.0.1", port=API_PORT, log_level="info")
