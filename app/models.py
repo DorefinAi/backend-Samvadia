@@ -653,7 +653,7 @@ class FeedLog(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
     client_ip: Mapped[str | None] = mapped_column(Text)
-    status: Mapped[int] = mapped_column(Integer, nullable=False)  # 200, 304, or 404 when refused
+    status: Mapped[int] = mapped_column(Integer, nullable=False)  # 200, 304, 204 for a HEAD, or 404 when refused
     item_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
     user_agent: Mapped[str | None] = mapped_column(Text)
 

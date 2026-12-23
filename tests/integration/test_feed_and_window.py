@@ -40,6 +40,7 @@ def test_feed_uses_the_vartamaan_link_and_since_hides_older_stories(make_user, m
     from app.config import get_settings
     from app.main import app
 
+    monkeypatch.setattr(get_settings(), "feed_daily", False)
     make_user("desk1", "assignment_desk")
     _ready_story("021226_JPR_OLD_AV_RAM", 30, make_user)
     _ready_story("021226_JPR_NEW_AV_RAM", 1, make_user)
@@ -57,6 +58,59 @@ def test_feed_uses_the_vartamaan_link_and_since_hides_older_stories(make_user, m
         "021226_JPR_NEW_AV_RAM"]
     monkeypatch.setattr(get_settings(), "feed_since", "2099-01-01T00:00:00")  # no offset: IST
     assert list(_feed(client).iterfind("channel/item")) == []
+
+
+def test_a_head_check_is_not_a_reading_of_the_stories(make_user):
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models import FeedLog
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    make_user("desk1", "assignment_desk")
+    _ready_story("021226_JPR_NEW_AV_RAM", 1, make_user)
+    client = TestClient(app)
+    assert client.head("/feed/feed-secret/feed.xml").status_code == 200
+    _feed(client)
+    with session_scope() as db:
+        assert db.scalars(select(FeedLog.status).order_by(FeedLog.id.desc()).limit(2)).all() == [200, 204]
+
+
+def test_day_start_is_midnight_ist_with_two_hours_for_late_stories():
+    from app.api.feed import day_start
+
+    def ist(day, hour, minute=0):
+        return datetime(2026, 12, day, hour, minute, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+
+    assert day_start(ist(23, 13), ist(23, 12, 58)) == ist(23, 0)
+    assert day_start(ist(23, 13), None) == ist(23, 0)
+    assert day_start(ist(23, 0, 30), ist(23, 0, 28)) == ist(22, 22, 30)  # 23:58 is still listed
+    assert day_start(ist(23, 2), ist(23, 1, 58)) == ist(23, 0)
+    assert day_start(ist(23, 9), ist(22, 21)) == ist(22, 21)  # not read since 21:00: later stories wait for Octopus
+
+
+def test_a_new_day_clears_the_feed_but_not_what_octopus_has_not_read(make_user):
+    from fastapi.testclient import TestClient
+
+    from app.db import session_scope
+    from app.main import app
+    from app.models import FeedLog
+
+    make_user("desk1", "assignment_desk")
+    _ready_story("021226_JPR_OLD_AV_RAM", 30, make_user)
+    _ready_story("021226_JPR_NEW_AV_RAM", 1, make_user)
+    with session_scope() as db:  # Octopus last read the feed before both
+        db.add(FeedLog(client_ip="x", status=200, item_count=0, at=NOW - timedelta(hours=31)))
+        db.add(FeedLog(client_ip="x", status=404, item_count=0, at=NOW - timedelta(minutes=5)))  # refused: not a read
+    client = TestClient(app)
+
+    def slugs():
+        return [i.findtext("link").rsplit("/", 1)[1] for i in _feed(client).iterfind("channel/item")]
+
+    assert slugs() == ["021226_JPR_NEW_AV_RAM", "021226_JPR_OLD_AV_RAM"]
+    assert slugs() == ["021226_JPR_NEW_AV_RAM"]  # read once: yesterday's is gone, today's stays
+    assert slugs() == ["021226_JPR_NEW_AV_RAM"]
 
 
 def _wa(text, at, wa_id="919800000001", n=[0]):

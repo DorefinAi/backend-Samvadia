@@ -4,7 +4,7 @@ from datetime import datetime
 from functools import lru_cache
 from uuid import UUID
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -155,6 +155,10 @@ class Settings(BaseSettings):
     # Only stories that entered the feed at or after this time (ISO 8601 with offset) are listed. Set it when the
     # feed moves to a new address, so Octopus never imports the older stories a second time. Empty = all.
     feed_since: str = ""
+    # A new day (IST) starts with a cleared feed: only today's stories are listed, each for at least FEED_MIN_HOURS.
+    # Nothing is deleted. false = every ready story stays listed, up to FEED_LIMIT.
+    feed_daily: bool = True
+    feed_min_hours: int = Field(default=2, ge=0)
     feed_title: str = "Vartamaan AI News Wire"
     # Which X-Forwarded-For entry is the real client: 0 = the last one (added by Render's proxy).
     trusted_proxy_hops: int = 0

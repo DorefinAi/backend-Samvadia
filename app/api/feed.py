@@ -3,14 +3,17 @@
 Two locks: the secret path, and an IP allow-list (OCTOPUS_ALLOWED_IPS). A refused request gets 404,
 not 403, so the path does not advertise itself. ETag / Last-Modified let most polls end in 304.
 Every request, served or refused, is written to feed_log.
+
+A new day starts with a cleared feed on the same address (FEED_DAILY; owner, 23 Dec 2026): Octopus forgets the GUID of a
+story deleted there and takes it again at the next read, so old stories must not stay listed. See day_start().
 """
 import hashlib
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
 
 from fastapi import APIRouter, Request, Response
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.config import get_settings
 from app.db import session_scope
@@ -43,6 +46,9 @@ def feed(feed_secret: str, request: Request):
         since = feed_since()
         if since is not None:  # a new feed address: only what went live after the move
             query = query.where(Story.published_at >= since)
+        if s.feed_daily:
+            last_read = db.scalar(select(func.max(FeedLog.at)).where(FeedLog.status.in_((200, 304))))
+            query = query.where(Story.published_at >= day_start(datetime.now(timezone.utc), last_read))
         rows = db.scalars(query.order_by(Story.published_at.desc()).limit(s.feed_limit)).all()
         stories = [{"title": r.title, "description": r.description, "district": r.district, "guid": r.guid,
                     "slug": r.slug, "published_at": r.published_at} for r in rows]
@@ -54,10 +60,19 @@ def feed(feed_secret: str, request: Request):
         headers["Last-Modified"] = format_datetime(stories[0]["published_at"].astimezone(timezone.utc), usegmt=True)
 
     if _not_modified(request, etag, stories):
-        _log(ip, 304, len(stories), agent)
+        _log(ip, 204 if request.method == "HEAD" else 304, len(stories), agent)
         return Response(status_code=304, headers=headers)
-    _log(ip, 200, len(stories), agent)
+    # A HEAD carries no stories: logged as 204, so it never counts as Octopus having read them
+    _log(ip, 204 if request.method == "HEAD" else 200, len(stories), agent)
     return Response(content=body, media_type="application/rss+xml; charset=utf-8", headers=headers)
+
+
+def day_start(now: datetime, last_read: datetime | None) -> datetime:
+    """The daily feed lists what was published at or after this: midnight IST, but every story stays at least
+    FEED_MIN_HOURS, and one published after the feed was last read stays until it is (Octopus or the line was down)."""
+    midnight = now.astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+    start = min(midnight, now - timedelta(hours=get_settings().feed_min_hours))
+    return min(start, last_read) if last_read is not None else start
 
 
 def feed_since() -> datetime | None:
