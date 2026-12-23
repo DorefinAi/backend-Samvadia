@@ -336,6 +336,40 @@ def _heartbeat_loop(system: str, process: str, info: dict | None, started_at: da
             return
 
 
+def beat_loops(system: str, loops: dict[str, tuple[threading.Thread, float | None]], started_at: datetime) -> None:
+    """One heartbeat per worker loop that is really working: its thread is alive and, when it has a limit, it came
+    round within that many seconds. A dead or hung loop gets no beat, so its row goes stale and Sentry raises it."""
+    from app.jobs import loop_quiet_for
+
+    for process, (thread, limit) in loops.items():
+        quiet = loop_quiet_for(thread.ident)
+        if not thread.is_alive() or (limit is not None and quiet is not None and quiet > limit):
+            continue
+        try:
+            _beat(system, process, {"loop": thread.name}, started_at)
+        except Exception as e:
+            _error(f"heartbeat of {process} failed", e)
+
+
+def watch_loops(system: str, loops: dict[str, tuple[threading.Thread, float | None]]) -> None:
+    """Heartbeats for worker loops that run as threads inside another process (the one-PC stack runs them in the API
+    process, where the API's own heartbeat says nothing about them)."""
+    from app.config import get_settings
+
+    if not get_settings().ops_log_enabled:
+        return
+    started_at = datetime.now(timezone.utc)
+
+    def run() -> None:
+        _local.internal = True
+        while True:
+            beat_loops(system, loops, started_at)
+            if _stop.wait(HEARTBEAT_SECONDS):
+                return
+
+    threading.Thread(target=run, name="opslog-loops", daemon=True).start()
+
+
 def _at_exit(handler: OpsLogHandler) -> None:
     """Best effort: write what is still queued (waits at most EXIT_WAIT for a running batch)."""
     _local.internal = True

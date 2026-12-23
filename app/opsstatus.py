@@ -15,6 +15,7 @@ not_a_story items (bounces, newsletters; the desk hides them) are left out of th
 trace still find them.
 """
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
@@ -259,6 +260,25 @@ def _steps(item: Item, f: _Facts) -> list[Step]:
             octopus = Step("octopus", "Waiting for Octopus to collect it", API, "waiting", story.published_at,
                            since=story.published_at)
     return [intake, desk, ftp, feed, octopus]
+
+
+def fair_stuck(rows: list[dict]) -> list[dict]:
+    """At most STUCK_MAX of the stuck rows, oldest first. Every stage gets its share before the oldest rows take what
+    is left, so a long backlog in one stage never hides a stuck item in another (contract 1.2)."""
+    rows = sorted(rows, key=lambda r: r["since"])
+    stages = {r["stage"] for r in rows}
+    if len(rows) <= STUCK_MAX:
+        return rows
+    share, taken, picked = STUCK_MAX // len(stages), dict.fromkeys(stages, 0), set()
+    for i, r in enumerate(rows):
+        if taken[r["stage"]] < share:
+            taken[r["stage"]] += 1
+            picked.add(i)
+    for i in range(len(rows)):
+        if len(picked) >= STUCK_MAX:
+            break
+        picked.add(i)
+    return [rows[i] for i in sorted(picked)]
 
 
 def _limit(stage: str) -> timedelta:
@@ -510,18 +530,19 @@ def summary(db: Session, day: date) -> dict:
     }
     stage_count = {"intake": counts["stories_in"], "desk": counts["approved"] + counts["rejected"],
                    "ftp": counts["uploaded"], "feed": counts["in_feed"], "octopus": counts["collected"]}
-    stages = [{"id": st, "count": stage_count[st], "waiting": len(waiting[st]),
-               "oldestWaitingAt": iso(min(waiting[st])) if waiting[st] else None,
-               "failed": sum(failed_jobs.get(j, 0) for j in STAGE_JOBS.get(st, ())), "note": notes[st]}
-              for st in PIPELINE]
-
     stuck = []
     for t in current:
         if t.stuck:
             step = t.stuck[0]
             stuck.append({"id": str(t.item.id), "slug": t.item.slug, "headline": t.item.headline, "stage": step.stage,
                           "since": step.since, "minutes": int((at - step.since).total_seconds() // 60)})
-    stuck.sort(key=lambda r: r["since"])
+    # Contract 1.2: `stuck` on a stage is the true number, however many of them fit in the capped list below
+    stuck_count = Counter(row["stage"] for row in stuck)
+    stages = [{"id": st, "count": stage_count[st], "waiting": len(waiting[st]),
+               "oldestWaitingAt": iso(min(waiting[st])) if waiting[st] else None, "stuck": stuck_count[st],
+               "failed": sum(failed_jobs.get(j, 0) for j in STAGE_JOBS.get(st, ())), "note": notes[st]}
+              for st in PIPELINE]
+    stuck = fair_stuck(stuck)
     for row in stuck:
         row["since"] = iso(row["since"])
 
@@ -544,7 +565,7 @@ def summary(db: Session, day: date) -> dict:
                  "inFeed": counts["in_feed"], "collected": counts["collected"],
                  "medianMinutesToFeed": counts["median"], "posts": 0, "recalled": 0},
         "hourly": _hourly(db, start, end),
-        "stuck": stuck[:STUCK_MAX],
+        "stuck": stuck,
         "failures": failures,
         "queues": _queues(db, start, end, at),
         "brain": _brain_switches(),

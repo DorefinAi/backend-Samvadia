@@ -132,7 +132,7 @@ def test_summary_shape_when_empty(owner):
     assert body["phase"] is None
     assert [s["id"] for s in body["stages"]] == ["intake", "desk", "ftp", "feed", "octopus"]
     for s in body["stages"]:
-        assert s == {"id": s["id"], "count": 0, "waiting": 0, "oldestWaitingAt": None, "failed": 0,
+        assert s == {"id": s["id"], "count": 0, "waiting": 0, "oldestWaitingAt": None, "stuck": 0, "failed": 0,
                      "note": s["note"]}
     assert [h["hour"] for h in body["hourly"]] == list(range(24))
     assert all(h["storiesIn"] == 0 and h["errors"] == 0 for h in body["hourly"])
@@ -287,6 +287,20 @@ def test_stuck_limits_in_one_place():
     from app.opsstatus import PIPELINE, STUCK_MINUTES
     assert STUCK_MINUTES == {"intake": 10, "desk": 30, "ftp": 15, "feed": 10, "octopus": 30}
     assert tuple(STUCK_MINUTES) == PIPELINE
+
+
+def test_stuck_count_is_true_and_the_list_shows_every_stage(owner, rows, monkeypatch):
+    """A desk backlog longer than the list must not hide the one story stuck on its way to the feed."""
+    from app import opsstatus
+    monkeypatch.setattr(opsstatus, "STUCK_MAX", 4)
+    for n in range(7):
+        rows.item(ago(5000 - n), slug=f"DESK{n}")
+    late = rows.item(ago(100), slug="FEEDLATE", review_state="approved", reviewed_at=ago(60))
+    rows.story(late, slug="FEEDLATE", state="waiting", created_at=ago(60))
+    body = owner.get("/owner/ops/summary").json()
+    stages = {s["id"]: s for s in body["stages"]}
+    assert (stages["desk"]["stuck"], stages["feed"]["stuck"], stages["ftp"]["stuck"]) == (7, 1, 0)
+    assert [s["slug"] for s in body["stuck"]] == ["DESK0", "DESK1", "DESK2", "FEEDLATE"]
 
 
 def test_held_and_sent_back_are_not_waiting(owner, rows):
@@ -667,7 +681,7 @@ def test_migration_0009_round_trip(stack):
     """0009 only adds login_event: down to 0008 drops just that table (and the later migrations' own tables:
     0011 footage_previews, 0012 item_reads, 0013 duplicate_matches, 0014 intake_failures,
     0016 story_events, ai_runs, producer_memory, model_registry, 0020 reporter_phones, known_numbers,
-    0026 desk_uploads, 0027 contact_matches, message_days, brain_stories),
+    0026 desk_uploads, 0027 contact_matches, message_days, brain_stories, 0028 camera_links),
     and back up restores them."""
     from alembic import command
     from alembic.config import Config
@@ -689,7 +703,7 @@ def test_migration_0009_round_trip(stack):
                                                                            "model_registry", "reporter_phones",
                                                                            "known_numbers", "desk_uploads",
                                                                            "contact_matches", "message_days",
-                                                                           "brain_stories"}
+                                                                           "brain_stories", "camera_links"}
         command.upgrade(cfg, "head")
         assert set(inspect(app.db.engine).get_table_names()) == before
     finally:  # alembic.ini's logging config switches loggers off; later tests read them (even if this one failed)

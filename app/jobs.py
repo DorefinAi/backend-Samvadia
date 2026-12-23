@@ -6,6 +6,7 @@ with the error kept on the row and the task's on_failure hook called.
 """
 import contextvars
 import logging
+import threading
 import time
 import traceback
 import uuid
@@ -166,10 +167,20 @@ class Stop:
     requested = False
 
 
+_loop_ticks: dict[int, float] = {}  # thread id -> when its work_forever last came round (time.monotonic)
+
+
+def loop_quiet_for(thread_id: int | None) -> float | None:
+    """Seconds since that thread's work_forever last came round (a job it is busy with counts); None: no such loop."""
+    tick = _loop_ticks.get(thread_id) if thread_id is not None else None
+    return None if tick is None else time.monotonic() - tick
+
+
 def work_forever(periodic: list[tuple[float, callable]], queues: list[str], idle_sleep: float = 1.0) -> None:
     """Worker main loop. periodic: [(every_seconds, fn)], each fn runs in the loop when due."""
     last_run = {fn: 0.0 for _, fn in periodic}
     while not Stop.requested:
+        _loop_ticks[threading.get_ident()] = time.monotonic()
         for every, fn in periodic:
             if time.monotonic() - last_run[fn] >= every:
                 last_run[fn] = time.monotonic()
