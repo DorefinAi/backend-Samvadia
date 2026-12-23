@@ -24,6 +24,26 @@ async def lifespan(app: FastAPI):
     opslog.flush()
 
 
+class NeverCached:
+    """The desk's numbers and lists are live: no browser or proxy keeps an answer. Pictures, clips, the feed and the live
+    stream set their own Cache-Control and keep it. Plain ASGI, so the live stream passes through untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def marked(message):
+            if message["type"] == "http.response.start" and \
+                    not any(k.lower() == b"cache-control" for k, _ in message.get("headers", ())):
+                message = {**message, "headers": [*message.get("headers", ()), (b"cache-control", b"no-store")]}
+            await send(message)
+
+        await self.app(scope, receive, marked)
+
+
 app = FastAPI(title="Vartmaan AI backend", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
@@ -35,6 +55,9 @@ app.add_middleware(
     # the desk's part uploads are cross-origin XHRs: the browser shows a 503's Retry-After only when exposed
     expose_headers=["Retry-After"],
 )
+
+
+app.add_middleware(NeverCached)
 
 for module in (auth, reporter, desk, media, admin, webhooks, events, feed):
     app.include_router(module.router)
