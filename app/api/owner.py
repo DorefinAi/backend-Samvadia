@@ -14,7 +14,7 @@ import hmac
 import re
 import uuid
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -26,7 +26,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import cast
 
-from app import opslog, opsstatus
+from app import opsanalytics, opslog, opsstatus
 from app.config import get_settings
 from app.db import get_db
 from app.models import ROLES, Audit, OpsHeartbeat, OpsLog, Reporter, User, UserPermissionOverride, UserSession
@@ -369,11 +369,12 @@ def logs(request: Request, db: Session = Depends(get_db)):
 # --- ops status (dev-docs/ops-status-contract.md): read-only, no audit ----------------------------------------------
 
 def ops_day(raw: str | None) -> date:
-    """date=YYYY-MM-DD (an IST day); missing or empty means today in IST. Anything else is 400 invalid."""
+    """date=YYYY-MM-DD (an IST day); missing or empty means today in IST. Anything else, or a year
+    outside 2000 to 2100, is 400 invalid."""
     if raw is None or raw == "":
         return opsstatus.today()
     try:
-        if DAY.fullmatch(raw):
+        if DAY.fullmatch(raw) and 2000 <= int(raw[:4]) <= 2100:
             return date.fromisoformat(raw)
     except ValueError:
         pass
@@ -427,3 +428,17 @@ def ops_logins(request: Request, response: Response, db: Session = Depends(get_d
     day = ops_day(request.query_params.get("date"))
     _no_store(response)
     return opsstatus.logins(db, day)
+
+
+@router.get("/ops/analytics")
+def ops_analytics(request: Request, response: Response, db: Session = Depends(get_db)):
+    """from / to: IST days, both included. No `to` means today; no `from` means the 30 days that end on `to`."""
+    params = request.query_params
+    end = ops_day(params.get("to"))
+    start = ops_day(params["from"]) if params.get("from") else end - timedelta(days=opsanalytics.DAYS_DEFAULT - 1)
+    if start > end:
+        raise OwnerError(400, "invalid", "from: must not be after to.")
+    if (end - start).days >= opsanalytics.DAYS_MAX:
+        raise OwnerError(400, "invalid", f"from: at most {opsanalytics.DAYS_MAX} days before to.")
+    _no_store(response)
+    return opsanalytics.analytics(db, start, end)

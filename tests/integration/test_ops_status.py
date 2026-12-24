@@ -8,7 +8,8 @@ import pytest
 
 from app.services.slug import IST
 
-ENDPOINTS = ["/owner/ops/summary", "/owner/ops/stories", "/owner/ops/story/ANY_SLUG", "/owner/ops/logins"]
+ENDPOINTS = ["/owner/ops/summary", "/owner/ops/stories", "/owner/ops/story/ANY_SLUG", "/owner/ops/logins",
+             "/owner/ops/analytics"]
 DAY = date(2026, 11, 10)
 PASSWORD = "test-pass-123"  # tests/integration/conftest.py make_user
 
