@@ -38,7 +38,7 @@ from app.config import get_settings
 from app.events import item_changed
 from app.jobs import enqueue
 from app.models import Audit, DuplicateMatch, Item, Media, Message
-from app.services import district_suggest, duplicates, footage, footage_previews, ftp
+from app.services import district_suggest, duplicates, footage, footage_previews, ftp, message_edits
 from app.services.whatsapp import digits
 from app.stories import latest_story
 
@@ -380,10 +380,11 @@ def unmerge(db: Session, user_id: uuid.UUID, target_id: uuid.UUID, version: int 
             # An empty headline the merge filled from another story comes back only while the story still has the one
             # the merge set: a headline the desk typed after the merge stays (review, 19 Dec 2026). Any other headline
             # is restored as before (edits after a merge are lost, LOST_EDITS).
-            if not filled or target.headline == set_by_merge:
+            if not filled or target.headline == message_edits.headline_after_edits(db, target, first.id, set_by_merge):
                 target.headline = was["headline"]
         body = was.get("body", target.body) or ""
         target.body = "\n\n".join(x for x in (body.strip(), *later) if x) if later else body
+        message_edits.replay(target, list(db.scalars(select(Message).where(Message.item_id == target.id))), first.id)
         copied = (first.after or {}).get("slug_copied_from")
         if copied:  # only what the merge set; a slug found or typed since stays
             for field in SLUG_FIELDS:
@@ -417,6 +418,11 @@ def unmerge(db: Session, user_id: uuid.UUID, target_id: uuid.UUID, version: int 
         restored.append((m, state))
     db.add(Audit(actor_id=user_id, action="item.unmerge", target_type="item", target_id=str(target.id),
                  before=before, after={**_target_state(target), "restored": [str(m.id) for m in members]}))
+    if first is not None:
+        db.flush()
+        for item in (target, *members):
+            message_edits.reread_slug(db, item, list(db.scalars(select(Message).where(Message.item_id == item.id)
+                                                                .order_by(Message.received_at, Message.created_at))), first.id)
     _requeue(db, [target, *members])
     if rebuild:
         from app.intake import schedule_finalize  # late: intake imports the services this one does

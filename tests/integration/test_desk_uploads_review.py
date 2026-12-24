@@ -381,7 +381,7 @@ def test_the_downgrade_is_refused_while_a_file_is_being_sent(stack):
             if isinstance(logger, logging.Logger):
                 logger.disabled = False
     with app.db.engine.connect() as conn:  # nothing changed
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0031"
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0032"
         assert conn.execute(text("SELECT to_regclass('desk_uploads') IS NOT NULL")).scalar()
 
 

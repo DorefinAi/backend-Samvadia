@@ -72,6 +72,9 @@ class IncomingMessage:
     # A note about the message (WhatsApp did not pass on its content), shown on the desk but never part of the story
     # text that goes to Octopus
     note_only: bool = False
+    # The id of an earlier message this one edits, or (deletes) takes back: app/services/message_edits.py
+    changes: str | None = None
+    deletes: bool = False
 
 
 @dataclass
@@ -82,6 +85,11 @@ class Status:
     at: datetime
 
 
+# WhatsApp tells us only that something came (a poll, a view-once photo...)
+NOT_PASSED_ON = ("[WhatsApp did not pass on what was sent here (a poll, a view-once photo or similar): its content did not come "
+                 "through. Ask the reporter to send it again.]")
+EDIT_NOT_PASSED_ON = ("[The reporter changed an earlier message, but WhatsApp did not pass on the new text: its content did not "
+                      "come through. Ask the reporter to send it again.]")
 # Not news, and nothing to read: a reaction is an emoji on an earlier message, a sticker a decoration
 SKIPPED_TYPES = ("reaction", "sticker")
 
@@ -150,12 +158,23 @@ def _received(m: dict) -> datetime:
 def message_from_raw(m: dict, sender_name: str | None = None) -> IncomingMessage | None:
     """One message of a webhook (also used to retry a stored failure). None for reactions and stickers."""
     kind = m.get("type") or "unknown"
-    if kind in SKIPPED_TYPES:
+    if kind in SKIPPED_TYPES or _album(m):
         return None
     msg_id = m.get("id") or f"wamid.missing-{m.get('from', '')}-{m.get('timestamp', '')}"
     msg = IncomingMessage(id=msg_id, wa_id=m.get("from", ""), sender_name=sender_name, received_at=_received(m),
                           text="", raw=m)
     body = m.get(kind) if isinstance(m.get(kind), dict) else {}
+    if kind in ("edit", "revoke") and body.get("original_message_id"):
+        inner = body.get("message") if isinstance(body.get("message"), dict) else {}
+        if kind == "edit":  # the whole new message is inside: read as if it had been sent like that
+            new = message_from_raw({**inner, "id": msg_id, "from": m.get("from"), "timestamp": m.get("timestamp")}, sender_name) \
+                if inner.get("type") else None
+            if new is not None and not new.note_only:
+                new.raw, new.changes = m, body["original_message_id"]
+                return new
+        else:
+            msg.changes, msg.deletes = body["original_message_id"], True
+            return msg
     if kind == "text":
         msg.text = body.get("body", "")
     elif kind in MEDIA_TYPES:
@@ -174,10 +193,25 @@ def message_from_raw(m: dict, sender_name: str | None = None) -> IncomingMessage
     elif kind == "button":
         msg.text = body.get("text", "")
     else:  # unsupported (view once, polls...), system, order, anything new: say so instead of dropping it
-        errors = "; ".join(e.get("title") or e.get("message") or "" for e in m.get("errors") or [] if isinstance(e, dict))
-        msg.text = f"[WhatsApp {kind} message: its content did not come through{': ' + errors if errors else ''}]"
+        msg.text = NOT_PASSED_ON if kind == "unsupported" else EDIT_NOT_PASSED_ON if kind == "edit" else f"[WhatsApp {kind} message: its content did not come through]"
         msg.note_only = True
     return msg
+
+
+def _album(m: dict) -> bool:
+    """WhatsApp's label for photos and videos sent together: each of them comes as a message of its own."""
+    return m.get("type") == "unsupported" and isinstance(m.get("unsupported"), dict) and m["unsupported"].get("type") == "album"
+
+
+def is_note(text: str) -> bool:
+    """One of our own notes about a message (note_only), not the reporter's words."""
+    return text.startswith("[WhatsApp ") or text == EDIT_NOT_PASSED_ON
+
+
+def is_label(message) -> bool:
+    """A stored message that only names an edit, a delete or an album (taken in before 24 Dec 2026): not shown."""
+    raw = message.raw if isinstance(message.raw, dict) else {}
+    return message.source == "whatsapp" and message.text.startswith("[WhatsApp ") and (raw.get("type") in ("edit", "revoke") or _album(raw))
 
 
 def location_text(loc: dict) -> str:

@@ -513,6 +513,9 @@ class ApproveIn(DecisionIn):
     place: str | None = Field(default=None, max_length=80)
     # The warnings the desk has read and sends anyway (_check_first). Left out (an older desk): nothing is asked
     confirmed: list[Annotated[str, Field(max_length=32)]] | None = Field(default=None, max_length=10)
+    # The story's version on the desk's screen: 409 when it changed since (the reporter edited or deleted a message).
+    # Left out (an older desk): not checked
+    version: int | None = None
 
 
 class DistrictIn(BaseModel):
@@ -745,6 +748,8 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
         db.rollback()  # the lock below reads the story again: never the copy from before the check
     item = _item(db, item_id, lock=True, caller=caller)
     _from(item, UNDECIDED, "approved")
+    if body.version is not None and body.version != item.version:
+        raise HTTPException(409, "This story changed after you read it. Read it again, then send it.")
     if not item.slug:
         raise HTTPException(409, item.intake_note or "The story has no slug yet.")
     if not item.body.strip():

@@ -2,11 +2,12 @@
 from sqlalchemy.orm import object_session
 
 from app.models import Decision, Item, Location, Media, Message, Reporter, Story, User
-from app.services import camera, camera_links, footage_previews, originals
+from app.services import camera, camera_links, footage_previews, message_edits, originals
 from app.services.footage import footage_out
 from app.services.previews import preview_live
 from app.services.quoting import strip_quoted
 from app.services.reporter_slug import parsed_out
+from app.services.whatsapp import is_label
 
 # What the reporter portal shows for an item (news-portal Report.status).
 # The portal knows only these four; it can read review_state (and reject_note) for held / sent_back / duplicate.
@@ -62,7 +63,7 @@ def media_out(m: Media) -> dict:
             "file_url": f"/media/{m.id}/file" if originals.readable(m) else None}
 
 
-def message_out(m: Message) -> dict:
+def message_out(m: Message, item: Item | None = None, desk: bool = False) -> dict:
     # text: the message as stored; body_text: only what this email added (quoted history cut), for the chat bubble
     return {"id": str(m.id), "source": m.source, "text": m.text, "sender_contact": m.sender_contact,
             "subject": (m.raw or {}).get("subject"), "received_at": m.received_at.isoformat(),
@@ -70,6 +71,13 @@ def message_out(m: Message) -> dict:
             "direction": m.direction,  # out: the newsroom's own reply, shown in the conversation only
             # in: when Samvadia took it in (received_at is when the reporter sent it)
             "taken_in_at": m.created_at.isoformat() if m.created_at else None,
+            # Edited or deleted by its sender: text is the new one, edits the earlier ones
+            "edited_at": m.edited_at.isoformat() if m.edited_at else None,
+            "deleted_at": m.deleted_at.isoformat() if m.deleted_at else None,
+            # The earlier wording and what the desk is told about it: never for the reporter app
+            **({"edits": [{"at": e.get("at"), "text": e.get("text") or ""} for e in m.edits or []],
+                "changed_at": m.changed_at.isoformat() if m.changed_at else None,
+                "edit_left_out": item is not None and message_edits.left_out_of_story(m, item)} if desk else {}),
             # out: its WhatsApp ticks (sent, delivered, read, failed) and when
             "delivery_status": m.delivery_status,
             "delivery_status_at": m.delivery_status_at.isoformat() if m.delivery_status_at else None,
@@ -164,7 +172,7 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
     if full:
         out["body"] = item.body
         out["media"] = [media_out(m) for m in item.media]
-        out["messages"] = [message_out(m) for m in item.messages]
+        out["messages"] = [message_out(m, item, desk) for m in item.messages if not is_label(m)]
     if desk:  # desk names and internal notes: never for the reporter portal, nor a decision's snapshot
         out["reviewed_by"] = item.reviewer.name if item.reviewer else None
         out["reviewed_at"] = item.reviewed_at.isoformat() if item.reviewed_at else None

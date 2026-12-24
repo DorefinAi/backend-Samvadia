@@ -364,6 +364,12 @@ class Message(Base):
     # An out reply's WhatsApp ticks (Meta's status updates): sent < delivered < read, or failed; never moves back
     delivery_status: Mapped[str | None] = mapped_column(String(9))
     delivery_status_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The sender edited or deleted it in WhatsApp (0032, app/services/message_edits.py). edits: [{id, at, text (the
+    # earlier one), applied, raw}]; changed_at: when Samvadia took the change in (unread counts)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    edits: Mapped[list | None] = mapped_column(JSONB)
     # A merge moved this message here from that story; an un-merge moves it back (0021). NULL: it came in here.
     origin_item_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = _created()

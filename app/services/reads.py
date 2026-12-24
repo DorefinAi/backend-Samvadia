@@ -40,7 +40,7 @@ _COUNTS = text("""
                   END AS seen) s
      CROSS JOIN LATERAL (
            SELECT count(*) AS total,
-                  count(*) FILTER (WHERE s.seen IS NULL OR m.created_at > s.seen) AS new
+                  count(*) FILTER (WHERE s.seen IS NULL OR greatest(m.created_at, m.changed_at) > s.seen) AS new
              FROM messages m WHERE m.item_id = i.id AND m.direction = 'in') c
      WHERE i.id = ANY(:ids)
 """).bindparams(bindparam("ids", type_=ARRAY(UUID(as_uuid=True))), bindparam("user_id", type_=UUID(as_uuid=True)))

@@ -1163,6 +1163,10 @@ def cleanup(db: Session, payload: dict) -> None:
     from app.api.webhooks import PENDING_TICK_HOURS, PENDING_TICK_PREFIX
     db.execute(delete(KV).where(KV.key.startswith(PENDING_TICK_PREFIX, autoescape=True),
                                 KV.updated_at < now() - timedelta(hours=PENDING_TICK_HOURS)))
+    from app.services import message_edits
+    for prefix in (message_edits.FIRST_PREFIX, message_edits.DELETED_PREFIX):
+        db.execute(delete(KV).where(KV.key.startswith(prefix, autoescape=True),
+                                    KV.updated_at < now() - timedelta(days=message_edits.KEEP_DAYS)))
     # The desk's file uploads left unfinished for a day: their parts leave the disk (app/services/desk_uploads.py)
     from app.services import desk_uploads
     desk_uploads.purge_stale(db, now())

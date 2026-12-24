@@ -35,7 +35,7 @@ from app.services.filenames import kind_of
 from app.services.reporter_slug import folder_slug, parse
 from app.services.slug import IST, SLUG_MAX, STORY_TYPES, SlugError, build_slug, subject_words
 from app.services.triage import classify
-from app.services.whatsapp import digits
+from app.services.whatsapp import digits, is_label
 
 log = logging.getLogger("intake")
 
@@ -175,7 +175,7 @@ def reporter_copy(db: Session, item: Item) -> tuple[str, str]:
       item as it is now (never edited)."""
     # The newsroom's replies are not the reporter's. != "out", not == "in": a message not yet flushed has direction
     # None (the model's default is applied at flush).
-    messages = sorted((m for m in item.messages if m.direction != "out"),
+    messages = sorted((m for m in item.messages if m.direction != "out" and not is_label(m)),
                       key=lambda m: (m.received_at, m.created_at))
     if messages:
         headline, body = "", None

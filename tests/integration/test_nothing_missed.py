@@ -79,7 +79,7 @@ def test_every_message_type_is_kept_except_reactions_and_stickers(wa):
     assert set(got) == {"w.loc", "w.card", "w.poll", "w.btn"}
     assert "26.91" in got["w.loc"] and "चौमूं थाना" in got["w.loc"]
     assert got["w.card"] == "Contact: Ramesh Kumar +91 98290 12345"  # the number reaches the desk
-    assert "unsupported" in got["w.poll"] and "Message type unknown" in got["w.poll"]
+    assert "did not come through" in got["w.poll"] and "send it again" in got["w.poll"]
     assert got["w.btn"] == "हाँ"
 
 

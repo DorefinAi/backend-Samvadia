@@ -21,7 +21,7 @@ from app.events import item_changed
 from app.intake import add_media, add_message, find_reporter, record_fetch, schedule_finalize
 from app.jobs import enqueue
 from app.models import KV, Item, Message
-from app.services import missed, whatsapp
+from app.services import message_edits, missed, whatsapp
 
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 log = logging.getLogger("webhooks")
@@ -166,6 +166,12 @@ def store_echo(db: Session, msg: whatsapp.IncomingMessage) -> bool:
     story: not kept (a reply never starts one). True if stored."""
     if db.scalar(select(Message.id).where(Message.source == "whatsapp", Message.external_id == msg.id)):
         return False  # Meta delivered it before
+    if msg.changes:
+        how = message_edits.apply(db, msg)
+        if how != "missing" or msg.deletes:
+            return how in ("edited", "deleted")
+    elif message_edits.replaced(db, msg):
+        return False
     item = _echo_story(db, msg)
     if item is None:
         log.info("WhatsApp reply %s: no story from that number in the last 24 hours, not kept", msg.id)
@@ -175,6 +181,9 @@ def store_echo(db: Session, msg: whatsapp.IncomingMessage) -> bool:
                       received_at=msg.received_at)
     # No ticks of its own: Meta sends no status updates for a reply typed in the Business app (tested 18 Dec 2026),
     # so the desk shows none rather than a grey tick that never moves. A status Meta does send still sets them.
+    if msg.changes:  # its original is not here: this stands for it
+        message.edited_at = msg.received_at
+        message_edits.came_first(db, msg)
     db.add(message)
     db.flush()
     _apply_early_tick(db, message)
@@ -184,6 +193,17 @@ def store_echo(db: Session, msg: whatsapp.IncomingMessage) -> bool:
 
 def store_one(db: Session, msg: whatsapp.IncomingMessage) -> str | None:
     """Store one WhatsApp message (also the retry of a kept failure). Returns the title when it started a story."""
+    if msg.changes:
+        how = message_edits.apply(db, msg)
+        if how != "missing":
+            return None
+        log.info("WhatsApp %s of a message not here: %s", "delete" if msg.deletes else "edit", msg.changes)
+        if msg.deletes:
+            message_edits.deleted_first(db, msg)
+            return None
+        message_edits.came_first(db, msg)  # kept as a message of its own, below
+    elif message_edits.replaced(db, msg):
+        return None
     result = add_message(
         db, source="whatsapp", external_id=msg.id, sender_contact=msg.wa_id, sender_name=msg.sender_name,
         text=msg.text, received_at=msg.received_at, raw=msg.raw, conversation_key=msg.wa_id,
@@ -192,6 +212,10 @@ def store_one(db: Session, msg: whatsapp.IncomingMessage) -> str | None:
     if result is None:
         return None  # Meta delivered this message before
     item, message, created = result
+    if msg.changes:
+        message.edited_at = msg.received_at
+    else:
+        message_edits.delete_waiting(db, message)
     if msg.media_id:
         media = add_media(db, item, source="whatsapp", state="downloading", message=message,
                           original_name=msg.filename, content_type=msg.mime_type, external_ref=msg.media_id,

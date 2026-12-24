@@ -28,7 +28,7 @@ from app.config import get_settings
 from app.db import session_scope
 from app.models import ROLES, KnownNumber, Location, Reporter, ReporterEmail, ReporterPhone, User
 from app.security import hash_password
-from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
+from app.services.whatsapp import PHONE_TEXT_MAX, digits, is_label, phone_with_country
 
 
 def _password() -> str:
@@ -47,6 +47,13 @@ def create_user(args) -> None:
         db.add(User(org_id=get_settings().org_id, name=args.name, username=args.username.lower(),
                     password_hash=hash_password(_password()), role=args.role))
     print(f"Created {args.role} {args.username.lower()}.")
+
+
+def repair_whatsapp_edits(args) -> None:
+    from app.services import message_edits
+    print(message_edits.repair(save=args.apply))
+    if not args.apply:
+        print("Nothing saved. Run again with --apply to save it.")
 
 
 EMAIL = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
@@ -311,6 +318,7 @@ def backfill_items(args) -> None:
             counts["items"] += 1
             messages = db.scalars(select(Message).where(Message.item_id == item.id, Message.direction == "in")
                                   .order_by(Message.received_at)).all()
+            messages = [m for m in messages if not is_label(m)]
             first = messages[0] if messages else None
             subject = (first.raw or {}).get("subject") if first else None
             text = first.text if first else item.body
@@ -486,6 +494,9 @@ def main() -> None:
     p = sub.add_parser("backfill-items", help="reporter slug, district, kind for items from before build 1")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=backfill_items)
+    p = sub.add_parser("repair-whatsapp-edits", help="edited and deleted WhatsApp messages taken in before 24 Dec 2026")
+    p.add_argument("--apply", action="store_true", help="save it; without this only the counts are shown")
+    p.set_defaults(fn=repair_whatsapp_edits)
     p = sub.add_parser("learn-slug-words", help="learn the slug subject word list from reporters' own slugs")
     p.add_argument("--test-days", type=int, default=1, help="score on the latest N days, learned without them (0: skip)")
     p.add_argument("--dry-run", action="store_true", help="score and count only, write nothing")
