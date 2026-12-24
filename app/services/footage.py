@@ -35,7 +35,7 @@ from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from typing import NamedTuple
 
-from sqlalchemy import or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session, object_session
 
 from app.config import get_settings
@@ -674,11 +674,17 @@ def apply(item, match: Match | None, now: datetime) -> bool:
 
 
 def due_query(now: datetime, limit: int):
-    """Items to check now: waiting ones, and found ones until one check after wait_until (files keep arriving),
-    each at most once per FOOTAGE_RECHECK_SECONDS."""
+    """Items to check now: waiting ones, and found ones until one check after wait_until (files keep arriving). Each every
+    FOOTAGE_RECHECK_SECONDS in the first FOOTAGE_FAST_MINUTES, then every FOOTAGE_SLOW_SECONDS (owner, 24 Dec 2026). The first
+    minutes count from the newest message, or from the desk's Re-fetch when that reopened the search."""
     from app.models import Item
 
-    recheck = now - timedelta(seconds=get_settings().footage_recheck_seconds)
+    s = get_settings()
+    # Half a scan of slack: a check a few seconds short of its time must not wait for the scan after
+    slack = s.footage_check_seconds / 2
+    fast, slow = (now - timedelta(seconds=max(0, x - slack)) for x in (s.footage_recheck_seconds, s.footage_slow_seconds))
+    began = func.greatest(Item.last_message_at, Item.footage_wait_until - wait_hours())
+    recheck = case((began > now - timedelta(minutes=s.footage_fast_minutes), fast), else_=slow)
     return (select(Item.id)
             .where(Item.footage_status.in_(("waiting", "found")), Item.kind == "story",
                    or_(Item.footage_checked_at.is_(None), Item.footage_checked_at <= recheck),

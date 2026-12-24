@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -1097,6 +1097,9 @@ def footage_scan(db: Session, payload: dict) -> None:
                 log.warning("footage check for %s failed: %s: %s", item_id, type(e).__name__, e,
                             extra={"slug": item.slug, "item_id": str(item_id)})
                 db.rollback()
+                # Counts as a check, or an unreadable folder would be tried again on every scan
+                db.execute(update(Item).where(Item.id == item_id).values(footage_checked_at=now()))
+                db.commit()
                 continue
             db.rollback()  # drop the unlocked copy; re-read under a lock
             item = db.get(Item, item_id, with_for_update=True, populate_existing=True)

@@ -211,8 +211,10 @@ class Settings(BaseSettings):
 
     # FTP footage matcher: a story is looked for on the newsroom FTP until received + FOOTAGE_WAIT_HOURS.
     footage_wait_hours: float = 4
-    footage_check_seconds: int = 300  # how often the worker queues a footage scan (0 = never)
-    footage_recheck_seconds: int = 240  # at most one check per item in this time
+    footage_check_seconds: int = 60  # how often the worker queues a footage scan (0 = never); it reads only what is due
+    footage_recheck_seconds: int = 180  # one check per item in this time, for its first FOOTAGE_FAST_MINUTES
+    footage_fast_minutes: int = 10
+    footage_slow_seconds: int = 900  # and after that, until FOOTAGE_WAIT_HOURS
     footage_list_cache_seconds: int = 60  # an FTP directory listing is reused for this long
     footage_batch: int = 200  # items per scan
 
@@ -235,7 +237,7 @@ class Settings(BaseSettings):
     camera_drive_dir: str = ""
     camera_drive_shown: str = ""
     camera_auto: bool = True
-    camera_scan_seconds: int = Field(default=120, ge=0)  # 0 = only when the desk looks
+    camera_scan_seconds: int = Field(default=180, ge=0)  # 0 = only when the desk looks
     camera_list_cache_seconds: int = 60
     camera_still_dir: str = ".local/camera-stills"
     camera_still_mb: int = 1024  # oldest go first beyond this
