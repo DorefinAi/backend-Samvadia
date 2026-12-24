@@ -178,7 +178,7 @@ def test_two_people_approving_at_once_publish_the_story_once(drive, desk, monkey
     item_id = _jaipur_story(monkeypatch)
     asked = []
 
-    def slow_check(db, item, code):  # returns without a rollback, as for footage that is on the drive already
+    def slow_check(db, item, code, place):  # returns without a rollback, as for footage that is on the drive already
         if not asked:
             asked.append(1)
             assert desk.post(f"/desk/items/{item_id}/approve", json={}).status_code == 200

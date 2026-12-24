@@ -33,7 +33,7 @@ from app.models import (
     DecisionAction, DeskUpload, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, ReporterPhone, Story,
 )
 from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, load_caller, require
-from app.serialize import district_out, item_out, merged_from_of, reporter_out, story_out
+from app.serialize import district_out, item_out, merged_from_of, places_of, reporter_out, story_out
 from app.services import district_suggest
 from app.services import districts as district_service
 from app.services import camera, camera_links
@@ -509,6 +509,10 @@ class ApproveIn(DecisionIn):
     # off), and is a 422 for a story that already has a district.
     district_code: str | None = Field(default=None, max_length=8)
     no_district: bool = False
+    # A place's own folder inside the district's (GET /desk/districts: places); null = the district's usual folder
+    place: str | None = Field(default=None, max_length=80)
+    # The warnings the desk has read and sends anyway (_check_first). Left out (an older desk): nothing is asked
+    confirmed: list[Annotated[str, Field(max_length=32)]] | None = Field(default=None, max_length=10)
 
 
 class DistrictIn(BaseModel):
@@ -636,6 +640,8 @@ def _decide_district(db: Session, caller: Caller, item: Item, code: str | None) 
     if code == item.district_code and district_suggest.decided(item):
         return
     before = _edit_snapshot(item)
+    if code != item.district_code:
+        item.place_folder = None  # a place of the other district
     brain_tags.apply(db, item, {"district_code": code})
     item.version += 1
     db.add(Audit(actor_id=caller.user.id, action="item.district", target_type="item", target_id=str(item.id),
@@ -655,23 +661,61 @@ def _brain_meta() -> dict | None:
             "max_entities": brain_tags.MAX_ENTITIES}
 
 
-def _no_folder(db: Session, item: Item, district_code: str | None) -> str | None:
+def _place(location: Location | None, value: str | None) -> str | None:
+    """The place folder the desk picked, spelled as in the district's list. 422 for one that is not the district's."""
+    wanted = (value or "").strip()
+    if not wanted:
+        return None
+    found = next((k for k in places_of(location) if k.casefold() == wanted.casefold()), None)
+    if found is None:
+        raise HTTPException(422, f"{wanted} is not a place in {location.name if location else 'this district'}.")
+    return found
+
+
+def _check_first(db: Session, item: Item) -> list[dict]:
+    """What the desk should know before this story goes to Octopus (owner, 24 Dec 2026): [{code, message}]. None of it
+    stops a story for good: the desk reads it and sends anyway, or goes back."""
+    out = []
+    failed = [m.original_name or m.file_name or "a file" for m in item.media if m.state == "failed" and m.left_out_at is None]
+    if failed:
+        names = ", ".join(failed[:3]) + (f" and {len(failed) - 3} more" if len(failed) > 3 else "")
+        out.append({"code": "files_failed", "message": f"{len(failed)} {'file' if len(failed) == 1 else 'files'} did not download and will be missing: {names}."})
+    killed = select(Story.item_id).where(Story.kind == "kill")
+    twin = db.execute(select(Item.headline, Item.reviewed_at).where(
+        func.lower(Item.slug) == item.slug.lower(), Item.id != item.id, Item.org_id == item.org_id,
+        Item.review_state == "approved", Item.id.not_in(killed)).order_by(Item.reviewed_at.desc()).limit(1)).first()
+    if twin:
+        name = (twin.headline or "").strip()[:80].rstrip(". ।")
+        out.append({"code": "same_slug", "message": "Another story already went to Octopus with this slug" + (f": {name}" if name else "")
+                    + ". Both stories' files would be in one folder."})
+    words = re.split(r"[_\s]+", item.slug.strip())
+    named = district_service.match_token(words[1], district_service.load(db)) if len(words) > 2 else None
+    own = (item.district.ftp_folder or "").casefold() if item.district else ""
+    if named and own and named.ftp_folder and named.ftp_folder.casefold() != own:  # shared folders (Salumbar in Udaipur) are the same place
+        out.append({"code": "slug_district", "message": f"The slug says {named.name}, but the story is in the {item.district.name} folder."})
+    return out
+
+
+def _no_folder(db: Session, item: Item, district_code: str | None, place: str | None = None) -> str | None:
     """Why the story cannot be saved in its district's own folder (save_place.refusal). None for a story that saves
     nothing: its folder is set already, or the reporter's footage is on the drive and it has no files of its own."""
     from app.tasks import _story_day
 
     location = db.get(Location, district_code) if district_code else item.district
-    if location is not None:
-        if item.ftp_folder:
-            return None
-        if item.footage_status in ("found", "manual") and item.footage_path and all(m.left_out_at for m in item.media):
-            return None
+    if location is not None and _saves_nothing(item):
+        return None
     # The drive may be slow: no row lock and no database connection is held while it is read
     story = SimpleNamespace(slug=item.slug, reporter_slug=item.reporter_slug, parsed=dict(item.parsed or {}))
-    place = SimpleNamespace(ftp_folder=location.ftp_folder, name=location.name) if location is not None else None
-    day = _story_day(item)
+    spot = SimpleNamespace(ftp_folder=location.ftp_folder, name=location.name) if location is not None else None
+    sub, day = _place(location, place), _story_day(item)
     db.rollback()
-    return save_place.refusal(story, place, day)
+    return save_place.refusal(story, spot, day, sub)
+
+
+def _saves_nothing(item: Item) -> bool:
+    """Approving saves no files: the folder is set already, or the footage is on the drive and there are no other files."""
+    return bool(item.ftp_folder) or (item.footage_status in ("found", "manual") and bool(item.footage_path)
+                                     and all(m.left_out_at for m in item.media))
 
 
 def _saves_as(item: Item) -> tuple:
@@ -697,7 +741,7 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
         seen = _item(db, item_id)
         if seen.slug and seen.review_state in UNDECIDED:
             checked = _saves_as(seen)
-            why = _no_folder(db, seen, district_code)
+            why = _no_folder(db, seen, district_code, body.place)
         db.rollback()  # the lock below reads the story again: never the copy from before the check
     item = _item(db, item_id, lock=True, caller=caller)
     _from(item, UNDECIDED, "approved")
@@ -721,6 +765,16 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
         _decide_district(db, caller, item, district_code)
     elif at_approve and body.no_district and not district_suggest.decided(item):
         _decide_district(db, caller, item, None)
+    db.flush()
+    db.refresh(item, ["district"])
+    place = _place(item.district, body.place)
+    # Kept only where it decides something: files still to be saved, or a portal story's folder about to move
+    item.place_folder = place if moves_on_approve(item) or not _saves_nothing(item) else None
+    if body.confirmed is not None:
+        problems = [p for p in _check_first(db, item) if p["code"] not in body.confirmed]
+        if problems:
+            db.rollback()
+            raise HTTPException(409, {"code": "check_first", "message": " ".join(p["message"] for p in problems), "problems": problems})
     item.review_state, item.reject_reason, item.reject_note, item.duplicate_of = "approved", None, None, None
     if moves_on_approve(item) and item.intake_state == "on_ftp":
         start_move(db, item)  # the folder goes to the district's real place first; the feed follows
@@ -750,6 +804,8 @@ def set_district(item_id: uuid.UUID, body: DistrictIn, caller: Caller = Depends(
                and item.intake_state == "ftp_failed" and not item.ftp_folder)
     if not unsaved:
         _from(item, UNDECIDED, "given a district")
+    else:
+        item.place_folder = None  # the place may be what was missing: the district's usual folder this time
     _decide_district(db, caller, item, code)
     if unsaved:
         start_upload(db, item)
@@ -1905,6 +1961,8 @@ def _footage_pick(db: Session, caller: Caller, raw_path: str, district_code: str
 
 def _apply_footage_pick(db: Session, item: Item, match: footage.Match) -> None:
     """Set a hand-picked footage (status manual) on a story locked by the caller, and queue its previews."""
+    if match.path != item.footage_path:
+        item.footage_left_out = None  # files taken off another folder
     item.footage_status, item.footage_path = "manual", match.path
     item.footage_files, item.footage_bytes, item.footage_checked_at = match.files, match.bytes, now()
     footage_previews.queue(db, item, refresh=True)
@@ -1962,8 +2020,6 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
         if item.footage_status == "waiting":
             item.footage_wait_until = max(item.received_at + footage.wait_hours(), now() + footage.wait_hours())
     else:
-    if match.path != item.footage_path:
-        item.footage_left_out = None  # files taken off another folder
         match = _footage_pick(db, caller, body.path, item.district_code)  # commits: no lock held while the FTP answers
         item = db.get(Item, item_id, with_for_update=True, populate_existing=True)
         _refuse_merged(item, caller)  # merged while the FTP answered
@@ -1976,6 +2032,33 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+
+
+class FootageLeftOutIn(BaseModel):
+    path: str = Field(max_length=1000)  # the footage folder the names are of
+    names: list[Annotated[str, Field(max_length=500)]] = Field(max_length=5000)  # all that stay out; the others are back in
+
+
+@router.put("/items/{item_id}/footage/left-out")
+def leave_out_footage(item_id: uuid.UUID, body: FootageLeftOutIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))),
+                      db: Session = Depends(get_db)):
+    """The files of the footage folder the desk took off a story. Only noted here: nothing on the newsroom drive is
+    changed, moved or deleted, and Octopus is still given the folder. Only before the story is decided."""
+    item = _item(db, item_id, lock=True, caller=caller)
+    _from(item, UNDECIDED, "changed")
+    if not item.footage_path or item.footage_path != body.path:
+        raise HTTPException(409, "This story's footage folder changed. Check it again.")
+    before = footage.left_out(item)
+    there = {f.get("name") for f in item.footage_files or [] if isinstance(f, dict)}
+    names = set(body.names) & (there | set(before))  # only files of this folder
+    if names != set(before):
+        item.footage_left_out = {"path": item.footage_path, "names": sorted(names)} if names else None
+        db.add(Audit(actor_id=caller.user.id, action="item.footage_left_out", target_type="item", target_id=str(item.id),
+                     before={"names": before}, after={"path": item.footage_path, "names": sorted(names)}))
+        item_changed(db, item, reporter=False, portal=False)
+    db.commit()
+    db.refresh(item)
+    return {"item": _item_json(db, caller, item)}
 
 
 @router.get("/items/{item_id}/slug-choices")
@@ -2035,33 +2118,6 @@ def _search_footage(db: Session, code: str, *, dates, days: int, q: str, hint: s
         raise HTTPException(422, f"No FTP folder for district {code}.")
     db.commit()  # nothing held while the FTP answers
     remote = footage_search.LazyRemote(_connect)  # logs in only if a folder is not in the listing cache
-class FootageLeftOutIn(BaseModel):
-    path: str = Field(max_length=1000)  # the footage folder the names are of
-    names: list[Annotated[str, Field(max_length=500)]] = Field(max_length=5000)  # all that stay out; the others are back in
-
-
-@router.put("/items/{item_id}/footage/left-out")
-def leave_out_footage(item_id: uuid.UUID, body: FootageLeftOutIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))),
-                      db: Session = Depends(get_db)):
-    """The files of the footage folder the desk took off a story. Only noted here: nothing on the newsroom drive is
-    changed, moved or deleted, and Octopus is still given the folder. Only before the story is decided."""
-    item = _item(db, item_id, lock=True, caller=caller)
-    _from(item, UNDECIDED, "changed")
-    if not item.footage_path or item.footage_path != body.path:
-        raise HTTPException(409, "This story's footage folder changed. Check it again.")
-    before = footage.left_out(item)
-    there = {f.get("name") for f in item.footage_files or [] if isinstance(f, dict)}
-    names = set(body.names) & (there | set(before))  # only files of this folder
-    if names != set(before):
-        item.footage_left_out = {"path": item.footage_path, "names": sorted(names)} if names else None
-        db.add(Audit(actor_id=caller.user.id, action="item.footage_left_out", target_type="item", target_id=str(item.id),
-                     before={"names": before}, after={"path": item.footage_path, "names": sorted(names)}))
-        item_changed(db, item, reporter=False, portal=False)
-    db.commit()
-    db.refresh(item)
-    return {"item": _item_json(db, caller, item)}
-
-
     try:
         with footage_search.slot():
             try:
@@ -2217,24 +2273,6 @@ def list_stories(item_id: uuid.UUID | None = None, limit: int = Query(100, le=50
     return {"stories": [story_out(s, c) for s, c in rows]}
 
 
-@router.get("/feed-log")
-def feed_log(limit: int = Query(50, le=500), caller: Caller = Depends(require("feed.manage", ("page.feed",))),
-             db: Session = Depends(get_db)):
-    rows = db.scalars(select(FeedLog).order_by(FeedLog.id.desc()).limit(limit))
-    last_ok = db.scalar(select(func.max(FeedLog.at)).where(FeedLog.status.in_((200, 304))))
-    return {"last_collected_at": last_ok.isoformat() if last_ok else None,
-            "requests": [{"at": r.at.isoformat(), "client_ip": r.client_ip, "status": r.status,
-                          "item_count": r.item_count} for r in rows]}
-
-
-@router.get("/activity")
-def activity(limit: int = Query(50, le=200), caller: Caller = Depends(require("desk.view", ("page.dashboard",))),
-             db: Session = Depends(get_db)):
-    rows = db.scalars(select(Audit).order_by(Audit.id.desc()).limit(limit)).all()
-    return {"activity": [{"id": a.id, "action": a.action, "target_type": a.target_type, "target_id": a.target_id,
-                          "actor_id": str(a.actor_id) if a.actor_id else None, "actor": a.actor,
-                          "at": a.created_at.isoformat()}
-                         for a in rows]}
 @router.get("/feed-now")
 def feed_now(caller: Caller = Depends(require("feed.view", ("page.feed",))), db: Session = Depends(get_db)):
     """The feed page: the very document Octopus is given now (its address, which is secret, left out), when Octopus last
@@ -2270,3 +2308,21 @@ def drive_space(caller: Caller = Depends(require("desk.view", ("page.ftp",))), d
     return {"connected": space is not None, "free_bytes": space.free if space else None, "total_bytes": space.total if space else None}
 
 
+@router.get("/feed-log")
+def feed_log(limit: int = Query(50, le=500), caller: Caller = Depends(require("feed.manage", ("page.feed",))),
+             db: Session = Depends(get_db)):
+    rows = db.scalars(select(FeedLog).order_by(FeedLog.id.desc()).limit(limit))
+    last_ok = db.scalar(select(func.max(FeedLog.at)).where(FeedLog.status.in_((200, 304))))
+    return {"last_collected_at": last_ok.isoformat() if last_ok else None,
+            "requests": [{"at": r.at.isoformat(), "client_ip": r.client_ip, "status": r.status,
+                          "item_count": r.item_count} for r in rows]}
+
+
+@router.get("/activity")
+def activity(limit: int = Query(50, le=200), caller: Caller = Depends(require("desk.view", ("page.dashboard",))),
+             db: Session = Depends(get_db)):
+    rows = db.scalars(select(Audit).order_by(Audit.id.desc()).limit(limit)).all()
+    return {"activity": [{"id": a.id, "action": a.action, "target_type": a.target_type, "target_id": a.target_id,
+                          "actor_id": str(a.actor_id) if a.actor_id else None, "actor": a.actor,
+                          "at": a.created_at.isoformat()}
+                         for a in rows]}

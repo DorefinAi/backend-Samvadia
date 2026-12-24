@@ -162,3 +162,25 @@ def test_jaipur_rural_new_month_stays_by_tehsil(real):
 ])
 def test_like_keeps_each_districts_style(example, was, want, out):
     assert like(example, was, want) == out
+
+
+@pytest.mark.parametrize("sub, folder, how", [
+    ("udaipurwati", "/Jhunjhunu/udaipurwati/DEC/241226/S", "day"),
+    ("NAWALAGARH", "/Jhunjhunu/NAWALAGARH/2026/241226_S", "place"),  # stories straight in the year
+    ("chirawa", "/Jhunjhunu/CHIRAWA/241226_S", "place"),  # stories straight in the place; the drive's own spelling
+    ("PILANI", "/Jhunjhunu/PILANI/241226_S", "place"),  # still empty
+    ("GONE", "/Vartamaan_DND/241226_S", "fallback"),
+    (None, "/Jhunjhunu/Jhunjhunu/2026/DECEMBER_2026/241226/S", "day"),
+])
+def test_a_place_with_its_own_folder_in_the_district(lister, monkeypatch, sub, folder, how):
+    for path, names in {
+        "/Jhunjhunu": ["CHIRAWA", "Jhunjhunu", "NAWALAGARH", "PILANI", "udaipurwati"],
+        "/Jhunjhunu/CHIRAWA": ["231226_jjn_crw_nirikshan_avb", "171226_jjn_crw_blast_avb"],
+        "/Jhunjhunu/NAWALAGARH": ["2026"], "/Jhunjhunu/NAWALAGARH/2026": ["231226_Jhunjhunu_Murder_avb_hukum_singh"],
+        "/Jhunjhunu/udaipurwati": ["DEC", "051226"], "/Jhunjhunu/udaipurwati/DEC": ["241226"],
+        "/Jhunjhunu/Jhunjhunu": ["2026"], "/Jhunjhunu/Jhunjhunu/2026": ["DECEMBER_2026"],
+        "/Jhunjhunu/Jhunjhunu/2026/DECEMBER_2026": ["211226", "241226"],
+    }.items():
+        monkeypatch.setitem(TREE, path, names)
+    p = place(lister, "Jhunjhunu", date(2026, 12, 24), "S", sub=sub)
+    assert (p.folder, p.how) == (folder, how)

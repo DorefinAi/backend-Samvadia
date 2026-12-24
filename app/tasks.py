@@ -416,7 +416,7 @@ def _where_to_save(db: Session, item: Item) -> bool:
             district = ftp._write_root_for(district)[1:]
         words = " ".join(x for x in (item.reporter_slug, item.slug, (item.parsed or {}).get("city_token")) if x)
         spot = save_place.place(lister, district, _story_day(item), item.slug, slug_words=words,
-                                fallback_root=get_settings().ftp_base_dir)
+                                fallback_root=get_settings().ftp_base_dir, sub=item.place_folder if district else None)
         if get_settings().save_in_districts_only and spot.how == "fallback":
             raise GiveUp("No district folder for this story, so its files were not saved. Pick its district and try again.")
         item.ftp_folder = spot.folder + _test_suffix(db, item)
@@ -579,7 +579,8 @@ def portal_move(db: Session, payload: dict) -> None:
             raise RetryLater(120, f"the newsroom drive is not reachable: {type(e).__name__}: {e}") from e
         try:
             words = " ".join(x for x in (item.slug, item.sub_location, (item.parsed or {}).get("city_token")) if x)
-            spot = save_place.place(lister, top[1:], _story_day(item), item.slug, slug_words=words, fallback_root=keep)
+            spot = save_place.place(lister, top[1:], _story_day(item), item.slug, slug_words=words, fallback_root=keep,
+                                    sub=item.place_folder)
         finally:
             lister.remote.close()
         candidate = ftp.clean_path(spot.folder)

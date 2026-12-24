@@ -42,7 +42,7 @@ _TOKEN = re.compile(r"[A-Za-z]+|\d+")
 @dataclass
 class Place:
     folder: str  # the story's folder: <...>/<SLUG>
-    how: str  # day | new_day | new_month | month | tehsil | fallback
+    how: str  # day | new_day | new_month | month | tehsil | place | fallback
 
 
 def _case(example: str, text: str) -> str:
@@ -235,7 +235,7 @@ def _tehsil_for(tehsils: list[str], slug_words: str) -> str | None:
     return None
 
 
-def refusal(item, location, day: date) -> str | None:
+def refusal(item, location, day: date, sub: str | None = None) -> str | None:
     """Why this story's files cannot be saved in this district's own folder, in words for the desk; None when they can
     (SAVE_IN_DISTRICTS_ONLY, asked at Approve). A drive that is away is no refusal: the save waits for it."""
     from app.services import ftp
@@ -252,7 +252,7 @@ def refusal(item, location, day: date) -> str | None:
         return None
     try:
         words = " ".join(x for x in (item.reporter_slug, item.slug, (item.parsed or {}).get("city_token")) if x)
-        spot = place(Lister(remote), top[1:], day, item.slug, slug_words=words)
+        spot = place(Lister(remote), top[1:], day, item.slug, slug_words=words, sub=sub)
     except ftp.DriveUnreachable:
         return None
     except Exception:  # noqa: BLE001  logged; the desk can still send the story to another district
@@ -262,14 +262,39 @@ def refusal(item, location, day: date) -> str | None:
         remote.close()
     if spot.how != "fallback":
         return None
+    if sub:
+        return f"The folder {sub} is not in {location.name} on the newsroom drive. Pick another place."
     return (f"No folder for this story in {location.name}: it is missing, or it is sorted by tehsil and the slug names none "
             "of them. Put the tehsil in the slug, or pick another district.")
 
 
+def _in_place(lister: Lister, root: str, want: date, slug: str, alone: str) -> Place:
+    """Inside a place's own folder, the way that place keeps it (Jhunjhunu, 24 Dec 2026): a day folder where it has a folder
+    for the month (udaipurwati/DEC/241226), else the story's folder straight in the year (NAWALAGARH/2026/<slug>) or in
+    the place itself (CHIRAWA/<slug>). No new month or year folder is made: these places hardly use them."""
+    month_of = date(want.year, want.month, 1)
+    month_path, _ = _month_for(lister, root, month_of)
+    if month_path:
+        days = _days(lister, month_path, month_of)
+        same = next((name for d, name in days if d == want), None)
+        if same:
+            return Place(posixpath.join(month_path, same, slug), "day")
+        example = _usual_day(days)
+        if example is None and any(_story_like(e.name) for e in _entries(lister, month_path)):
+            return Place(posixpath.join(month_path, alone), "month")
+        day_name = (like(example[1], example[0], want) if example else None) or want.strftime("%d%m%y")
+        return Place(posixpath.join(month_path, day_name, slug), "new_day")
+    for e in _entries(lister, root):
+        if any(r.kind == "year" and r.year == want.year for r in folder_roles(e.name)):
+            return Place(posixpath.join(root, e.name, alone), "place")
+    return Place(posixpath.join(root, alone), "place")
+
+
 def place(lister: Lister, district_folder: str | None, want: date, slug: str, slug_words: str = "",
-          fallback_root: str = "/Vartamaan_DND") -> Place:
+          fallback_root: str = "/Vartamaan_DND", sub: str | None = None) -> Place:
     """The folder for an approved story's files (see the module text). district_folder: the district's top folder on
-    the FTP (Location.ftp_folder), None when the district is unknown. slug_words: the slug and city, to find a tehsil."""
+    the FTP (Location.ftp_folder), None when the district is unknown. slug_words: the slug and city, to find a tehsil.
+    sub: a place's folder inside the district's (Jhunjhunu/CHIRAWA), picked by the desk."""
     alone = dated(slug, want.strftime("%d%m%y"))  # its folder's name where no day folder is above it
     if not district_folder:
         return Place(posixpath.join(fallback_root, alone), "fallback")
@@ -281,6 +306,12 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
         # a district folder name that is not on the FTP (a typo, a renamed folder): never make a new top folder there
         log.warning("district folder %r is not on the FTP; slug %s goes to %s", district_folder, slug, fallback_root)
         return Place(posixpath.join(fallback_root, alone), "fallback")
+    if sub:
+        found = next((e.name for e in _entries(lister, top) if e.name.casefold() == sub.casefold()), None)
+        if found is None:
+            log.warning("place folder %r is not in %s; slug %s", sub, top, slug)
+            return Place(posixpath.join(fallback_root, alone), "fallback")
+        return _in_place(lister, posixpath.join(top, found), want, slug, alone)
     root = _district_root(lister, top)
     month_of = date(want.year, want.month, 1)
     month_path, before = _month_for(lister, root, month_of)

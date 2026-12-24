@@ -26,12 +26,19 @@ def reporter_out(r: Reporter | None) -> dict | None:
             "has_login": r.user_id is not None}
 
 
+def places_of(loc: Location | None) -> dict[str, str]:
+    """{folder: name} of the places that have a folder of their own inside this district's."""
+    found = (loc.folder_rules or {}).get("places") if loc is not None else None
+    return {str(k): str(v) for k, v in found.items()} if isinstance(found, dict) else {}
+
+
 def district_out(loc: Location | None, *, folder: bool = False) -> dict | None:
     if loc is None:
         return None
     out = {"code": loc.code, "name": loc.name, "name_hi": loc.name_hi}
     if folder:
         out["ftp_folder"] = loc.ftp_folder
+        out["places"] = [{"folder": k, "name": v} for k, v in sorted(places_of(loc).items(), key=lambda p: p[1])]
     return out
 
 
@@ -145,7 +152,7 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
         "sender_name": item.sender_name, "sender_contact": item.sender_contact,
         "reporter": reporter_out(item.reporter), "intake_state": item.intake_state, "intake_note": item.intake_note,
         "review_state": item.review_state, "reject_reason": item.reject_reason, "reject_note": item.reject_note,
-        "ftp_folder": item.ftp_folder, "received_at": item.received_at.isoformat(),
+        "ftp_folder": item.ftp_folder, "place_folder": item.place_folder, "received_at": item.received_at.isoformat(),
         "list_at": (item.last_piece_at or item.received_at).isoformat(),
         "last_message_at": item.last_message_at.isoformat(), "version": item.version, "blind": item.blind,
         "status": report_status(item),
