@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.api.desk import _item
 from app.db import get_db
 from app.events import item_changed
+from app.jobs import now
 from app.models import Audit, Item
 from app.security import Caller, require
 from app.serialize import item_out
@@ -93,17 +94,27 @@ def browse(item_id: uuid.UUID, q: str = Query("", max_length=200), day: date | N
     """The picker: every video of a day (default the story's own) and `days` around it, the likely ones first, then the
     newest. q: only names holding every word. unused: only videos on no story yet."""
     item = _story(db, item_id)
-    centre = day or footage_search.received_day_of(item.received_at)
+    return _browse(db, item, day or footage_search.received_day_of(item.received_at), q, int(days), unused, fresh)
+
+
+@router.get("/camera/videos")
+def browse_new(q: str = Query("", max_length=200), day: date | None = None, days: Literal["0", "1", "3", "7"] = "0",
+               unused: bool = False, fresh: bool = False, caller: Caller = Depends(_review), db: Session = Depends(get_db)):
+    """The same list with no story yet (New story): today's videos unless a day is given, newest first."""
+    _on()
+    return _browse(db, None, day or footage_search.received_day_of(now()), q, int(days), unused, fresh)
+
+
+def _browse(db: Session, item: Item | None, centre: date, q: str, n: int, unused: bool, fresh: bool) -> dict:
     if not date(2020, 1, 1) <= centre <= date(2100, 1, 1):
         raise HTTPException(422, "Bad date.")
-    n = int(days)
     db.rollback()  # no database connection is held while the drive answers
     found = _videos({centre + timedelta(days=x) for x in range(-n, n + 1)}, fresh)
-    level = {h.video.path: h for h in camera_links.hits_for(item, found)}
+    level = {h.video.path: h for h in camera_links.hits_for(item, found)} if item is not None else {}
     wanted = [w for w in (camera.key(w) for w in transliterate(q).split()) if w]
     if wanted or q.strip():
         found = [v for v in found if wanted and all(w in camera.key(v.stem) for w in wanted)]
-    used = camera_links.used_by(db, [v.path for v in found], item.id)
+    used = camera_links.used_by(db, [v.path for v in found], item.id if item is not None else None)
     if unused:
         found = [v for v in found if v.path not in used]
     found.sort(key=lambda v: -(level[v.path].score if v.path in level else 0))  # stable: newest first within a score

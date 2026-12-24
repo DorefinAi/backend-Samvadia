@@ -75,14 +75,14 @@ def remove(db: Session, item: Item, path: str, user_id: uuid.UUID) -> bool:
     return bool(rows)
 
 
-def used_by(db: Session, paths: list[str], but: uuid.UUID) -> dict[str, list[str]]:
+def used_by(db: Session, paths: list[str], but: uuid.UUID | None) -> dict[str, list[str]]:
     """{path: the slugs (or headlines) of the other stories it is already on}."""
     out: dict[str, list[str]] = {}
     if paths:
         for path, slug, headline in db.execute(
                 select(CameraLink.path, Item.slug, Item.headline).join(Item, Item.id == CameraLink.item_id)
-                .where(CameraLink.path.in_(paths), CameraLink.removed_at.is_(None), Item.id != but,
-                       or_(Item.merged_into.is_(None), Item.merged_into != but))
+                .where(CameraLink.path.in_(paths), CameraLink.removed_at.is_(None),
+                       *(() if but is None else (Item.id != but, or_(Item.merged_into.is_(None), Item.merged_into != but))))
                 .order_by(CameraLink.created_at)):
             out.setdefault(path, []).append(slug or (headline or "")[:80] or "a story without a slug")
     return out
