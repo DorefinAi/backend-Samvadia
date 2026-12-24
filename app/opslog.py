@@ -43,6 +43,14 @@ EXIT_WAIT = 5.0
 # in id order, so a reader never sees id N+1 before N is committed and the `after` cursor never skips a line.
 INSERT_LOCK = 730_100_008
 SKIP_LOGGERS = ("sqlalchemy", __name__)
+
+
+def _routine_request(record: logging.LogRecord) -> bool:
+    """httpx writes a line for every request: 9 of 10 lines were polls that went well. Only refused ones are kept."""
+    if record.name != "httpx" or record.levelno > logging.INFO or not isinstance(record.args, tuple) or len(record.args) < 4:
+        return False
+    status = record.args[3]  # 'HTTP Request: %s %s "%s %d %s"'
+    return isinstance(status, int) and status < 400
 REDACTED = "[redacted]"
 
 # --- redaction (contract section 3) --------------------------------------------------------------------------------
@@ -237,7 +245,7 @@ class OpsLogHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            if getattr(_local, "internal", False) or _skipped(record.name):
+            if getattr(_local, "internal", False) or _skipped(record.name) or _routine_request(record):
                 return
             raw = capture(record)
             with self._queue_lock:

@@ -11,7 +11,7 @@ import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from starlette.concurrency import run_in_threadpool
 
 from app.db import SessionLocal
@@ -21,6 +21,7 @@ from app.security import ANY_DESK_PAGE, load_caller
 router = APIRouter(tags=["live updates"])
 POLL_SECONDS = 1.0
 PING_SECONDS = 25.0
+FETCH_MAX = 500  # events read at once
 RECHECK_SECONDS = 15.0  # how often an open stream re-checks the session and permissions
 
 
@@ -65,7 +66,14 @@ def _fetch(app: str | None, after: int) -> list[dict]:
         if app:
             q = q.where(Event.app == app)
         return [{"id": e.id, "app": e.app, "type": e.type, "payload": e.payload}
-                for e in db.scalars(q.order_by(Event.id).limit(500))]
+                for e in db.scalars(q.order_by(Event.id).limit(FETCH_MAX))]
+
+
+def _before(seconds: int) -> int:
+    """The id just before the first event of the last `seconds`."""
+    with SessionLocal() as db:
+        first = db.scalar(select(func.min(Event.id)).where(Event.created_at >= func.now() - text(":s * interval '1 second'").bindparams(s=seconds)))
+        return first - 1 if first is not None else db.scalar(select(func.coalesce(func.max(Event.id), 0)))
 
 
 def _latest_id() -> int:
@@ -74,7 +82,10 @@ def _latest_id() -> int:
 
 
 @router.get("/events")
-async def stream(request: Request, app: str = Query(..., pattern="^(desk|reporter)$")):
+async def stream(request: Request, app: str = Query(..., pattern="^(desk|reporter)$"),
+                 recent: int = Query(0, ge=0, le=120)):
+    """recent: on a first connection, also send the events of the last so many seconds: whatever happened while the page
+    was reading its list, so it need not read the list twice."""
     # Own short session: a stream stays open for hours and must not hold a pooled connection.
     def auth():
         with SessionLocal() as db:
@@ -116,11 +127,16 @@ async def stream(request: Request, app: str = Query(..., pattern="^(desk|reporte
         try:
             yield "retry: 3000\n\n"
             seen = 0
-            if header.isdigit():  # replay what this browser missed
-                for row in await run_in_threadpool(_fetch, app, int(header)):
-                    seen = row["id"]
-                    if visible(row):
-                        yield frame(row)
+            after = int(header) if header.isdigit() else await run_in_threadpool(_before, recent) if recent else None
+            if after is not None:  # replay what this browser missed
+                while rows := await run_in_threadpool(_fetch, app, after):
+                    for row in rows:
+                        seen = row["id"]
+                        if visible(row):
+                            yield frame(row)
+                    if len(rows) < FETCH_MAX or header.isdigit():
+                        break  # all of it; after a break the desk reads its whole list again anyway
+                    after = seen
             checked = pinged = time.monotonic()
             while not await request.is_disconnected():
                 try:
