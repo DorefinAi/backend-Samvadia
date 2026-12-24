@@ -44,7 +44,7 @@ def media_out(m: Media) -> dict:
     # the preview has passed its keep time. message_id groups files under the email/WhatsApp message they came with.
     return {"id": str(m.id), "kind": m.kind, "original_name": m.original_name, "file_name": m.file_name,
             "content_type": m.content_type, "size_bytes": m.size_bytes, "state": m.state, "ftp_path": m.ftp_path,
-            "error": m.error, "received_at": m.received_at.isoformat(),
+            "error": m.error, "left_out": m.left_out_at is not None, "received_at": m.received_at.isoformat(),
             "message_id": str(m.message_id) if m.message_id else None,
             # set when a merge moved the file here: the story it came with (app/services/merge.py)
             "origin_item_id": str(m.origin_item_id) if m.origin_item_id else None,

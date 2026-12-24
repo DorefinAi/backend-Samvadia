@@ -663,7 +663,7 @@ def _no_folder(db: Session, item: Item, district_code: str | None) -> str | None
     if location is not None:
         if item.ftp_folder:
             return None
-        if item.footage_status in ("found", "manual") and item.footage_path and not item.media:
+        if item.footage_status in ("found", "manual") and item.footage_path and all(m.left_out_at for m in item.media):
             return None
     # The drive may be slow: no row lock and no database connection is held while it is read
     story = SimpleNamespace(slug=item.slug, reporter_slug=item.reporter_slug, parsed=dict(item.parsed or {}))
@@ -1025,6 +1025,39 @@ def retry_ftp(item_id: uuid.UUID, caller: Caller = Depends(require("ftp.manage")
     item_changed(db, item)
     db.commit()
     return {"item": item_out(item, desk=True)}
+
+
+class LeftOutIn(BaseModel):
+    media_ids: list[uuid.UUID] = Field(max_length=1000)  # every file of the story that stays out; the others go with it
+
+
+@router.put("/items/{item_id}/media/left-out")
+def leave_out_media(item_id: uuid.UUID, body: LeftOutIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))),
+                    db: Session = Depends(get_db)):
+    """The files the desk took off a story in New story: they stay with their message (nothing is deleted) and are not
+    saved in the story's folder. Only before the story is decided, and never for a file already on the newsroom drive."""
+    item = _item(db, item_id, lock=True, caller=caller)
+    _from(item, UNDECIDED, "changed")
+    out, before = set(body.media_ids), sorted(str(m.id) for m in item.media if m.left_out_at)
+    if out - {m.id for m in item.media}:
+        raise HTTPException(422, "One of these files is not on this story.")
+    for media in item.media:
+        if media.id in out and media.left_out_at is None:
+            if media.state == "on_ftp":
+                raise HTTPException(409, f"{media.original_name or 'This file'} is already saved on the newsroom drive.")
+            if item.intake_state == "uploading":
+                raise HTTPException(409, "The story's files are being saved right now. Try again in a minute.")
+            media.left_out_at = now()
+        elif media.id not in out:
+            media.left_out_at = None
+    after = sorted(str(m.id) for m in item.media if m.left_out_at)
+    if after != before:
+        db.add(Audit(actor_id=caller.user.id, action="item.media_left_out", target_type="item", target_id=str(item.id),
+                     before={"media": before}, after={"media": after}))
+        item_changed(db, item, reporter=False, portal=False)
+    db.commit()
+    db.refresh(item)
+    return {"item": _item_json(db, caller, item)}
 
 
 @router.post("/media/{media_id}/retry")

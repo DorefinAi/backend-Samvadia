@@ -746,6 +746,7 @@ def test_m5_the_downgrade_refuses_while_a_story_is_merged(desk):  # noqa: F811
             if isinstance(logger, logging.Logger):
                 logger.disabled = False
     assert "merged_into" in {c["name"] for c in inspect(app.db.engine).get_columns("items")}  # nothing changed
+    command.upgrade(cfg, "head")  # the newer steps above it had been taken back
     assert _get(desk, b)["review_state"] == "merged"
 
 

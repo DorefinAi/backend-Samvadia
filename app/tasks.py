@@ -113,7 +113,7 @@ def _ftp_upload(db: Session, payload: dict) -> None:
         db.refresh(item)
         if ftp.clean_path(item.ftp_folder) != folder:
             raise RetryLater(5, "the FTP folder was renamed while this upload waited")
-        files = db.scalars(select(Media).where(Media.item_id == item.id, Media.state == "in_storage")
+        files = db.scalars(select(Media).where(Media.item_id == item.id, Media.state == "in_storage", Media.left_out_at.is_(None))
                            .order_by(Media.received_at, Media.created_at)).all()
         remote = _connect_upload(db, item)
         workdir = tempfile.mkdtemp(prefix="vai-")
@@ -173,7 +173,7 @@ def _ftp_upload(db: Session, payload: dict) -> None:
             shutil.rmtree(workdir, ignore_errors=True)
     item = _item(db, payload)
     pending = db.scalar(select(func.count()).select_from(Media).where(
-        Media.item_id == item.id, Media.state.in_(("in_storage", *WAITING_STATES))))
+        Media.item_id == item.id, Media.left_out_at.is_(None), Media.state.in_(("in_storage", *WAITING_STATES))))
     if pending:
         raise RetryLater(15, f"{pending} more file(s) arrived during the upload")
     _drive_back(db, item)  # the files are saved: no longer waiting for the drive
@@ -397,7 +397,7 @@ def _where_to_save(db: Session, item: Item) -> bool:
         if item.footage_status in ("found", "manual") and item.footage_path:
             release_waiting(db, item)  # the footage is there already: the story goes into the feed now
             own = db.scalar(select(func.count()).select_from(Media).where(
-                Media.item_id == item.id, Media.state.in_(("in_storage", *WAITING_STATES))))
+                Media.item_id == item.id, Media.left_out_at.is_(None), Media.state.in_(("in_storage", *WAITING_STATES))))
             if not own:
                 item.intake_state, item.intake_note = "on_ftp", None
                 log.info("slug %s: the reporter's footage is on the FTP (%s); no files of its own to save", item.slug,

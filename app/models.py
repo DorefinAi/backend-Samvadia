@@ -395,6 +395,8 @@ class Media(Base):
     # at this very path is taken as ours on a retry (finished by appending), never one under a name recorded elsewhere.
     ftp_write_path: Mapped[str | None] = mapped_column(Text)
     error: Mapped[str | None] = mapped_column(Text)
+    # The desk took it off the story in New story (0030): it stays with its message and is not saved with the story
+    left_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # A merge moved this file here from that story; an un-merge moves it back (0021). NULL: it came in here.
     origin_item_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("items.id", ondelete="SET NULL"))
     storage_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

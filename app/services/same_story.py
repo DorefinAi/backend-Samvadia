@@ -61,7 +61,7 @@ def _slug_day(row) -> tuple[str, date]:
 def _rows(db: Session, org_id: uuid.UUID, *where) -> list:
     """The stories a merge would take, without their text."""
     files = (select(func.count()).select_from(Media)
-             .where(Media.item_id == Item.id, Media.state.not_in(("failed", "skipped"))).scalar_subquery())
+             .where(Media.item_id == Item.id, Media.state.not_in(("failed", "skipped")), Media.left_out_at.is_(None)).scalar_subquery())
     joined, copy = Item.__table__.alias("joined"), Item.__table__.alias("copy")
     return db.execute(select(
         Item.id, Item.version, Item.source, Item.kind, Item.reporter_id, Item.sender_contact, Item.received_at, Item.headline, Item.slug,
