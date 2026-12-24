@@ -3,6 +3,7 @@ FTP footage (recheck, set by hand, read-only browse), the "+ New story" form and
 import asyncio
 import logging
 import re
+import shutil
 import threading
 import unicodedata
 import uuid
@@ -2234,3 +2235,38 @@ def activity(limit: int = Query(50, le=200), caller: Caller = Depends(require("d
                           "actor_id": str(a.actor_id) if a.actor_id else None, "actor": a.actor,
                           "at": a.created_at.isoformat()}
                          for a in rows]}
+@router.get("/feed-now")
+def feed_now(caller: Caller = Depends(require("feed.view", ("page.feed",))), db: Session = Depends(get_db)):
+    """The feed page: the very document Octopus is given now (its address, which is secret, left out), when Octopus last
+    read it, and the newest stories with their headline. The document itself is for super admins, as on the desk."""
+    from app.api.feed import current_stories
+    from app.services.rss import build_feed
+
+    s = get_settings()
+    current = current_stories(db)
+    rows = db.execute(select(Story, Item.headline, Item.priority, collected_at_subquery().label("collected_at"))
+                      .join(Item, Item.id == Story.item_id).where(Item.org_id == caller.user.org_id)
+                      .order_by(Story.created_at.desc()).limit(200)).all()
+    listed = {c["guid"] for c in current}
+    last_ok = db.scalar(select(func.max(FeedLog.at)).where(FeedLog.status.in_((200, 304))))
+    xml = build_feed(current, self_url="(hidden)", link_base=s.feed_link_base, title=s.feed_title).decode("utf-8") \
+        if caller.user.role == "super_admin" else None
+    return {"xml": xml,
+            "count": len(current), "last_read_at": last_ok.isoformat() if last_ok else None,
+            "stories": [{**story_out(story, collected), "headline": headline, "priority": priority, "in_feed": story.guid in listed}
+                        for story, headline, priority, collected in rows]}
+
+
+@router.get("/drive")
+def drive_space(caller: Caller = Depends(require("desk.view", ("page.ftp",))), db: Session = Depends(get_db)):
+    """Whether the newsroom drive answers, and its free space. No path is given."""
+    db.rollback()  # no database connection is held while a slow drive answers
+    folder = get_settings().newsroom_drive_dir.strip()
+    try:
+        space = shutil.disk_usage(folder) if folder else None
+    except OSError as e:
+        log.warning("newsroom drive not readable: %s", type(e).__name__)
+        space = None
+    return {"connected": space is not None, "free_bytes": space.free if space else None, "total_bytes": space.total if space else None}
+
+

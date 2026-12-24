@@ -42,16 +42,7 @@ def feed(feed_secret: str, request: Request):
         return Response(status_code=404)
 
     with session_scope() as db:
-        query = select(Story).where(Story.state == "ready")
-        since = feed_since()
-        if since is not None:  # a new feed address: only what went live after the move
-            query = query.where(Story.published_at >= since)
-        if s.feed_daily:
-            last_read = db.scalar(select(func.max(FeedLog.at)).where(FeedLog.status.in_((200, 304))))
-            query = query.where(Story.published_at >= day_start(datetime.now(timezone.utc), last_read))
-        rows = db.scalars(query.order_by(Story.published_at.desc()).limit(s.feed_limit)).all()
-        stories = [{"title": r.title, "description": r.description, "district": r.district, "guid": r.guid,
-                    "slug": r.slug, "published_at": r.published_at} for r in rows]
+        stories = current_stories(db)
 
     body = build_feed(stories, self_url=str(request.url), link_base=s.feed_link_base, title=s.feed_title)
     etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
@@ -65,6 +56,21 @@ def feed(feed_secret: str, request: Request):
     # A HEAD carries no stories: logged as 204, so it never counts as Octopus having read them
     _log(ip, 204 if request.method == "HEAD" else 200, len(stories), agent)
     return Response(content=body, media_type="application/rss+xml; charset=utf-8", headers=headers)
+
+
+def current_stories(db) -> list[dict]:
+    """What the feed holds right now, newest first."""
+    s = get_settings()
+    query = select(Story).where(Story.state == "ready")
+    since = feed_since()
+    if since is not None:  # a new feed address: only what went live after the move
+        query = query.where(Story.published_at >= since)
+    if s.feed_daily:
+        last_read = db.scalar(select(func.max(FeedLog.at)).where(FeedLog.status.in_((200, 304))))
+        query = query.where(Story.published_at >= day_start(datetime.now(timezone.utc), last_read))
+    rows = db.scalars(query.order_by(Story.published_at.desc()).limit(s.feed_limit)).all()
+    return [{"title": r.title, "description": r.description, "district": r.district, "guid": r.guid,
+             "slug": r.slug, "published_at": r.published_at} for r in rows]
 
 
 def day_start(now: datetime, last_read: datetime | None) -> datetime:
