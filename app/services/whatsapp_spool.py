@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -21,6 +22,17 @@ log = logging.getLogger("whatsapp_spool")
 _MAX_PER_RUN = 200
 _MAX_TRIES = 20  # a delivery that fails this many runs in a row is set aside in bad/, so it cannot block the ones behind it
 _tries: dict[str, int] = {}
+_name_lock = threading.Lock()
+_last_ns = 0
+
+
+def _next_ns() -> int:
+    """The time in ns, always later than the last one given: the Windows clock stands still for up to 15 ms, and
+    deliveries of one such moment would be stored in any order."""
+    global _last_ns
+    with _name_lock:
+        _last_ns = max(time.time_ns(), _last_ns + 1)
+        return _last_ns
 
 
 def spool(raw: bytes) -> Path:
@@ -28,8 +40,8 @@ def spool(raw: bytes) -> Path:
     sorts by arrival time, so deliveries are stored in the order they came."""
     folder = Path(get_settings().whatsapp_spool_dir)
     folder.mkdir(parents=True, exist_ok=True)
-    # the uuid tail: two identical deliveries in one clock tick never share a name
-    name = f"{time.time_ns()}_{hashlib.sha256(raw).hexdigest()[:10]}_{uuid.uuid4().hex[:6]}.json"
+    # the uuid tail: it never shares a name with a file another process wrote
+    name = f"{_next_ns()}_{hashlib.sha256(raw).hexdigest()[:10]}_{uuid.uuid4().hex[:6]}.json"
     tmp = folder / f".{name}.{uuid.uuid4().hex}.tmp"
     with open(tmp, "wb") as f:
         f.write(raw)
