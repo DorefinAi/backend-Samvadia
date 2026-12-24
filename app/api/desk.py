@@ -2014,6 +2014,7 @@ def kill(item_id: uuid.UUID, caller: Caller = Depends(require("feed.manage")), d
     is a message to the desk; it needs a wire rule ('Title contains KILL' -> colour grey, tag KILL)."""
     item = _item(db, item_id, lock=True, caller=caller)
     _published(db, item)
+    entries = [e for e in entries if e.is_dir or not footage.skipped(e.name)]
     story = create_story(db, item, caller.user, "kill")
     db.add(Audit(actor_id=caller.user.id, action="story.kill", target_type="item", target_id=str(item.id),
                  after=story_out(story)))

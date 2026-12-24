@@ -81,7 +81,7 @@ def search(lister: footage.Lister, district: District, *, dates: set[date], quer
     for container, _kind in containers:
         for e in lister.entries(container):
             path = posixpath.join(container, e.name)
-            if e.name.endswith(footage.SKIP_SUFFIXES):
+            if footage.skipped(e.name):
                 continue
             # Date folders are never stories. Other folders are offered even when the walk also looks inside them:
             # a folder without digits in a month folder may be a tehsil or a story, and the name cannot tell.

@@ -54,7 +54,9 @@ MAX_DEPTH = 5
 MIN_PREFIX = 12  # a prefix match needs at least this many key characters on the shorter side
 FUZZY_MIN = 0.75
 FUZZY_MARGIN = 0.08
-SKIP_SUFFIXES = (".part",)
+# Uploads under way, and what the editing software (sound waves, seek points), phones and Windows leave beside the footage:
+# "clip.mp4.ewc2" is the sound wave of clip.mp4 (owner, 24 Dec 2026: not footage, neither listed nor counted)
+SKIP_SUFFIXES = (".part", ".ewc2", ".ese2", ".nomedia", "thumbs.db", "desktop.ini", ".ds_store")
 
 
 # --- reading folder names -------------------------------------------------------------------------
@@ -299,15 +301,19 @@ def _file_out(name: str, e: ftp.Entry) -> dict:
             "modified": e.modified.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if e.modified else None}
 
 
+def skipped(name: str) -> bool:
+    return name.lower().endswith(SKIP_SUFFIXES)
+
+
 def list_files(lister: Lister, path: str) -> list[dict]:
     """Files in a story folder and one level of subfolders, as {name, size, modified}."""
     out = []
     for e in lister.entries(path):
-        if e.name.endswith(SKIP_SUFFIXES):
+        if skipped(e.name):
             continue
         if e.is_dir:
             for sub in lister.entries(posixpath.join(path, e.name)):
-                if not sub.is_dir and not sub.name.endswith(SKIP_SUFFIXES):
+                if not sub.is_dir and not skipped(sub.name):
                     out.append(_file_out(f"{e.name}/{sub.name}", sub))
         else:
             out.append(_file_out(e.name, e))
@@ -375,7 +381,7 @@ def find(lister: Lister, district: District, key: str, *, received: datetime, pa
 
     # Loose files in a day folder, named with the slug (ALWER)
     for path, _kind in containers:
-        hits = [e for e in lister.entries(path) if not e.is_dir and not e.name.endswith(SKIP_SUFFIXES)
+        hits = [e for e in lister.entries(path) if not e.is_dir and not skipped(e.name)
                 and (sk := loose_key(match_key(_stem(e.name)))) and (sk.startswith(loose) or _prefix(sk, loose))]
         if hits:
             files = sorted((_file_out(e.name, e) for e in hits), key=lambda f: f["name"])
