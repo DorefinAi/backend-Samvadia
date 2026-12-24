@@ -1953,6 +1953,44 @@ def _iso(dt: datetime | None) -> str | None:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if dt else None
 
 
+class PickedIn(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    refresh: bool = False  # just picked, not asked again: failed and expired previews are made again
+
+
+@router.post("/footage/files")
+def picked_footage(body: PickedIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))),
+                   db: Session = Depends(get_db)):
+    """The files of a folder (or the one file) picked in New story, before the story exists, as a story's own footage is
+    shown. Their previews are queued; the form asks again while some are pending (the folder's listing is then cached).
+    Nothing is saved on a story, and the FTP is only read."""
+    path = _safe_path(body.path)
+    if footage.under_district(path, district_service.load(db)) is None or path.count("/") < 2:
+        raise HTTPException(422, "Pick a folder or file inside a district folder.")
+    db.commit()  # nothing held while the FTP answers
+    remote = footage_search.LazyRemote(_connect)
+    try:
+        with footage_search.slot():
+            try:
+                match = footage.files_at(footage.Lister(remote), path)
+            finally:
+                remote.close()
+    except footage_search.Busy:
+        raise HTTPException(503, "Too many footage searches at once. Try again in a moment.")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(502, f"Reading the FTP server failed: {type(e).__name__}.")
+    if match is None:
+        raise HTTPException(422, f"{path} is not on the FTP server.")
+    picked = footage_previews.Picked(match.path, match.files)
+    footage_previews.queue(db, picked, refresh=body.refresh)
+    db.commit()
+    out = {"status": "manual", "path": match.path, "files": list(match.files), "bytes": match.bytes,
+           "checked_at": None, "wait_until": None}
+    return {"footage": footage_previews.annotate(out, picked, footage_previews.rows_for(db, [picked]))}
+
+
 @router.get("/ftp/browse")
 def browse_ftp(path: str = Query("/", max_length=1000),
                caller: Caller = Depends(require("desk.review", ("page.inbox",))), db: Session = Depends(get_db)):
@@ -1976,6 +2014,7 @@ def browse_ftp(path: str = Query("/", max_length=1000),
         remote.close()
     if path == "/":
         entries = [e for e in entries if e.is_dir and e.name in allowed_tops]
+    entries = [e for e in entries if e.is_dir or not footage.skipped(e.name)]
     entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
     return {"path": path, "entries": [{"name": e.name, "dir": e.is_dir, "size": e.size, "modified": _iso(e.modified)}
                                       for e in entries]}
@@ -2014,7 +2053,6 @@ def kill(item_id: uuid.UUID, caller: Caller = Depends(require("feed.manage")), d
     is a message to the desk; it needs a wire rule ('Title contains KILL' -> colour grey, tag KILL)."""
     item = _item(db, item_id, lock=True, caller=caller)
     _published(db, item)
-    entries = [e for e in entries if e.is_dir or not footage.skipped(e.name)]
     story = create_story(db, item, caller.user, "kill")
     db.add(Audit(actor_id=caller.user.id, action="story.kill", target_type="item", target_id=str(item.id),
                  after=story_out(story)))

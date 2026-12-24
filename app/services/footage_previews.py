@@ -115,7 +115,7 @@ def safe_name(name: str) -> bool:
     return len(parts) <= 2 and all(p not in ("", ".", "..") for p in parts)
 
 
-def full_path(item: Item, name: str) -> str | None:
+def full_path(item: "Item | Picked", name: str) -> str | None:
     """The FTP path of one of the item's footage files, or None for a name that is not safe_name. A desk pick of a
     single file stores the file itself as footage_path (and its name as the only file); otherwise footage_path is
     the folder the names are in."""
@@ -129,6 +129,15 @@ def full_path(item: Item, name: str) -> str | None:
 
 
 @dataclass(frozen=True)
+class Picked:
+    """A folder or file picked for a story that does not exist yet (New story): read like an item's hand-picked footage."""
+    footage_path: str
+    footage_files: list
+    footage_status: str = "manual"
+    id: None = None
+
+
+@dataclass(frozen=True)
 class FootageFile:
     name: str
     path: str
@@ -139,7 +148,7 @@ class FootageFile:
     wanted: bool  # an image/video within FOOTAGE_PREVIEW_MAX_FILES: it gets a thumbnail
 
 
-def files_of(item: Item) -> list[FootageFile]:
+def files_of(item: Item | Picked) -> list[FootageFile]:
     """Every footage file of the item, in footage_files order, with its key and kind (unsafe names left out)."""
     if item.footage_status not in ACTIVE or not item.footage_path:
         return []
@@ -159,7 +168,7 @@ def files_of(item: Item) -> list[FootageFile]:
     return out
 
 
-def rows_for(db: Session, items: list[Item]) -> dict[str, FootagePreview]:
+def rows_for(db: Session, items: list[Item | Picked]) -> dict[str, FootagePreview]:
     """The footage_previews rows of these items' files: one query for a page of items."""
     keys = {f.key for item in items for f in files_of(item) if f.wanted}
     if not keys:
@@ -196,7 +205,7 @@ def progress(files: list[FootageFile], rows: dict[str, FootagePreview], at: date
             "expired": states.count("expired")}
 
 
-def annotate(out: dict, item: Item, rows: dict[str, FootagePreview]) -> dict:
+def annotate(out: dict, item: Item | Picked, rows: dict[str, FootagePreview]) -> dict:
     """Add the preview fields to footage_out(item): each file gains key, kind, width, height, duration_seconds,
     thumb_url, preview_url and preview_state; the footage gains previews {done, total, expired}."""
     at = _now()
@@ -209,7 +218,7 @@ def annotate(out: dict, item: Item, rows: dict[str, FootagePreview]) -> dict:
             decorated.append(entry)
             continue
         row = rows.get(f.key) if f.wanted else None
-        base = f"/items/{item.id}/footage/{f.key}"
+        base = f"/items/{item.id}/footage/{f.key}" if item.id else f"/media/footage/{f.key}"
         decorated.append({
             **entry, "key": f.key, "kind": f.kind,
             "width": row.width if row else None, "height": row.height if row else None,
@@ -244,7 +253,19 @@ def _redo(row: FootagePreview, at: datetime) -> bool:
     return _expired(row, at)
 
 
-def queue(db: Session, item: Item, *, refresh: bool = False) -> int:
+PICKED_AT_ONCE = 6  # folders picked in New story waiting for previews: they never pile up in front of the stories' own
+
+
+def _picked_waiting(db: Session, but: str) -> int:
+    """Picked folders whose job is still to do, this one left out."""
+    from app.models import Job
+
+    return db.scalar(select(func.count()).select_from(Job).where(
+        Job.type == JOB, Job.status.in_(("pending", "running")), Job.dedupe_key.like(f"{JOB}:picked:%"),
+        Job.dedupe_key != but)) or 0
+
+
+def queue(db: Session, item: Item | Picked, *, refresh: bool = False) -> int:
     """Mark the item's wanted files that need work as pending and queue the job, in the caller's transaction.
     New or changed files (a new key) always; refresh (the desk's re-check or pick) also redoes failed and expired
     ones. Returns how many files are pending. An unchanged, finished list queues nothing."""
@@ -259,6 +280,16 @@ def queue(db: Session, item: Item, *, refresh: bool = False) -> int:
     pending = sorted({f.key for f in new} | set(redo) | {k for k, r in rows.items() if r.state == "pending"})
     if not pending:
         return 0
+    if item.id:
+        # The dedupe key names the pending set: a job already running for this item may have read the list before the
+        # new files came, so a new set gets its own run (the per-file lock keeps the two from doing a file twice)
+        named, payload = [str(item.id), *pending], {"item_id": str(item.id)}
+    else:
+        # The whole set: New story asks again while the job runs, and what is left shrinks each time
+        names = {f.name for f in files}
+        named = ["picked", *sorted(f.key for f in files)]
+        payload = {"path": item.footage_path, "files": [e for e in item.footage_files if e.get("name") in names]}
+    dedupe = f"{JOB}:{named[0]}:{hashlib.sha1(','.join(named[1:]).encode()).hexdigest()[:12]}"
     if new:
         db.execute(insert(FootagePreview).values([
             {"key": f.key, "path": f.path, "size": f.size, "modified": f.modified, "kind": f.kind, "state": "pending"}
@@ -269,10 +300,9 @@ def queue(db: Session, item: Item, *, refresh: bool = False) -> int:
                    .execution_options(synchronize_session="fetch"))
     from app.jobs import enqueue  # late: keeps this module light for serialize
 
-    # The dedupe key names the pending set: a job already running for this item may have read the list before the
-    # new files came, so a new set gets its own run (the per-file lock keeps the two from doing a file twice)
-    digest = hashlib.sha1(",".join(pending).encode()).hexdigest()[:12]
-    enqueue(db, JOB, {"item_id": str(item.id)}, dedupe_key=f"{JOB}:{item.id}:{digest}")
+    if not item.id and _picked_waiting(db, dedupe) >= PICKED_AT_ONCE:
+        return len(pending)  # still pending: New story asks again, and so does the story's own job once it is sent
+    enqueue(db, JOB, payload, dedupe_key=dedupe)
     return len(pending)
 
 
@@ -646,7 +676,9 @@ def delete_kept(keys: list[str]) -> None:
         remote.close()
 
 
-def _emit(db: Session, item_id: uuid.UUID | str, files: list[FootageFile]) -> None:
+def _emit(db: Session, item_id: uuid.UUID | str | None, files: list[FootageFile]) -> None:
+    if item_id is None:
+        return  # picked for a story not made yet: New story asks by itself
     rows = {r.key: r for r in db.scalars(select(FootagePreview).where(
         FootagePreview.key.in_([f.key for f in files if f.wanted] or [""])))}
     emit(db, "desk", "footage.preview", {"item_id": str(item_id), **progress(files, rows)})
@@ -663,7 +695,7 @@ def _ftp_down(error: NoConnection) -> Exception:
     return GiveUp(f"FTP unavailable for {get_settings().footage_preview_retry_hours:g} h: {error}")
 
 
-def run(db: Session, item_id: uuid.UUID | str) -> None:
+def run(db: Session, item_id: uuid.UUID | str | None, picked: Picked | None = None) -> None:
     """Make the item's pending files, one at a time, each committed on its own. Re-reads the item before each
     file, so files added meanwhile are made too and a cleared pick stops the run. Stops after
     FOOTAGE_PREVIEW_JOB_SECONDS and continues as a new run (RetryLater); between and within files it refreshes the
@@ -676,11 +708,11 @@ def run(db: Session, item_id: uuid.UUID | str) -> None:
     workdir = tempfile.mkdtemp(prefix="vai-footage-")
     tried: set[str] = set()
     busy = made = 0
-    item: Item | None = None
+    item: Item | Picked | None = None
     try:
         while True:
             db.rollback()  # nothing held between files; fresh rows each time
-            item = db.get(Item, item_id, populate_existing=True)
+            item = picked or db.get(Item, item_id, populate_existing=True)
             if item is None:
                 return
             files = files_of(item)
@@ -724,10 +756,10 @@ def run(db: Session, item_id: uuid.UUID | str) -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-def failed(db: Session, item_id: uuid.UUID | str, error: str) -> int:
+def failed(db: Session, item_id: uuid.UUID | str | None, error: str, picked: Picked | None = None) -> int:
     """The job's on_failure (its last attempt failed, or the FTP stayed down): the item's files still pending are
     marked failed with the reason, so the desk stops waiting. Returns how many."""
-    item = db.get(Item, item_id)
+    item = picked or db.get(Item, item_id)
     if item is None:
         return 0
     files = files_of(item)

@@ -41,6 +41,7 @@ PREVIEW_CACHE = "private, max-age=3600"
 THUMB_LINK_SECONDS = 600
 PREVIEW_LINK_SECONDS = 3600
 _desk_view = require("desk.view", ("page.inbox",))
+_desk_review = require("desk.review", ("page.inbox",))
 
 
 def _media(db: Session, media_id: uuid.UUID) -> Media:
@@ -126,6 +127,35 @@ def original(media_id: uuid.UUID, caller: Caller = Depends(_desk_view), db: Sess
     return FileResponse(path, media_type=originals.PDF if pdf else "application/octet-stream", filename=name,
                         content_disposition_type="inline" if pdf else "attachment",
                         headers={"Cache-Control": PREVIEW_CACHE, "X-Content-Type-Options": "nosniff"})
+
+
+# --- a folder picked in New story, before there is an item ---------------------------------------------------
+
+def _picked_row(db: Session, key: str) -> FootagePreview:
+    row = db.get(FootagePreview, key) if footage_previews.KEY_RE.fullmatch(key) else None
+    if row is None:
+        raise HTTPException(404, "File not found.")
+    return row
+
+
+@router.get("/footage/{key}/thumb")
+def picked_thumb(key: str, caller: Caller = Depends(_desk_review), db: Session = Depends(get_db)):
+    """Any footage file's still, by its key: only for who may browse every district folder anyway (GET /desk/ftp/browse)."""
+    stored = _picked_row(db, key).thumb_key
+    db.close()  # as footage_thumb: no database connection held while the FTP answers
+    if not stored:
+        raise HTTPException(404, "No thumbnail for this file.")
+    return _serve(stored, "image/jpeg", THUMB_CACHE, THUMB_LINK_SECONDS)
+
+
+@router.get("/footage/{key}/preview")
+def picked_preview(key: str, caller: Caller = Depends(_desk_review), db: Session = Depends(get_db)):
+    row = _picked_row(db, key)
+    if not footage_previews.preview_live(row):
+        raise HTTPException(404, "No preview for this file, or it has expired.")
+    stored = row.preview_key
+    db.close()
+    return _serve(stored, preview_content_type(stored), PREVIEW_CACHE, PREVIEW_LINK_SECONDS)
 
 
 # --- FTP footage ------------------------------------------------------------------------------------

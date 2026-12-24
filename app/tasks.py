@@ -1134,14 +1134,19 @@ def desk_media_previews(db: Session, payload: dict) -> None:
         shutil.rmtree(workdir, ignore_errors=True)
 
 
+def _picked(payload: dict) -> footage_previews.Picked | None:
+    """A folder picked in New story, before there is an item."""
+    return footage_previews.Picked(payload["path"], payload["files"]) if "path" in payload else None
+
+
 def make_footage_previews(db: Session, payload: dict) -> None:
     """Thumbnails and 480p clips of one item's FTP footage, one file at a time (queue "previews")."""
-    footage_previews.run(db, payload["item_id"])
+    footage_previews.run(db, payload.get("item_id"), _picked(payload))
 
 
 def footage_previews_failed(db: Session, payload: dict, error: str) -> None:
     """The job gave up (last attempt, or the FTP stayed down): its files still pending are marked failed."""
-    footage_previews.failed(db, payload["item_id"], error)
+    footage_previews.failed(db, payload.get("item_id"), error, _picked(payload))
 
 
 def cleanup(db: Session, payload: dict) -> None:

@@ -23,7 +23,7 @@ from app.services.slug import IST
 from app.services.translit import has_devanagari, transliterate
 
 log = logging.getLogger("footage")
-MAX_RESULTS = 50
+MAX_RESULTS = 200
 # Searches at once in one API process. The newsroom FTP account is shared with the footage scanner and the uploader,
 # and a desk typing fast sends a search per pause: more than this wait, then get a 503.
 MAX_PARALLEL_SEARCHES = 2
