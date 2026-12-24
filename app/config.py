@@ -146,9 +146,9 @@ class Settings(BaseSettings):
     whatsapp_merge_seconds: int = 0
 
     # The desk's decisions, comma-separated codes of decision_actions. Owner, 2 Dec 2026: only approve (send to
-    # Octopus) and reject (with a reason); a duplicate is the reject reason "duplicate". The others (hold,
-    # needs_more, duplicate, reopen) are refused with 409 until listed here again.
-    desk_actions: str = "approve,reject"
+    # Octopus) and reject (with a reason); a duplicate is the reject reason "duplicate". 24 Dec 2026: reopen too, so a
+    # reject can be undone. The others (hold, needs_more, duplicate) are refused with 409 until listed here again.
+    desk_actions: str = "approve,reject,reopen"
 
     # Octopus RSS feed: GET /feed/{FEED_SECRET}/feed.xml. Empty secret = feed off.
     feed_secret: str = ""

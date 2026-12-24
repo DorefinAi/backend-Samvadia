@@ -1,5 +1,5 @@
 """The desk as the owner set it on 2 Dec 2026: approve (send to Octopus) and reject (with a reason) only.
-Hold, send back, duplicate and reopen are refused with 409 and left out of /desk/meta; a duplicate is rejected with
+A reject can be undone (24 Dec 2026). Hold, send back and duplicate are refused with 409 and left out of /desk/meta; a duplicate is rejected with
 the reason "duplicate". Real API, migrations and Postgres."""
 import pytest
 
@@ -7,7 +7,7 @@ from tests.integration.test_desk_decisions import _decisions, _story, desk  # no
 
 
 @pytest.mark.parametrize("path, body", [
-    ("hold", {}), ("send-back", {"note": "more"}), ("reopen", {}), ("duplicate", {"duplicate_of": None}),
+    ("hold", {}), ("send-back", {"note": "more"}), ("duplicate", {"duplicate_of": None}),
 ])
 def test_the_other_actions_are_switched_off(desk, path, body):  # noqa: F811
     iid = _story()
@@ -19,9 +19,9 @@ def test_the_other_actions_are_switched_off(desk, path, body):  # noqa: F811
     assert _decisions(iid) == []
 
 
-def test_meta_lists_approve_and_reject_only(desk):  # noqa: F811
+def test_meta_lists_approve_reject_and_its_undo(desk):  # noqa: F811
     actions = [a["code"] for a in desk.get("/desk/meta").json()["actions"]]
-    assert actions == ["approve", "reject"]
+    assert set(actions) == {"approve", "reject", "reopen"}
 
 
 def test_a_duplicate_is_a_reject_with_the_duplicate_reason(desk):  # noqa: F811
@@ -29,8 +29,9 @@ def test_a_duplicate_is_a_reject_with_the_duplicate_reason(desk):  # noqa: F811
     item = desk.post(f"/desk/items/{iid}/reject", json={"reason": "duplicate"}).json()["item"]
     assert (item["review_state"], item["reject_reason"]) == ("rejected", "duplicate")
     assert [d[:2] for d in _decisions(iid)] == [("reject", "duplicate")]
-    # decided for good: no reopen
-    assert desk.post(f"/desk/items/{iid}/reopen", json={}).status_code == 409
+    back = desk.post(f"/desk/items/{iid}/reopen", json={})
+    assert back.status_code == 200 and back.json()["item"]["review_state"] == "pending"
+    assert desk.post(f"/desk/items/{iid}/reopen", json={}).status_code == 409  # nothing to undo
 
 
 def test_a_story_left_held_or_sent_back_can_still_be_decided(desk):  # noqa: F811

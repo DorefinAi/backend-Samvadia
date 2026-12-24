@@ -158,15 +158,15 @@ Every request sends cookies (`credentials: "include"`). Every POST, PATCH, PUT a
 | Desk pick-lists | `GET /desk/meta` (decision actions, reject and approve reasons with `label_en` / `label_hi`, review states, story types, categories, priorities), `GET /desk/locations` (locations, plus the same codes without labels) |
 | Desk fetch history | `GET /desk/fetch-runs` (what each WhatsApp or Outlook pull added) |
 | Feed page (admin only) | `GET /desk/stories?item_id=` (state, `collected_at`), `POST /desk/items/{id}/publish-update` and `.../kill`, `GET /desk/feed-log` |
-| Desk decisions | `POST /desk/items/{id}/approve {approve_reason?, importance? 1-5, note?}` and `.../reject {reason, note?}` (`other` needs a note; a duplicate is reason `duplicate`). Both also take `seconds_on_item` or `opened_at`; the reject body is required. 409 when the story is in the wrong state. `.../hold`, `.../send-back`, `.../duplicate` and `.../reopen` exist but answer 409 while `DESK_ACTIONS` leaves them out (default `approve,reject`) |
+| Desk decisions | `POST /desk/items/{id}/approve {approve_reason?, importance? 1-5, note?}` and `.../reject {reason, note?}` (`other` needs a note; a duplicate is reason `duplicate`). Both also take `seconds_on_item` or `opened_at`; the reject body is required. 409 when the story is in the wrong state. `.../hold`, `.../send-back` and `.../duplicate` exist but answer 409 while `DESK_ACTIONS` leaves them out (default `approve,reject,reopen`); `.../reopen` undoes a reject. Approve with `confirmed: []` answers 409 `check_first` {problems: [{code, message}]} (`files_failed`, `same_slug`, `slug_district`) until each code is in `confirmed`; `place` = a place folder of the district (`GET /desk/districts`: places) |
 | Desk retries | `POST /desk/items/{id}/retry-ftp` (admin), `POST /desk/media/{id}/retry`, `POST /desk/refresh` |
 | Access page | `GET/POST /admin/users`, `PATCH /admin/users/{id}` |
 | Live updates | `new EventSource(API + "/events?app=desk", {withCredentials: true})`, or `app=reporter` |
 
 Sources are `portal`, `outlook` and `whatsapp`. Priorities are `normal`, `high` and `breaking`.
 The desk has two decisions (owner, 2 Dec 2026): approve and reject, both from `pending`, `held` or `sent_back` (the
-last two only exist from before). Approved and rejected are final: an approved story is updated or killed in the feed.
-With hold, send-back, duplicate and reopen switched on again in `DESK_ACTIONS`: hold only from `pending`; send-back and
+last two only exist from before). Approved is final, a reject can be undone: an approved story is updated or killed in the feed.
+With hold, send-back and duplicate switched on again in `DESK_ACTIONS`: hold only from `pending`; send-back and
 duplicate from `pending` or `held`; reopen takes `rejected`, `held`, `sent_back` or `duplicate` back to `pending`.
 The 13 reject reasons are `duplicate`, `not_newsworthy`, `pr_puff`, `routine_event`, `unverified`, `no_visuals`,
 `incomplete`, `wrong_beat`, `too_late`, `legal_risk`, `communal_risk`, `quality` and `other`.
