@@ -611,7 +611,8 @@ def meta(caller: Caller = Depends(require("desk.view", ("page.inbox",))), db: Se
             "max_seconds_on_item": MAX_SECONDS_ON_ITEM, "brain": _brain_meta(),
             "district": {"suggest": get_settings().district_suggest_enabled,
                          "at_approve": get_settings().district_at_approve,
-                         "no_district": not get_settings().save_in_districts_only}}
+                         "no_district": not get_settings().save_in_districts_only},
+            "camera": camera.enabled()}
 
 
 NO_DISTRICT_REFUSED = "Pick a district: nothing is saved outside the district folders."
@@ -1799,8 +1800,7 @@ def _apply_footage_pick(db: Session, item: Item, match: footage.Match) -> None:
 @router.post("/items/{item_id}/footage/recheck")
 def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.review")),
                     db: Session = Depends(get_db)):
-    """Run the matcher now, without the listing cache. A not_found story is reopened for another
-    FOOTAGE_WAIT_HOURS. A manual pick is re-listed (files keep arriving)."""
+    """Run the matcher now, without the listing cache, and look for another FOOTAGE_WAIT_HOURS from now. A manual pick is re-listed (files keep arriving)."""
     item = _item(db, item_id, lock=True, caller=caller)
     if item.footage_status != "manual" and not footage.eligible(item):
         reason = ("it is not a story" if item.kind != "story" else "it has no district" if item.district is None
@@ -1808,7 +1808,7 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
                   else "it has no reporter slug")
         raise HTTPException(409, f"Nothing to look for: {reason}. Pick the footage by hand instead.")
     if item.footage_status in ("not_found", "not_checked"):
-        item.footage_status, item.footage_wait_until = "waiting", now() + footage.wait_hours()
+        item.footage_status = "waiting"
     checked = (item.footage_status, item.footage_path)  # what this check is computed for
     db.commit()
     remote = _connect()
@@ -1919,6 +1919,8 @@ def _search_footage(db: Session, code: str, *, dates, days: int, q: str, hint: s
     db.commit()  # nothing held while the FTP answers
     remote = footage_search.LazyRemote(_connect)  # logs in only if a folder is not in the listing cache
     try:
+    if item.footage_status != "manual":  # the search starts over: often for the first minutes, then up to FOOTAGE_WAIT_HOURS
+        item.footage_wait_until = now() + footage.wait_hours()
         with footage_search.slot():
             try:
                 lister = footage.Lister(remote, ttl=0 if fresh else None)
