@@ -260,6 +260,8 @@ class Item(Base):
     slug: Mapped[str | None] = mapped_column(String(160))  # not unique: one slug, one FTP folder (160 since 0021)
     slug_edited: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
     ftp_folder: Mapped[str | None] = mapped_column(Text)
+    # The place folder inside the district's folder (a key of locations.folder_rules.places), picked at Approve
+    place_folder: Mapped[str | None] = mapped_column(Text)
     # Portal v2 stories are saved on arrival, before the desk decides, in Vartamaan_DND laid out like the district's own
     # folders (0023); the approve step then leaves them where they are.
     arrival_save: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"), default=False)
@@ -312,6 +314,8 @@ class Item(Base):
                                                 default="not_checked")
     footage_path: Mapped[str | None] = mapped_column(Text)
     footage_files: Mapped[list] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list)
+    # {"path": footage_path, "names": [...]}: files the desk took off the story. Counts only while the path is the same
+    footage_left_out: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     footage_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0", default=0)
     footage_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     footage_wait_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -603,7 +607,8 @@ class Location(Base):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"), default=True)
     aliases: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, server_default=text("'{}'"), default=list)
     ftp_folder: Mapped[str | None] = mapped_column(Text)  # the district's top folder on the newsroom FTP
-    # Optional matcher overrides, e.g. {"containers": false} or {"max_depth": 5}; see app/services/footage.py
+    # Optional matcher overrides, e.g. {"containers": false} or {"max_depth": 5}; see app/services/footage.py;
+    # {"places": {folder: name}}: places with a folder of their own inside the district's (app/services/save_place.py)
     folder_rules: Mapped[dict | None] = mapped_column(JSONB)
 
 

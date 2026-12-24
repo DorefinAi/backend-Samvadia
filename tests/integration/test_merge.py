@@ -478,6 +478,22 @@ def test_footage_files_are_combined_without_repeats_unless_picked_by_hand(desk):
     assert [f["name"] for f in foot["files"]] == ["a.mp4"] and foot["status"] == "manual"
 
 
+def test_footage_taken_off_stays_off_after_a_merge(desk):  # noqa: F811
+    rid = _reporter()
+    path = "/Jaipur/DEC/081226/BUS"
+    files = [{"name": "a.mp4", "size": 10, "modified": None}, {"name": "b.mp4", "size": 7, "modified": None}]
+    a = _story("one", minutes_ago=30, reporter_id=rid)
+    b = _story("two", minutes_ago=20, reporter_id=rid)
+    _set(b, footage_status="found", footage_path=path, footage_files=files, footage_left_out={"path": path, "names": ["b.mp4"]})
+    assert _merge(desk, a, b)["item"]["footage"]["left_out"] == ["b.mp4"]  # taken over with the folder
+    desk.post(f"/desk/items/{a}/unmerge", json={"version": _get(desk, a)["version"]})
+    assert "left_out" not in _get(desk, a)["footage"] and _get(desk, b)["footage"]["left_out"] == ["b.mp4"]
+    _set(a, footage_status="manual", footage_path=path, footage_files=files, footage_left_out={"path": path, "names": ["a.mp4"]})
+    assert _merge(desk, a, b)["item"]["footage"]["left_out"] == ["a.mp4", "b.mp4"]  # the same folder: both choices
+    desk.post(f"/desk/items/{a}/unmerge", json={"version": _get(desk, a)["version"]})
+    assert _get(desk, a)["footage"]["left_out"] == ["a.mp4"]  # given back
+
+
 def test_an_email_reply_to_a_merged_thread_starts_a_new_story(desk):  # noqa: F811
     from app.db import session_scope
     from app.intake import add_message

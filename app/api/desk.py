@@ -1961,6 +1961,8 @@ def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(re
         if item.footage_status == "waiting":
             item.footage_wait_until = max(item.received_at + footage.wait_hours(), now() + footage.wait_hours())
     else:
+    if match.path != item.footage_path:
+        item.footage_left_out = None  # files taken off another folder
         match = _footage_pick(db, caller, body.path, item.district_code)  # commits: no lock held while the FTP answers
         item = db.get(Item, item_id, with_for_update=True, populate_existing=True)
         _refuse_merged(item, caller)  # merged while the FTP answered
@@ -2032,6 +2034,33 @@ def _search_footage(db: Session, code: str, *, dates, days: int, q: str, hint: s
         raise HTTPException(422, f"No FTP folder for district {code}.")
     db.commit()  # nothing held while the FTP answers
     remote = footage_search.LazyRemote(_connect)  # logs in only if a folder is not in the listing cache
+class FootageLeftOutIn(BaseModel):
+    path: str = Field(max_length=1000)  # the footage folder the names are of
+    names: list[Annotated[str, Field(max_length=500)]] = Field(max_length=5000)  # all that stay out; the others are back in
+
+
+@router.put("/items/{item_id}/footage/left-out")
+def leave_out_footage(item_id: uuid.UUID, body: FootageLeftOutIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))),
+                      db: Session = Depends(get_db)):
+    """The files of the footage folder the desk took off a story. Only noted here: nothing on the newsroom drive is
+    changed, moved or deleted, and Octopus is still given the folder. Only before the story is decided."""
+    item = _item(db, item_id, lock=True, caller=caller)
+    _from(item, UNDECIDED, "changed")
+    if not item.footage_path or item.footage_path != body.path:
+        raise HTTPException(409, "This story's footage folder changed. Check it again.")
+    before = footage.left_out(item)
+    there = {f.get("name") for f in item.footage_files or [] if isinstance(f, dict)}
+    names = set(body.names) & (there | set(before))  # only files of this folder
+    if names != set(before):
+        item.footage_left_out = {"path": item.footage_path, "names": sorted(names)} if names else None
+        db.add(Audit(actor_id=caller.user.id, action="item.footage_left_out", target_type="item", target_id=str(item.id),
+                     before={"names": before}, after={"path": item.footage_path, "names": sorted(names)}))
+        item_changed(db, item, reporter=False, portal=False)
+    db.commit()
+    db.refresh(item)
+    return {"item": _item_json(db, caller, item)}
+
+
     try:
         with footage_search.slot():
             try:

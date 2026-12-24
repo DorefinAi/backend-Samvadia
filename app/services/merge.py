@@ -49,7 +49,7 @@ UNDECIDED = ("pending", "held", "sent_back")
 # Undecided but parked: refused by merge (code = the state), in this order
 MERGE_PARKED = {"held": "held", "sent_back": "sent back to the reporter"}
 FOOTAGE_FIELDS = ("footage_status", "footage_path", "footage_files", "footage_bytes", "footage_checked_at",
-                  "footage_wait_until")
+                  "footage_wait_until", "footage_left_out")
 SLUG_FIELDS = ("reporter_slug", "slug_key", "parsed")
 LOST_EDITS = ("Un-merged: every story is back as it was before the merge. Edits made to the merged story after the "
               "merge are lost; messages the reporter sent since are kept.")
@@ -126,7 +126,8 @@ def _iso(value: datetime | None) -> str | None:
 def _footage_state(item: Item) -> dict:
     return {"footage_status": item.footage_status, "footage_path": item.footage_path,
             "footage_files": list(item.footage_files or []), "footage_bytes": int(item.footage_bytes or 0),
-            "footage_checked_at": _iso(item.footage_checked_at), "footage_wait_until": _iso(item.footage_wait_until)}
+            "footage_checked_at": _iso(item.footage_checked_at), "footage_wait_until": _iso(item.footage_wait_until),
+            "footage_left_out": item.footage_left_out}
 
 
 def _target_state(item: Item) -> dict:
@@ -180,7 +181,9 @@ def _check(db: Session, items: list[Item], versions: dict[uuid.UUID, int]) -> No
 
 def _combine_footage(target: Item, others: list[Item]) -> None:
     """The others' FTP footage joins the target's, each file once, unless the desk picked the target's by hand. A story
-    with none takes the first other's; files under another folder are left out (a file is named inside its folder)."""
+    with none takes the first other's; files under another folder are left out (a file is named inside its folder).
+    What the desk took off a story stays off in the story they become."""
+    off = set(footage.left_out(target))
     if target.footage_status != "manual":
         for other in others:
             if other.footage_status not in ("found", "manual") or not other.footage_path:
@@ -189,11 +192,19 @@ def _combine_footage(target: Item, others: list[Item]) -> None:
                 target.footage_status, target.footage_path = other.footage_status, other.footage_path
                 target.footage_files, target.footage_bytes = list(other.footage_files or []), other.footage_bytes
                 target.footage_checked_at, target.footage_wait_until = other.footage_checked_at, None
+                off = set()  # of the folder it had before
             elif ftp.clean_path(target.footage_path).lower() == ftp.clean_path(other.footage_path).lower():
                 names = {f.get("name") for f in target.footage_files or [] if isinstance(f, dict)}
                 extra = [f for f in other.footage_files or [] if isinstance(f, dict) and f.get("name") not in names]
                 target.footage_files = [*(target.footage_files or []), *extra]
                 target.footage_bytes = int(target.footage_bytes or 0) + sum(int(f.get("size") or 0) for f in extra)
+    folder = target.footage_path
+    if folder:
+        for other in others:
+            if other.footage_path and ftp.clean_path(folder).lower() == ftp.clean_path(other.footage_path).lower():
+                off.update(footage.left_out(other))
+    if off:
+        target.footage_left_out = {"path": folder, "names": sorted(off)}
     if target.footage_status not in ("found", "manual"):
         footage.start(target)  # start looking (a reporter's slug may have come with the merge); found footage stays
 
@@ -390,6 +401,7 @@ def unmerge(db: Session, user_id: uuid.UUID, target_id: uuid.UUID, version: int 
                 int(was.get("footage_bytes") or 0)
             target.footage_checked_at = _when(was.get("footage_checked_at"))
             target.footage_wait_until = _when(was.get("footage_wait_until"))
+            target.footage_left_out = was.get("footage_left_out")
     district_suggest.refresh(db, target)
     target.last_piece_at = None  # every merged story went back: the target is placed at its own received_at again
     target.version += 1

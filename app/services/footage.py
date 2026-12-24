@@ -594,6 +594,14 @@ def start(item, now: datetime | None = None) -> None:
         item.footage_wait_until = None
 
 
+def left_out(item) -> list[str]:
+    """The footage files the desk took off this story. A choice made for another folder says nothing about this one."""
+    kept = getattr(item, "footage_left_out", None)
+    if not isinstance(kept, dict) or not item.footage_path or kept.get("path") != item.footage_path:
+        return []
+    return [n for n in kept.get("names") or [] if isinstance(n, str)]
+
+
 def footage_out(item, previews: dict | None = None) -> dict:
     """previews: the item's footage_previews rows by key (footage_previews.rows_for, one query per page). Given, each
     file gains key, kind, width, height, duration_seconds, thumb_url, preview_url, preview_state, and the footage
@@ -604,6 +612,8 @@ def footage_out(item, previews: dict | None = None) -> dict:
     out = {"status": item.footage_status, "path": item.footage_path, "files": list(item.footage_files or []),
            "bytes": int(item.footage_bytes or 0), "checked_at": iso(item.footage_checked_at),
            "wait_until": iso(item.footage_wait_until)}
+    if off := left_out(item):
+        out["left_out"] = off
     if previews is not None:
         from app.services import footage_previews  # late: footage_previews reads files the way this module writes
 
