@@ -122,6 +122,8 @@ class Reporter(Base):
     city_code: Mapped[str | None] = mapped_column(String(8))  # e.g. UDR; the slug's city (defaults to the district)
     district: Mapped[str | None] = mapped_column(Text)  # free text, kept for older clients
     district_code: Mapped[str | None] = mapped_column(ForeignKey("locations.code"))  # links items to a district
+    # Optional and only shown: the folder and the slug go by the district (owner, 24 Dec 2026)
+    sub_district: Mapped[str | None] = mapped_column(Text)
     phone: Mapped[str | None] = mapped_column(String(20), unique=True)  # digits only, with country code
     # The first address, kept for older clients. All addresses (this one included) are in reporter_emails.
     email: Mapped[str | None] = mapped_column(Text, unique=True)  # stored lowercase

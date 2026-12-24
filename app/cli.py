@@ -144,6 +144,8 @@ def import_reporters(args) -> None:
             active = row.get("active", "yes").lower() not in ("no", "false", "0", "n")
             reporter = existing or Reporter(org_id=get_settings().org_id, name=name, slug_code=slug_code)
             reporter.name, reporter.slug_code, reporter.active = name, slug_code, active
+            if district_code and district_code != reporter.district_code:
+                reporter.sub_district = None  # a place in the district before
             reporter.district_code = district_code or reporter.district_code
             reporter.city_code = city_code or reporter.city_code
             reporter.district = row.get("district") or reporter.district

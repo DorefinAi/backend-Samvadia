@@ -211,3 +211,56 @@ def test_refetch_starts_the_quick_looks_again(desk, monkeypatch):  # noqa: F811
         due = lambda m: [str(i) for i in footage.due_ids(db, datetime.now(timezone.utc) + timedelta(minutes=m))]  # noqa: E731
         assert due(1) == [] and due(3) == [iid]  # not 15
     assert desk.get("/desk/meta").json()["camera"] is False
+
+
+def test_a_sub_district_is_optional_and_changes_neither_folder_nor_slug(make_user):
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models import Reporter
+    client = _client(make_user, "desk1", "assignment_desk")
+    at = datetime.now(timezone.utc)
+    a = _story("one", at=at, key="a", sender_contact=PHONE)
+    b = _story("two", at=at, key="b", sender_contact="919000005555")
+    saved = _save(client, a, **NEW, sub_district="  Gora   Gaon ").json()["reporter"]
+    assert (saved["sub_district"], saved["district_code"], saved["city_code"], saved["slug_code"]) == ("Gora Gaon", "DNP", "DNP", "NAYI")
+    assert _get(client, a)["district"]["code"] == "DNP"
+    plain = client.post("/desk/reporters", json={"name": "Bina Upkhand", "slug_code": "BINA", "district_code": "DNP"}).json()["reporter"]
+    assert plain["sub_district"] is None
+    added = client.post("/desk/reporters", json={"name": "Teesra Naam", "slug_code": "TEESRA", "district_code": "DNP", "sub_district": "Sikrai"})
+    assert added.json()["reporter"]["sub_district"] == "Sikrai"
+    bare = _reporter(name="Bina Zila")
+    assert _save(client, b, reporter_id=str(bare), district_code="DNP", sub_district="Mahwa").json()["reporter"]["sub_district"] == "Mahwa"
+    assert client.post("/desk/reporters", json={"name": "Lamba", "slug_code": "LAMBA", "district_code": "DNP", "sub_district": "x" * 81}).status_code == 422
+    with session_scope() as db:
+        assert db.scalar(select(Reporter.sub_district).where(Reporter.slug_code == "TEESRA")) == "Sikrai"
+
+
+def test_only_an_admin_changes_a_saved_sub_district(make_user):
+    desk_user = _client(make_user, "desk1", "assignment_desk")
+    admin = _client(make_user, "admin1", "admin")
+    made = admin.post("/desk/reporters", json={"name": "Teesra Naam", "slug_code": "TEESRA", "district_code": "DNP", "sub_district": "Sikrai"}).json()["reporter"]
+    url = f"/desk/reporters/{made['id']}"
+    iid = _story("one", at=datetime.now(timezone.utc), key="a", sender_contact=PHONE)
+    kept = _save(desk_user, iid, reporter_id=made["id"], district_code="JPR", sub_district="Other").json()["reporter"]
+    assert (kept["sub_district"], kept["district_code"]) == ("Sikrai", "DNP")
+    assert desk_user.patch(url, json={"sub_district": "Other"}).status_code == 403
+    assert admin.patch(url, json={"name": "Naya Naam"}).json()["reporter"]["sub_district"] == "Sikrai"  # not sent: stays
+    assert admin.get("/desk/reporters", params={"q": "sikr"}).json()["reporters"][0]["id"] == made["id"]
+    # another district: the place in the old one goes, unless a new one comes with it
+    assert admin.patch(url, json={"district_code": "JPR"}).json()["reporter"]["sub_district"] is None
+    moved = admin.patch(url, json={"district_code": "DNP", "sub_district": "Mahwa"}).json()["reporter"]
+    assert (moved["sub_district"], moved["city_code"]) == ("Mahwa", "DNP")
+    assert admin.patch(url, json={"sub_district": " "}).json()["reporter"]["sub_district"] is None
+
+
+def test_the_desk_never_drops_or_replaces_a_saved_sub_district(make_user):
+    from app.db import session_scope
+    from app.models import Reporter
+    client = _client(make_user, "desk1", "assignment_desk")
+    bare = _reporter(name="Bina Zila")
+    with session_scope() as db:
+        db.get(Reporter, bare).sub_district = "Sikrai"
+    iid = _story("one", at=datetime.now(timezone.utc), key="a", sender_contact=PHONE)
+    got = _save(client, iid, reporter_id=str(bare), district_code="DNP", sub_district="Other").json()["reporter"]
+    assert (got["district_code"], got["sub_district"]) == ("DNP", "Sikrai")

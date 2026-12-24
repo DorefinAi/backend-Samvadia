@@ -1162,6 +1162,9 @@ EMAIL_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 PhoneText = Annotated[str, Field(max_length=PHONE_TEXT_MAX)]
 
 
+SubDistrict = Annotated[str, Field(max_length=80)]
+
+
 class ReporterIn(BaseModel):
     """POST and PUT. New fields: district_code, emails[] (several addresses). The old ones still work: city_code
     (defaults to district_code), email (one address). When both are sent, emails[] wins over email.
@@ -1171,6 +1174,7 @@ class ReporterIn(BaseModel):
     city_code: str | None = Field(default=None, max_length=8)
     district_code: str | None = Field(default=None, max_length=8)
     district: str | None = Field(default=None, max_length=120)
+    sub_district: SubDistrict | None = None
     phone: str | None = Field(default=None, max_length=40)
     phones: list[PhoneText] | None = Field(default=None, max_length=20)
     email: str | None = Field(default=None, max_length=200)
@@ -1185,6 +1189,7 @@ class ReporterPatch(BaseModel):
     city_code: str | None = Field(default=None, max_length=8)
     district_code: str | None = Field(default=None, max_length=8)
     district: str | None = Field(default=None, max_length=120)
+    sub_district: SubDistrict | None = None
     phone: str | None = Field(default=None, max_length=40)
     phones: list[PhoneText] | None = Field(default=None, max_length=20)
     email: str | None = Field(default=None, max_length=200)
@@ -1209,6 +1214,7 @@ def list_reporters(q: str | None = None, all: bool = Query(False, description="i
         stmt = stmt.where(or_(Reporter.name.ilike(like), Reporter.phone.ilike(f"%{digits(q) or q}%"),
                               Reporter.id.in_(listed_phones),
                               Reporter.email.ilike(like), Reporter.id.in_(listed), Reporter.district.ilike(like),
+                              Reporter.sub_district.ilike(like),
                               Reporter.slug_code.ilike(like), Reporter.district_code.ilike(like)))
     return {"reporters": [reporter_out(r) for r in db.scalars(stmt.order_by(Reporter.name).limit(limit))]}
 
@@ -1284,6 +1290,13 @@ def _set_phones(db: Session, reporter: Reporter, phones: list[str]) -> None:
         raise HTTPException(409, "Another reporter has one of those phone numbers.")
 
 
+def _one_line(value: str | None, field: str) -> str | None:
+    text = " ".join(_INVISIBLE.sub("", unicodedata.normalize("NFKC", value or "")).split())
+    if any(unicodedata.category(ch) == "Cc" for ch in text):
+        raise HTTPException(422, f"Enter a valid {field}.")
+    return text or None
+
+
 def _apply_reporter(db: Session, reporter: Reporter, values: dict) -> None:
     """values: the fields that were sent (ReporterIn / ReporterPatch .model_dump(exclude_unset=True))."""
     if "name" in values and values["name"] is not None:
@@ -1291,7 +1304,12 @@ def _apply_reporter(db: Session, reporter: Reporter, values: dict) -> None:
     if "slug_code" in values and values["slug_code"] is not None:
         reporter.slug_code = values["slug_code"].upper()
     if "district_code" in values:
-        reporter.district_code = _code(db, values["district_code"], "district_code")
+        code = _code(db, values["district_code"], "district_code")
+        if code != reporter.district_code:
+            reporter.sub_district = None  # a place in the district before
+        reporter.district_code = code
+    if "sub_district" in values:
+        reporter.sub_district = _one_line(values["sub_district"], "sub-district")
     if "city_code" in values:
         city = (values["city_code"] or "").strip().upper() or None
         if city and not re.fullmatch(r"[A-Z]{2,5}", city):
@@ -1325,7 +1343,7 @@ def _same_name(name: str) -> str:
 
 
 def _desk_reporter(db: Session, body: ReporterIn) -> ReporterIn:
-    """What the desk may add: a name and a district, nothing else. The code decides whose portal stories are whose, so a
+    """What the desk may add: a name, a district and a sub-district, nothing else. The code decides whose portal stories are whose, so a
     code anyone has or had (inactive reporters too) gets a number added; the slug's city is the district."""
     if body.phone or body.phones or body.email or body.emails:
         raise HTTPException(403, "Your role cannot set a reporter's numbers or addresses. Ask an admin.")
@@ -1343,7 +1361,7 @@ def _desk_reporter(db: Session, body: ReporterIn) -> ReporterIn:
     while code in taken:
         code = f"{base[:16 - len(str(n))]}{n}"
         n += 1
-    return ReporterIn(name=name, slug_code=code, district_code=district)
+    return ReporterIn(name=name, slug_code=code, district_code=district, sub_district=body.sub_district)
 
 
 @router.post("/reporters")
@@ -1372,6 +1390,7 @@ class SenderIn(BaseModel):
     name: str | None = Field(None, max_length=120)
     slug_code: str | None = Field(None, pattern=r"^[A-Za-z0-9]{2,16}$")
     district_code: str | None = Field(None, max_length=8)
+    sub_district: SubDistrict | None = None
 
 
 SENDER_LINK_DAYS = 7  # waiting stories this new get the reporter as well
@@ -1407,13 +1426,15 @@ def save_sender(body: SenderIn, caller: Caller = Depends(require("desk.review", 
             fields["district_code"] = _district_code(db, body.district_code or reporter.city_code)
             if fields["district_code"] is None:
                 raise HTTPException(422, "Choose the reporter's district: their stories are saved in its folder.")
+            fields["sub_district"] = reporter.sub_district or body.sub_district  # a saved one stays
     else:
         if not body.slug_code or not (body.name or "").strip():
             raise HTTPException(422, "Enter a reporter name.")
-        new = _desk_reporter(db, ReporterIn(name=body.name, slug_code=body.slug_code, district_code=body.district_code))
+        new = _desk_reporter(db, ReporterIn(name=body.name, slug_code=body.slug_code, district_code=body.district_code,
+                                            sub_district=body.sub_district))
         reporter, before = Reporter(org_id=get_settings().org_id, name=new.name, slug_code=new.slug_code), None
         db.add(reporter)
-        fields = {"district_code": new.district_code}
+        fields = {"district_code": new.district_code, "sub_district": new.sub_district}
     if mail:
         fields["emails"] = [*reporter.email_list, *values]
     else:

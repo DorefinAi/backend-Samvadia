@@ -130,3 +130,20 @@ def test_an_older_client_replaces_only_the_first_number_and_a_legacy_number_stay
     import_reporters(Namespace(csv=str(f), dry_run=False))
     with session_scope() as db:
         assert db.query(Reporter).filter_by(slug_code="OLDT").one().phone_list == ["919111111111", "919222222222"]
+
+
+def test_the_importer_clears_the_sub_district_only_when_the_district_changes(tmp_path):
+    from app.cli import import_reporters
+    from app.db import session_scope
+    from app.models import Reporter
+    with session_scope() as db:
+        for name, code in (("Badla Zila", "BADLA"), ("Wahi Zila", "WAHI")):
+            _reporter(db, name, code, [], email=f"{code.lower()}@x.com")
+            r = db.query(Reporter).filter_by(slug_code=code).one()
+            r.district_code, r.sub_district = "DNP", "Sikrai"
+    f = tmp_path / "r.csv"
+    f.write_text("name,slug_code,emails,district_code\nBadla Zila,BADLA,badla@x.com,JPR\nWahi Zila,WAHI,wahi@x.com,DNP\n", encoding="utf-8")
+    import_reporters(Namespace(csv=str(f), dry_run=False))
+    with session_scope() as db:
+        got = {r.slug_code: (r.district_code, r.sub_district) for r in db.query(Reporter)}
+        assert got["BADLA"] == ("JPR", None) and got["WAHI"] == ("DNP", "Sikrai")
