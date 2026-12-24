@@ -7,7 +7,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import get_settings
 from app.db import SessionLocal, get_db
 from app.events import emit, item_changed
-from app.intake import (HEADLINE_MAX, MagicBusy, SlugAsk, _picked_subject, add_media, finalize, new_item, slug_choices, slug_idea, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
+from app.intake import (HEADLINE_MAX, MagicBusy, SlugAsk, _picked_subject, add_media, finalize, find_reporter, known_name, new_item, slug_choices, slug_idea, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
                          slug_for, start_move, start_upload, moves_on_approve)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
@@ -1303,6 +1303,85 @@ def add_reporter(body: ReporterIn, caller: Caller = Depends(require("desk.view",
     return {"reporter": reporter_out(reporter)}
 
 
+class SenderIn(BaseModel):
+    """Save the sender of a message as a reporter: an existing one (reporter_id), or a new one (name, slug_code)."""
+    item_id: uuid.UUID  # the number or address is taken from the message, never typed
+    reporter_id: uuid.UUID | None = None
+    name: str | None = Field(None, max_length=120)
+    slug_code: str | None = Field(None, pattern=r"^[A-Za-z0-9]{2,16}$")
+    district_code: str | None = Field(None, max_length=8)
+
+
+SENDER_LINK_DAYS = 7  # waiting stories this new get the reporter as well
+
+
+@router.post("/reporters/sender")
+def save_sender(body: SenderIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))), db: Session = Depends(get_db)):
+    """The desk saves who a chat is from (owner, 24 Dec 2026: the desk may add, only admins change what is saved). It only
+    ever adds: a number that is already someone's is refused, and an existing reporter's name, code and district stay."""
+    source = db.get(Item, body.item_id)
+    if source is None:
+        raise HTTPException(404, "Story not found.")
+    contact = (source.sender_contact or "").strip()
+    mail = source.source == "outlook"
+    if source.source not in ("whatsapp", "outlook") or not contact:
+        raise HTTPException(422, "This message has no number or address to save.")
+    values = _clean_emails([contact]) if mail else _clean_phones([contact if contact.startswith("+") else f"+{contact}"])
+    # Two people saving the same sender at once: one after the other
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"reporter-sender:{values[0]}"))))
+    owner = find_reporter(db, email=values[0]) if mail else find_reporter(db, phone=values[0])
+    if owner is not None:
+        raise HTTPException(409, f"Already saved for {owner.name}.")
+    known = None if mail else known_name(db, values[0])
+    if known:
+        raise HTTPException(409, f"This number is saved as {known}, not a reporter. Ask an admin to change it.")
+    if body.reporter_id is not None:
+        reporter = db.get(Reporter, body.reporter_id, with_for_update=True)
+        if reporter is None or not reporter.active:
+            raise HTTPException(422, "Unknown reporter.")
+        before = reporter_out(reporter)
+        fields = {}
+        if not reporter.district_code:  # an older entry may have only the slug's city, the same code
+            fields["district_code"] = _district_code(db, body.district_code or reporter.city_code)
+            if fields["district_code"] is None:
+                raise HTTPException(422, "Choose the reporter's district: their stories are saved in its folder.")
+    else:
+        if not body.slug_code or not (body.name or "").strip():
+            raise HTTPException(422, "Enter a reporter name.")
+        new = _desk_reporter(db, ReporterIn(name=body.name, slug_code=body.slug_code, district_code=body.district_code))
+        reporter, before = Reporter(org_id=get_settings().org_id, name=new.name, slug_code=new.slug_code), None
+        db.add(reporter)
+        fields = {"district_code": new.district_code}
+    if mail:
+        fields["emails"] = [*reporter.email_list, *values]
+    else:
+        fields["phones"] = [*(f"+{p}" for p in reporter.phone_list), f"+{values[0]}"]
+    _apply_reporter(db, reporter, fields)
+    db.flush()
+    db.add(Audit(actor_id=caller.user.id, action="reporter.add" if before is None else "reporter.edit", target_type="reporter",
+                 target_id=str(reporter.id), before=before, after=reporter_out(reporter)))
+    waiting = db.scalars(select(Item).where(
+        Item.source == source.source, func.lower(Item.sender_contact) == contact.lower(), Item.reporter_id.is_(None),
+        Item.merged_into.is_(None), Item.review_state.in_(UNDECIDED),
+        Item.received_at >= now() - timedelta(days=SENDER_LINK_DAYS)).order_by(Item.id).with_for_update()).all()
+    for item in waiting:  # as when the desk picks the reporter on the story itself (edit_item)
+        edit_before = _edit_snapshot(item)
+        item.reporter_id = reporter.id
+        db.flush()
+        db.refresh(item)
+        reporter_linked(db, item)  # kind, district, footage search
+        if item.intake_state == "needs_desk":
+            schedule_finalize(db, item)
+        if item.intake_state != "collecting":
+            duplicates.queue(db, item, delay=20)
+        item.version += 1
+        db.add(Audit(actor_id=caller.user.id, action="item.edit", target_type="item", target_id=str(item.id),
+                     before=edit_before, after=_edit_snapshot(item)))
+        item_changed(db, item)
+    db.commit()
+    return {"reporter": reporter_out(reporter), "stories": len(waiting)}
+
+
 def _edit_reporter(db: Session, caller: Caller, reporter_id: uuid.UUID, values: dict) -> dict:
     reporter = db.get(Reporter, reporter_id)
     if reporter is None:
@@ -1840,6 +1919,8 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
                   else "its district has no FTP folder" if not item.district.ftp_folder
                   else "it has no reporter slug")
         raise HTTPException(409, f"Nothing to look for: {reason}. Pick the footage by hand instead.")
+    if item.footage_status != "manual":  # the search starts over: often for the first minutes, then up to FOOTAGE_WAIT_HOURS
+        item.footage_wait_until = now() + footage.wait_hours()
     if item.footage_status in ("not_found", "not_checked"):
         item.footage_status = "waiting"
     checked = (item.footage_status, item.footage_path)  # what this check is computed for
@@ -1952,8 +2033,6 @@ def _search_footage(db: Session, code: str, *, dates, days: int, q: str, hint: s
     db.commit()  # nothing held while the FTP answers
     remote = footage_search.LazyRemote(_connect)  # logs in only if a folder is not in the listing cache
     try:
-    if item.footage_status != "manual":  # the search starts over: often for the first minutes, then up to FOOTAGE_WAIT_HOURS
-        item.footage_wait_until = now() + footage.wait_hours()
         with footage_search.slot():
             try:
                 lister = footage.Lister(remote, ttl=0 if fresh else None)
