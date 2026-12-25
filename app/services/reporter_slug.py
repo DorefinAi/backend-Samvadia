@@ -1,4 +1,5 @@
-"""Read the slug a reporter typed: the email subject, else the first line of the text.
+"""Read the slug a reporter typed: the email subject, else the first line of the text, else (parse_message) anywhere in
+the text of an email or WhatsApp message when it is surely a slug.
 
 Real styles (30 days of mail, 7 days of FTP folders):
 
@@ -30,6 +31,8 @@ from datetime import date, timedelta
 from app.services.districts import SEED_ALIASES, SEED_HINDI, WEAK_ALIASES, letters
 from app.services.translit import transliterate_word
 
+LATER_LINE_MAX = 120  # a slug found inside the text is read this far at most
+LATER_LINE_DAYS = 7  # and its date is this near to the day the message came
 FOLDER_MIN = 12  # shorter than this ("271026_AV") is too thin to name a folder
 
 _A = re.ASCII
@@ -481,3 +484,55 @@ def parse(subject: str | None, body_first_line: str | None = None, *, received: 
             if found:
                 return found
     return None
+
+
+_URL = re.compile(r"(?:https?://|www\.)\S+", re.I)  # a link's digits are no slug
+# Where a slug starts inside the text: a date written straight before "_" or "-" (owner, 26 Dec 2026), also with a
+# place code glued to it: 251226_..., 2512_..., 25122026-..., 251226PAL4_..., 2512BRN03_... (run on ascii_digits)
+_DATE_MARK = re.compile(r"(?<![0-9A-Za-z])[0-9]{4}(?:[0-9]{2}){0,2}(?:[A-Za-z]{1,6}[0-9]{0,2})?[_\-]", _A)
+
+
+_FILE_NAME = re.compile(r"\.(?:mpg|mpeg|mp4|mov|avi|mxf|mts|mkv|3gp|jpe?g|png|zip|rar|pdf|docx?)\b", re.I)
+
+
+def _usable(found: ParsedSlug, received: date | None) -> bool:
+    """What the search finds is kept only when it is a slug of these days: a date near the day the message came (an
+    older one is from a mail quoted below), at least three parts after it, joined by at least two "_" or "-"
+    ("271026_1400UTC", "261026_DAY PLAN" and "271026_1400UTC based on 1930IST observations" are not), and no file name ("051226_raw file.mpg" in a file-transfer mail)."""
+    if found.date is None or _FILE_NAME.search(found.reporter_slug):
+        return False
+    if received is not None and abs(received - found.date) > timedelta(days=LATER_LINE_DAYS):
+        return False
+    line = ascii_digits(found.reporter_slug)
+    read = _read_date(line, received or found.date)
+    if read is None:
+        return False
+    rest = line[read[2]:]
+    return len(tokens(rest)) >= 3 and len(re.findall(r"[_\-]", rest)) >= 2  # built like a slug, not a sentence
+
+
+def parse_message(subject: str | None, text: str | None, *, received: date | None = None,
+                  aliases: frozenset[str] = SEED_ALIASES, hindi: frozenset[str] = SEED_HINDI) -> ParsedSlug | None:
+    """The subject first, then the text from the top; the first slug found is taken and the search stops (owner,
+    26 Dec 2026). The subject and the first line are read whole, as parse() always has; then, and everywhere below,
+    a slug is searched for at a date written before "_" (_DATE_MARK), and what is found there is read by the same
+    parse() as a subject. Never raises."""
+    known = {"received": received, "aliases": aliases, "hindi": hindi}
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    places = [("subject", line.strip()) for line in (subject or "").splitlines()[:1] if line.strip()]
+    places += [("body", line) for line in lines]
+    for number, (source, line) in enumerate(places):
+        line = _URL.sub(" ", line).strip()
+        whole = number == 0 or (number == 1 and places[0][0] == "subject")  # the subject and the first line
+        if whole and (found := _read(source, line, known)):
+            return found
+        starts = [mark.start() for mark in _DATE_MARK.finditer(ascii_digits(line))]  # same positions as `line`
+        for start, end in zip(starts, [*starts[1:], len(line)]):  # a slug ends where the next one starts
+            piece = line[start:end].strip()[:LATER_LINE_MAX]
+            if (start or not whole) and (found := _read(source, piece, known)) and _usable(found, received):
+                return found
+    return None
+
+
+def _read(source: str, line: str, known: dict) -> ParsedSlug | None:
+    return parse(line, None, **known) if source == "subject" else parse(None, line, **known)

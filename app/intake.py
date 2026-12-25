@@ -32,7 +32,7 @@ from app.services import districts as district_service
 from app.services import district_suggest, duplicates, footage, ftp
 from app.services import slug_llm, slug_model, slug_subject
 from app.services.filenames import kind_of
-from app.services.reporter_slug import folder_slug, parse
+from app.services.reporter_slug import ParsedSlug, folder_slug, parse, parse_message
 from app.services.slug import IST, SLUG_MAX, STORY_TYPES, SlugError, build_slug, subject_words
 from app.services.triage import classify
 from app.services.whatsapp import digits, is_label
@@ -219,6 +219,17 @@ def safe_annotate(db: Session, item: Item, **kwargs) -> bool:
         return False
 
 
+def read_slug(source: str, subject: str | None, text: str | None, received_at: datetime,
+              districts: list[district_service.District]) -> ParsedSlug | None:
+    """The slug the reporter typed. In an email or a WhatsApp message it may stand anywhere in the text (owner, 26 Dec
+    2026); elsewhere only in the first line."""
+    known = {"received": received_at.astimezone(IST).date(), "aliases": district_service.all_aliases(districts),
+             "hindi": district_service.hindi_names(districts)}
+    if source in ("outlook", "whatsapp"):
+        return parse_message(subject, text, **known)
+    return parse(subject, first_line(text or ""), **known)
+
+
 def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, sender_address: str | None = None,
              sender_name: str | None = None, created: bool = True,
              districts: list[district_service.District] | None = None) -> None:
@@ -229,8 +240,7 @@ def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, 
     line = first_line(text or "")
     found_slug = False
     if not item.reporter_slug and item.source != "portal":  # portal reports have no typed slug
-        parsed = parse(subject, line, received=item.received_at.astimezone(IST).date(),
-                       aliases=district_service.all_aliases(districts), hindi=district_service.hindi_names(districts))
+        parsed = read_slug(item.source, subject, text, item.received_at, districts)
         if parsed:
             item.reporter_slug, item.slug_key, item.parsed = parsed.reporter_slug, parsed.slug_key, parsed.stored()
             found_slug = True

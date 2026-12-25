@@ -5,7 +5,7 @@ from datetime import date
 import pytest
 
 from app.services.districts import SEED_ALIASES, SEED_HINDI
-from app.services.reporter_slug import _parse_one, _path_tail, parse
+from app.services.reporter_slug import _parse_one, _path_tail, parse, parse_message
 
 RECEIVED = date(2026, 11, 26)
 
@@ -116,3 +116,82 @@ def test_never_raises():
         text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
         _parse_one(text, "subject", RECEIVED, SEED_ALIASES, SEED_HINDI)
         _path_tail(text)
+
+
+# --- a slug below the first line of an email (owner, 25 Dec 2026)
+
+DAY = date(2026, 12, 25)
+
+
+def below(text, subject="बिग न्यूज़ शाहबाद बारां", received=DAY):
+    found = parse_message(subject, text, received=received)
+    return found and (found.reporter_slug, found.city_token, found.type)
+
+
+@pytest.mark.parametrize(("line", "slug", "city", "kind"), [
+    ("2512BRN03_CHORI KI GHATNA TALI_AV_संजय", "2512BRN03_CHORI KI GHATNA TALI_AV_संजय", "BRN03", "AV"),
+    ("SALANG = PALI/ DEC/251226/251226PAL4_BEAR_AV_AV_RAMJAN", "251226PAL4_BEAR_AV_AV_RAMJAN", "PAL4", "AV"),
+    ("2412_SGNR KOHERA CHHAYA _AVB_SUNIL", "2412_SGNR KOHERA CHHAYA _AVB_SUNIL", "SGNR", "AVB"),
+    ("251226_BRN_MELA KI TAYARI_wallk thru", "251226_BRN_MELA KI TAYARI_wallk thru", "BRN", None),
+])
+def test_a_slug_below_the_first_line_is_read(line, slug, city, kind):
+    text = f"आम बाजार में हथियारबंद बदमाशों का धावा\n\nव्यापारी दहशत में हैं।\n{line}\n\nसंजय ओझा\n9999999999"
+    assert below(text) == (slug, city, kind)
+
+
+@pytest.mark.parametrize("line", [
+    "25/12/2026 को जयपुर में बैठक",
+    "25.12.2026_CM Coverage",  # a file name, no district and no type
+    "9999999999 - AV",
+    "1000_PEOPLE_AV_CAME",  # digits that are no date
+    "2512 AV reports came in from Baran today",  # words, no separators
+    "241026_BRN_PURANI KHABAR_AV_SANJAY",  # two months old: an earlier mail quoted below
+    "https://x.com/a/status/2512_BRN_X_AV_Y?x=251226_BRN_A_AV_B",
+])
+def test_a_line_that_may_be_something_else_is_not(line):
+    assert below(f"खबर की पहली लाइन\n{line}") is None
+
+
+def test_the_first_slug_from_the_top_is_taken():
+    """Owner, 26 Dec 2026: the subject first, then the text from the top; the search stops at the first slug."""
+    a, b = "251226_BRN_CHORI_AV_SANJAY", "251226_BRN_MELA_AV_SANJAY"
+    assert below(f"खबर\n{a}\n{b}")[0] == a
+    assert below(f"{b}\nखबर\n{a}")[0] == b
+    assert below(f"खबर\n{a}", subject=b)[0] == b
+    assert below(f"खबर\n{a}", subject=f"Fwd: खबर भेजी {b}")[0] == b  # inside the subject too
+    assert below(f"खबर\nस्लग {a} और {b}")[0].startswith(a)  # it ends where the next one starts
+    assert below("") is None and below(None) is None
+
+
+def test_parse_message_never_raises():
+    rng = random.Random(11)
+    alphabet = "SLUGslug:/_-. 0123456789२६११²AVBJSLफीडभेज,\n"
+    for _ in range(2000):
+        parse_message(None, "x\n" + "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 90))), received=DAY)
+
+
+# --- anywhere in the text, and a date written straight before "_" (owner, 26 Dec 2026)
+
+@pytest.mark.parametrize(("text", "slug"), [
+    ("खबर\nस्लग भेजा है 251226_BRN_MELA KI TAYARI_AV_SANJAY", "251226_BRN_MELA KI TAYARI_AV_SANJAY"),
+    ("खबर\nslug is 2512_kishanganj mandi bhav_sanjay ojha", "2512_kishanganj mandi bhav_sanjay ojha"),
+    ("खबर\nफोल्डर: 251226_tonk me sardi ka kahar_ramesh", "251226_tonk me sardi ka kahar_ramesh"),
+    ("251226_hadsa_do ghayal_pratap\nबाकी खबर", "251226_hadsa_do ghayal_pratap"),
+])
+def test_a_slug_anywhere_with_date_underscore_is_read(text, slug):
+    assert below(text)[0] == slug
+
+
+@pytest.mark.parametrize("text", [
+    "खबर\nआज 2512_ लोगों ने भाग लिया",  # too few parts
+    "खबर\nबैठक 25.12.2026_CM Coverage",
+    "खबर\nदेखें https://x.com/a/2512_BRN_X_AV_Y?x=1",
+    "खबर\n241026_BRN_PURANI KHABAR_AV_SANJAY",  # two months old
+    "खबर\nफोन 9000000000_ पर करें",  # a phone number
+    "खबर\n271026_1400UTC",  # found in real mail: a time
+    "खबर\n261026_DAY PLAN",
+    "खबर\n271026_1400UTC based on 1930IST observations in association with VSCS",  # a weather bulletin
+    'खबर\nYour file "051226_raw file_visual.mpg" expires in 2 days',  # a file-transfer mail
+])
+def test_text_that_is_no_sure_slug_gives_nothing(text):
+    assert below(text) is None

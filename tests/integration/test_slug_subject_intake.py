@@ -86,3 +86,23 @@ def test_a_subject_the_desk_typed_still_wins(stack):
         db.get(Item, item_id).slug_subject = "BAZAR CHORI"
     slug, _ = _finalize(item_id)
     assert "_BAZAR_CHORI_AV_" in slug
+
+
+@pytest.mark.parametrize(("source", "expected"), [("outlook", "2512BRN03_CHORI KI GHATNA TALI_AV_SANJAY"),
+                                                  ("whatsapp", "2512BRN03_CHORI KI GHATNA TALI_AV_SANJAY")])
+def test_a_message_may_have_its_slug_below_the_story(stack, source, expected):
+    """Owner, 25 Dec 2026 for email; 26 Dec 2026: WhatsApp too, and anywhere in the text."""
+    from app.db import session_scope
+    from app.intake import annotate
+    from app.models import Item
+
+    body = "शाहाबाद के आम बाजार में बदमाशों का धावा\n\nव्यापारी दहशत में हैं।\n2512BRN03_CHORI KI GHATNA TALI_AV_SANJAY\nBRN 03"
+    item_id = _story(body, source)
+    with session_scope() as db:
+        item = db.get(Item, item_id)
+        item.received_at = datetime(2026, 12, 25, 7, 13, tzinfo=timezone.utc)
+        annotate(db, item, subject="बिग न्यूज़ शाहबाद बारां", text=body)
+        assert item.reporter_slug == expected
+        if expected:
+            assert (item.parsed["city_token"], item.parsed["type"], item.district_code) == ("BRN03", "AV", "BRN")
+            assert item.footage_status == "waiting"  # the search starts by itself

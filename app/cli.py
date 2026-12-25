@@ -304,18 +304,15 @@ def backfill_items(args) -> None:
     """Reporter slug, district, kind and the footage search for items that came in before build 1.
     Safe to run again. A decided (approved or rejected) item keeps kind 'story', so nothing the desk already
     handled disappears from its default view; slugs, FTP folders and stories are never touched."""
-    from app.intake import assign_district, first_line
+    from app.intake import assign_district, first_line, read_slug
     from app.models import Item, Message
     from app.services import districts as district_service
     from app.services import footage
-    from app.services.reporter_slug import parse
-    from app.services.slug import IST
     from app.services.triage import classify
 
     counts = {"items": 0, "slug": 0, "district": 0, "kind_changed": 0, "searching": 0}
     with session_scope() as db:
         districts = district_service.load(db)
-        aliases, hindi = district_service.all_aliases(districts), district_service.hindi_names(districts)
         for item in db.scalars(select(Item).where(Item.reporter_slug.is_(None)).order_by(Item.received_at)):
             counts["items"] += 1
             messages = db.scalars(select(Message).where(Message.item_id == item.id, Message.direction == "in")
@@ -326,8 +323,8 @@ def backfill_items(args) -> None:
             text = first.text if first else item.body
             if item.source != "portal":
                 for m in messages or [None]:
-                    found = parse((m.raw or {}).get("subject") if m else None, first_line(m.text if m else item.body),
-                                  received=item.received_at.astimezone(IST).date(), aliases=aliases, hindi=hindi)
+                    found = read_slug(item.source, (m.raw or {}).get("subject") if m else None,
+                                      m.text if m else item.body, item.received_at, districts)
                     if found:
                         item.reporter_slug, item.slug_key, item.parsed = found.reporter_slug, found.slug_key, found.stored()
                         counts["slug"] += 1
