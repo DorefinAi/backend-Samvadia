@@ -43,7 +43,7 @@ from app.services import merge as merge_service
 from app.services.filenames import safe_name
 from app.services import same_story, save_place
 from app.services.reporter_slug import typed_slug
-from app.services.slug import SlugError, house_words, renamed_folder, slug_error
+from app.services.slug import IST, SlugError, house_words, renamed_folder, slug_error
 from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
 from app.stories import collected_at_subquery, create_story, latest_story
 
@@ -723,6 +723,22 @@ def _check_first(db: Session, item: Item) -> list[dict]:
     return out
 
 
+def _refuse_same_slug_today(db: Session, item: Item) -> None:
+    """409 when another story was sent today (IST) with this slug: two stories of one day never share it (owner, 25 Dec 2026).
+    A withdrawn (killed) one does not count, nor one of an earlier day (_check_first says that one). Two approvals of the
+    same slug at once: the second waits here for the first."""
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"slug-sent:{item.slug.lower()}"))))
+    today = now().astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+    twin = db.execute(select(Item.headline).where(
+        func.lower(Item.slug) == item.slug.lower(), Item.id != item.id, Item.org_id == item.org_id,
+        Item.review_state == "approved", Item.reviewed_at >= today,
+        Item.id.not_in(select(Story.item_id).where(Story.kind == "kill"))).limit(1)).first()
+    if twin:
+        name = (twin.headline or "").strip()[:80].rstrip(". ।")
+        raise HTTPException(409, "Another story was sent today with this slug" + (f": {name}" if name else "")
+                            + ". Change the slug, then send again.")
+
+
 def _no_folder(db: Session, item: Item, district_code: str | None, place: str | None = None) -> str | None:
     """Why the story cannot be saved in its district's own folder (save_place.refusal). None for a story that saves
     nothing: its folder is set already, or the reporter's footage is on the drive and it has no files of its own."""
@@ -778,6 +794,8 @@ def approve(item_id: uuid.UUID, body: ApproveIn | None = None, caller: Caller = 
         raise HTTPException(409, item.intake_note or "The story has no slug yet.")
     if not item.body.strip():
         raise HTTPException(409, "The story has no text.")
+    _body_fits(item.body)
+    _refuse_same_slug_today(db, item)
     if get_settings().district_at_approve and body.no_district and item.district_code is not None:
         raise HTTPException(422, f"This story's district is {item.district_code}: no_district is only for a story "
                                  "with no district. Send district_code to change it.")

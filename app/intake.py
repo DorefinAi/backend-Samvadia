@@ -26,7 +26,7 @@ from app.config import get_settings
 from app.events import emit, item_changed
 from app.jobs import RetryLater, enqueue
 from app.models import (
-    Audit, FetchRun, Item, KnownNumber, Location, Media, Message, Reporter, ReporterEmail, ReporterPhone,
+    Audit, FetchRun, Item, KnownNumber, Location, Media, Message, Reporter, ReporterEmail, ReporterPhone, Story,
 )
 from app.services import districts as district_service
 from app.services import district_suggest, duplicates, footage, ftp
@@ -521,6 +521,11 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
     "model": whether the model answered; without it the rules alone still give slugs. None when nothing new is found.
     Raises only MagicBusy. release as in slug_choices."""
     seen = {t.strip().lower() for t in tried if t}
+    if ask.dated:  # one sent today already is not offered again (it would be refused at Send)
+        today = ask.dated.astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
+        seen |= {s.lower() for s in db.scalars(select(Item.slug).where(
+            Item.review_state == "approved", Item.reviewed_at >= today, Item.slug.is_not(None), Item.id != ask.item_id,
+            Item.org_id == get_settings().org_id, Item.id.not_in(select(Story.item_id).where(Story.kind == "kill"))))}
     stamp = (ask.item_id, hash(ask.text), ask.story_type, ask.city, ask.reporter_id, ask.slug_code, slug_model.context_stamp())
     model_on, holding = get_settings().slug_model_enabled, False
     try:

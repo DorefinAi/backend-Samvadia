@@ -2,6 +2,7 @@
 places inside Jhunjhunu; footage files taken off a story; the feed page shows the real feed."""
 import logging
 import uuid
+from datetime import timedelta
 
 import pytest
 
@@ -75,10 +76,46 @@ def test_a_slug_that_went_before_is_said_until_that_story_is_withdrawn(drive, de
         db.flush()
         tid = str(twin.id)
     assert _send(desk, tid, confirmed=[]).status_code == 200  # the first one: nothing went before
+    refused = _send(desk, iid, confirmed=["same_slug"])  # sent the same day: no yes gets past it (owner, 25 Dec 2026)
+    assert refused.status_code == 409 and "Pehli khabar" in refused.json()["detail"] and _review(desk, iid) == "pending"
+    with session_scope() as db:  # sent the day before instead
+        sent = db.get(Item, uuid.UUID(tid))
+        sent.reviewed_at = sent.reviewed_at - timedelta(days=1)
     r = _send(desk, iid, confirmed=[])
     assert _codes(r) == ["same_slug"] and "Pehli khabar" in r.json()["detail"]["message"]
     assert _admin(make_user).post(f"/desk/items/{tid}/kill").status_code == 200
     assert _send(desk, iid, confirmed=[]).status_code == 200
+
+
+def test_a_withdrawn_story_leaves_its_slug_free_the_same_day(drive, desk, monkeypatch, make_user):  # noqa: F811
+    first = _jaipur_story(monkeypatch)
+    from app.db import session_scope
+    from app.models import Item
+    with session_scope() as db:
+        one = db.get(Item, uuid.UUID(first))
+        two = Item(org_id=one.org_id, source="whatsapp", headline="Doosri", body="x", sender_name="A", kind="story",
+                   sender_contact="919000000008", slug=one.slug, district_code="JPR", intake_state="ready",
+                   review_state="pending", conversation_key="two", received_at=one.received_at, last_message_at=one.received_at)
+        db.add(two)
+        db.flush()
+        second = str(two.id)
+    assert _send(desk, second).status_code == 200
+    assert _send(desk, first).status_code == 409  # an older desk, that asks nothing first, is refused too
+    assert _admin(make_user).post(f"/desk/items/{second}/kill").status_code == 200
+    assert _send(desk, first).status_code == 200
+
+
+def test_a_location_outside_the_folders_district_is_said_and_the_folder_wins(drive, desk, monkeypatch):  # noqa: F811
+    iid = _jaipur_story(monkeypatch)
+    _set(iid, city_code="KOT")
+    r = _send(desk, iid, confirmed=[])
+    assert "location_district" in _codes(r)
+    assert _send(desk, iid, confirmed=_codes(r)).status_code == 200
+    from app.db import session_scope
+    from app.models import Item
+    from app.stories import location_for
+    with session_scope() as db:
+        assert location_for(db, db.get(Item, uuid.UUID(iid)))[0] == "JPR"
 
 
 def test_a_slug_of_another_district_is_said(drive, desk, monkeypatch):  # noqa: F811

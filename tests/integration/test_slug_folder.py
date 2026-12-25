@@ -22,6 +22,16 @@ def _approve(desk, item_id):  # noqa: F811
     _run()
 
 
+def _sent_yesterday(item_id):
+    from datetime import timedelta
+
+    from app.db import session_scope
+    from app.models import Item
+    with session_scope() as db:
+        item = db.get(Item, uuid.UUID(item_id))
+        item.reviewed_at = item.reviewed_at - timedelta(days=1)
+
+
 def test_the_whole_slug_is_the_folder_everywhere(local_ftp, desk):  # noqa: F811
     assert len(LONG) <= 160
     item_id = _closed_story(slug=LONG)
@@ -41,6 +51,9 @@ def test_slugs_differing_only_in_letter_case_share_one_folder(local_ftp, desk): 
     first = _closed_story(slug="031226_JPR_CHOMU_BUS_HADSA_AV_RAM")
     second = _closed_story(slug="031226_jpr_Chomu_Bus_Hadsa_AV_Ram")
     _approve(desk, first)
+    again = desk.post(f"/desk/items/{second}/approve", json={})  # the same slug twice in a day is refused (25 Dec 2026)
+    assert again.status_code == 409 and "sent today with this slug" in again.json()["detail"]
+    _sent_yesterday(first)
     _approve(desk, second)
     assert _state(second)[1] == "031226_JPR_CHOMU_BUS_HADSA_AV_RAM"  # same_slug_ci: the first story's spelling
     assert _state(first)[2] == _state(second)[2] == "/Vartamaan_DND/031226_JPR_CHOMU_BUS_HADSA_AV_RAM"
