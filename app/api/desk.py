@@ -684,13 +684,49 @@ def _brain_meta() -> dict | None:
 
 
 def _place(location: Location | None, value: str | None) -> str | None:
-    """The place folder the desk picked, spelled as in the district's list. 422 for one that is not the district's."""
+    """The place folder the desk picked, spelled as in the district's list or, in a district sorted by tehsil (Jaipur
+    Rural), as its tehsil folder on the drive. 422 for one that is neither."""
     wanted = (value or "").strip()
     if not wanted:
         return None
     found = next((k for k in places_of(location) if k.casefold() == wanted.casefold()), None)
+    if found is None and location is not None:
+        found = next((t for t in _tehsils_of(location) if t.casefold() == wanted.casefold()), None)
     if found is None:
         raise HTTPException(422, f"{wanted} is not a place in {location.name if location else 'this district'}.")
+    return found
+
+
+_TEHSILS: dict[str, tuple[float, list[str]]] = {}  # district code -> (read at, its tehsil folders): the drive is slow
+_TEHSILS_KEEP = 300.0
+
+
+def _tehsils_of(location: Location) -> list[str]:
+    """The tehsil folders of a district sorted by tehsil (save_place.tehsils), read from the drive at most every 5
+    minutes; [] for any other district, and when the drive does not answer."""
+    import time
+
+    if not location.ftp_folder:
+        return []
+    kept = _TEHSILS.get(location.code)
+    if kept and time.monotonic() - kept[0] < _TEHSILS_KEEP:
+        return kept[1]
+    top = ftp._write_root_for(location.ftp_folder)
+    if top is None:
+        return []
+    try:
+        remote = ftp.connect()
+    except Exception as e:  # noqa: BLE001  the drive is away: no tehsil list, the slug may still name one
+        log.warning("tehsil folders of %s not read: %s", location.code, e)
+        return []
+    try:
+        found = save_place.tehsils(save_place.Lister(remote), top[1:], now().astimezone(IST).date()) or []
+    except Exception:  # noqa: BLE001  logged; the desk still has the district's main folder
+        log.exception("tehsil folders of %s could not be read", location.code)
+        return []
+    finally:
+        remote.close()
+    _TEHSILS[location.code] = (time.monotonic(), found)
     return found
 
 
@@ -1548,6 +1584,22 @@ def patch_reporter(reporter_id: uuid.UUID, body: ReporterPatch, caller: Caller =
 def list_districts(caller: Caller = Depends(require("desk.view", ANY_DESK_PAGE)), db: Session = Depends(get_db)):
     rows = db.scalars(select(Location).where(Location.active).order_by(Location.name))
     return {"districts": [district_out(r, folder=True) for r in rows]}
+
+
+@router.get("/districts/{code}/places")
+def district_places(code: str, caller: Caller = Depends(require("desk.view", ANY_DESK_PAGE)), db: Session = Depends(get_db)):
+    """The folders a story of this district can be saved in, for the desk's Place list: the district's own places, or
+    its tehsil folders on the drive when it is sorted by tehsil (Jaipur Rural, 26 Dec 2026). "tehsil": true then, and a
+    story whose slug names none of them needs one picked. The drive is read without a database connection held."""
+    location = db.get(Location, code.strip().upper())
+    if location is None or not location.active:
+        raise HTTPException(404, "No such district.")
+    own = [{"folder": k, "name": v} for k, v in sorted(places_of(location).items(), key=lambda p: p[1])]
+    db.rollback()
+    found = _tehsils_of(location)
+    tehsil = [{"folder": t, "name": save_place.tehsil_name(t)} for t in sorted(found, key=save_place.tehsil_name)]
+    return {"places": own + [t for t in tehsil if t["folder"].casefold() not in {o["folder"].casefold() for o in own}],
+            "tehsil": bool(found)}
 
 
 @router.get("/locations")

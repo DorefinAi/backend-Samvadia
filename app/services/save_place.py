@@ -226,6 +226,31 @@ def _by_tehsil(lister: Lister, month_path: str) -> list[str] | None:
     return None
 
 
+def _picked(tehsils: list[str], wanted: str | None) -> str | None:
+    """The tehsil folder the desk picked, spelled as on the drive; None when it is not one of them."""
+    if not wanted:
+        return None
+    return next((t for t in tehsils if t.casefold() == wanted.casefold()), None)
+
+
+def tehsils(lister: Lister, district_folder: str, want: date) -> list[str] | None:
+    """The tehsil folders a story of this day can be saved in, when the district is sorted by tehsil (Jaipur Rural): the
+    month's own, or the month before's when the month is not there yet. None for any other district."""
+    top = "/" + district_folder.strip("/")
+    name = posixpath.basename(top).casefold()
+    if not any(e.name.casefold() == name for e in _entries(lister, posixpath.dirname(top))):
+        return None
+    root = _district_root(lister, top)
+    month_path, before = _month_for(lister, root, date(want.year, want.month, 1))
+    path = month_path or (before[1] if before else None)
+    return _by_tehsil(lister, path) if path else None
+
+
+def tehsil_name(folder: str) -> str:
+    """How the desk shows a tehsil folder: CHOMU(JAIPUR) -> Chomu, shahpura jaipur -> Shahpura Jaipur."""
+    return re.sub(r"\s*\(.*?\)?\s*$", "", folder).strip().title() or folder
+
+
 def _tehsil_for(tehsils: list[str], slug_words: str) -> str | None:
     words = re.sub(r"[^a-z]", " ", slug_words.lower()).split()
     for t in tehsils:
@@ -265,7 +290,7 @@ def refusal(item, location, day: date, sub: str | None = None) -> str | None:
     if sub:
         return f"The folder {sub} is not in {location.name} on the newsroom drive. Pick another place."
     return (f"No folder for this story in {location.name}: it is missing, or it is sorted by tehsil and the slug names none "
-            "of them. Put the tehsil in the slug, or pick another district.")
+            "of them. Pick the tehsil in Place, put it in the slug, or pick another district.")
 
 
 def _in_place(lister: Lister, root: str, want: date, slug: str, alone: str) -> Place:
@@ -294,7 +319,9 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
           fallback_root: str = "/Vartamaan_DND", sub: str | None = None) -> Place:
     """The folder for an approved story's files (see the module text). district_folder: the district's top folder on
     the FTP (Location.ftp_folder), None when the district is unknown. slug_words: the slug and city, to find a tehsil.
-    sub: a place's folder inside the district's (Jhunjhunu/CHIRAWA), picked by the desk."""
+    sub: a place's folder inside the district's (Jhunjhunu/CHIRAWA), picked by the desk; in a district sorted by tehsil
+    (Jaipur Rural) it may be one of the month's tehsil folders instead (CHOMU(JAIPUR), picked in the desk's Place list,
+    26 Dec 2026): it comes before the tehsil the slug names."""
     alone = dated(slug, want.strftime("%d%m%y"))  # its folder's name where no day folder is above it
     if not district_folder:
         return Place(posixpath.join(fallback_root, alone), "fallback")
@@ -306,12 +333,12 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
         # a district folder name that is not on the FTP (a typo, a renamed folder): never make a new top folder there
         log.warning("district folder %r is not on the FTP; slug %s goes to %s", district_folder, slug, fallback_root)
         return Place(posixpath.join(fallback_root, alone), "fallback")
+    tehsil_pick = None
     if sub:
         found = next((e.name for e in _entries(lister, top) if e.name.casefold() == sub.casefold()), None)
-        if found is None:
-            log.warning("place folder %r is not in %s; slug %s", sub, top, slug)
-            return Place(posixpath.join(fallback_root, alone), "fallback")
-        return _in_place(lister, posixpath.join(top, found), want, slug, alone)
+        if found is not None:
+            return _in_place(lister, posixpath.join(top, found), want, slug, alone)
+        tehsil_pick = sub  # not a place of the district's own: a tehsil folder, if the district is sorted by tehsil
     root = _district_root(lister, top)
     month_of = date(want.year, want.month, 1)
     month_path, before = _month_for(lister, root, month_of)
@@ -325,19 +352,23 @@ def place(lister: Lister, district_folder: str | None, want: date, slug: str, sl
             month_path = posixpath.join(parent, name or want.strftime("%b").upper())
             tehsils = _by_tehsil(lister, before[1])
             if tehsils is not None:  # Jaipur Rural's new month: still by tehsil
-                t = _tehsil_for(tehsils, slug_words)
+                t = _picked(tehsils, tehsil_pick) or (None if tehsil_pick else _tehsil_for(tehsils, slug_words))
                 if t:
                     return Place(posixpath.join(month_path, t, alone), "tehsil")
                 return Place(posixpath.join(fallback_root, alone), "fallback")
         created_month = True
     days = [] if created_month else _days(lister, month_path, month_of)
+    if tehsil_pick and (created_month or days or _by_tehsil(lister, month_path) is None):
+        # the district is not sorted by tehsil, and the pick is not one of its places
+        log.warning("place folder %r is not in %s; slug %s", tehsil_pick, top, slug)
+        return Place(posixpath.join(fallback_root, alone), "fallback")
     for d, name in days:
         if d == want:
             return Place(posixpath.join(month_path, name, slug), "day")
     if not created_month and not days:
         tehsils = _by_tehsil(lister, month_path)
         if tehsils is not None:  # Jaipur Rural: sorted by tehsil
-            t = _tehsil_for(tehsils, slug_words)
+            t = _picked(tehsils, tehsil_pick) or (None if tehsil_pick else _tehsil_for(tehsils, slug_words))
             if t:
                 return Place(posixpath.join(month_path, t, alone), "tehsil")
             return Place(posixpath.join(fallback_root, alone), "fallback")

@@ -184,3 +184,22 @@ def test_a_place_with_its_own_folder_in_the_district(lister, monkeypatch, sub, f
         monkeypatch.setitem(TREE, path, names)
     p = place(lister, "Jhunjhunu", date(2026, 12, 24), "S", sub=sub)
     assert (p.folder, p.how) == (folder, how)
+
+
+def test_a_picked_tehsil_comes_before_the_slug(lister):  # owner, 26 Dec 2026
+    p = place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_CHOMU_X", sub="jobner (jaipur)")
+    assert (p.folder, p.how) == ("/JAIPUR RULAR/December/JOBNER (JAIPUR)/031226_S", "tehsil")
+    p = place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_SANGANER_X", sub="jamwaramgarh")
+    assert p.folder == "/JAIPUR RULAR/December/jamwaramgarh/031226_S"
+
+
+def test_a_picked_tehsil_that_is_not_there_is_never_made(lister):
+    p = place(lister, "JAIPUR RULAR", date(2026, 12, 3), "S", slug_words="031226_CHOMU_X", sub="SANGANER")
+    assert p.how == "fallback"
+
+
+def test_tehsils_of_a_district(lister):
+    from app.services.save_place import tehsil_name, tehsils
+    assert tehsils(lister, "JAIPUR RULAR", date(2026, 12, 3)) == ["CHOMU(JAIPUR)", "JOBNER (JAIPUR)", "jamwaramgarh"]
+    assert tehsils(lister, "Jaipur", date(2026, 12, 3)) is None
+    assert [tehsil_name(t) for t in ("CHOMU(JAIPUR)", "KALADERA (JAIPUR )", "shahpura jaipur")] == ["Chomu", "Kaladera", "Shahpura Jaipur"]
