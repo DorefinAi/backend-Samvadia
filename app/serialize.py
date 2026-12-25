@@ -63,7 +63,31 @@ def media_out(m: Media) -> dict:
             "file_url": f"/media/{m.id}/file" if originals.readable(m) else None}
 
 
-def message_out(m: Message, item: Item | None = None, desk: bool = False) -> dict:
+def _answers(m: Message) -> str | None:
+    """The WhatsApp id of the message this one is a reply to."""
+    context = (m.raw or {}).get("context") if m.source == "whatsapp" else None
+    found = context.get("id") if isinstance(context, dict) else None
+    return found if isinstance(found, str) and found else None
+
+
+def quoted_of(db, items: list[Item]) -> dict[str, dict]:
+    """The messages the replies in these stories answer, by WhatsApp id: shown above the reply, nothing is joined."""
+    from sqlalchemy import select  # as in merged_from_of
+
+    ids = {q for i in items for m in i.messages if (q := _answers(m))}
+    if not ids or db is None:
+        return {}
+    found = db.scalars(select(Message).where(Message.source == "whatsapp", Message.external_id.in_(ids))).all()
+    kinds = {}
+    for message_id, kind in db.execute(select(Media.message_id, Media.kind).where(
+            Media.item_id.in_({m.item_id for m in found}), Media.message_id.in_([m.id for m in found]))):
+        kinds.setdefault(message_id, kind)
+    return {m.external_id: {"text": (m.text or "")[:300], "kind": kinds.get(m.id), "direction": m.direction,
+                            "sender_contact": m.sender_contact, "received_at": m.received_at.isoformat(),
+                            "item_id": str(m.item_id)} for m in found}
+
+
+def message_out(m: Message, item: Item | None = None, desk: bool = False, quoted: dict | None = None) -> dict:
     # text: the message as stored; body_text: only what this email added (quoted history cut), for the chat bubble
     return {"id": str(m.id), "source": m.source, "text": m.text, "sender_contact": m.sender_contact,
             "subject": (m.raw or {}).get("subject"), "received_at": m.received_at.isoformat(),
@@ -77,7 +101,9 @@ def message_out(m: Message, item: Item | None = None, desk: bool = False) -> dic
             # The earlier wording and what the desk is told about it: never for the reporter app
             **({"edits": [{"at": e.get("at"), "text": e.get("text") or ""} for e in m.edits or []],
                 "changed_at": m.changed_at.isoformat() if m.changed_at else None,
-                "edit_left_out": item is not None and message_edits.left_out_of_story(m, item)} if desk else {}),
+                "edit_left_out": item is not None and message_edits.left_out_of_story(m, item),
+                # the message it answers; {} when it is a reply to one Samvadia does not have, null when no reply
+                "reply_to": (quoted or {}).get(answers, {}) if (answers := _answers(m)) else None} if desk else {}),
             # out: its WhatsApp ticks (sent, delivered, read, failed) and when
             "delivery_status": m.delivery_status,
             "delivery_status_at": m.delivery_status_at.isoformat() if m.delivery_status_at else None,
@@ -143,13 +169,13 @@ def camera_out(links: list) -> list[dict]:
 
 def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows: dict | None = None,
              merged_from: dict | None = None, inbox: bool | None = None,
-             cameras: dict | None = None) -> dict:
+             cameras: dict | None = None, quoted: dict | None = None) -> dict:
     """desk=True adds who decided last and when; with full, also every decision (desk_events) for the chat and the
     FTP footage's thumbnails/previews. footage_rows: footage_previews.rows_for() of a whole page, fetched once by a
     list caller; a single item fetches its own. merged_from: merged_from_of() of a whole page, likewise.
     inbox: the caller may open the inbox (page.inbox), so sees which stories were merged (merged_into, merged_from,
     merged_count), as it sees text and files; default: full (callers pass full=caller.can("page.inbox")).
-    cameras: camera_links.of() of a whole page, likewise.
+    cameras: camera_links.of() of a whole page, likewise. quoted: quoted_of() of a whole page, likewise.
     list_at: where the desk list places the story (received_at, or its newest merged piece); page with it."""
     out = {
         "id": str(item.id), "source": item.source, "headline": item.headline, "slug": item.slug,
@@ -172,7 +198,9 @@ def item_out(item: Item, *, full: bool = False, desk: bool = False, footage_rows
     if full:
         out["body"] = item.body
         out["media"] = [media_out(m) for m in item.media]
-        out["messages"] = [message_out(m, item, desk) for m in item.messages if not is_label(m)]
+        if desk and quoted is None:
+            quoted = quoted_of(object_session(item), [item])
+        out["messages"] = [message_out(m, item, desk, quoted) for m in item.messages if not is_label(m)]
     if desk:  # desk names and internal notes: never for the reporter portal, nor a decision's snapshot
         out["reviewed_by"] = item.reviewer.name if item.reviewer else None
         out["reviewed_at"] = item.reviewed_at.isoformat() if item.reviewed_at else None

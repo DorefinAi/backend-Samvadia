@@ -33,7 +33,7 @@ from app.models import (
     DecisionAction, DeskUpload, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, ReporterPhone, Story,
 )
 from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, load_caller, require
-from app.serialize import district_out, item_out, merged_from_of, places_of, reporter_out, story_out
+from app.serialize import district_out, item_out, merged_from_of, places_of, quoted_of, reporter_out, story_out
 from app.services import district_suggest
 from app.services import districts as district_service
 from app.services import camera, camera_links
@@ -198,8 +198,9 @@ def list_items(
     dupes = duplicates.matches_for(db, [i.id for i in items])  # one query: possible duplicates, best first
     cameras = camera_links.of(db, [i.id for i in items]) if full and camera.enabled() else {}  # one query
     merged = merged_from_of(db, [i.id for i in items]) if inbox else {}  # one query: the stories merged into each
+    quoted = quoted_of(db, items) if full else None  # two queries: the messages that replies on this page answer
     return {"items": [{**item_out(i, full=full, desk=True, footage_rows=rows, merged_from=merged, inbox=inbox,
-                                  cameras=cameras),
+                                  cameras=cameras, quoted=quoted),
                        "unread_count": unread.get(i.id, 0),
                        "duplicates": dupes.get(i.id, [])}
                       for i in items],
