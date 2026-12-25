@@ -392,7 +392,7 @@ def _where_to_save(db: Session, item: Item) -> bool:
         except Exception as e:
             raise RetryLater(300, f"FTP not reachable to look for the footage: {type(e).__name__}: {e}") from e
     try:
-        if lister is not None and item.footage_status not in ("found", "manual") and footage.eligible(item):
+        if lister is not None and item.footage_status not in ("found", "manual", "none") and footage.eligible(item):
             footage.apply(item, footage.compute(lister, item), now())  # one more look before saving anything
         if item.footage_status in ("found", "manual") and item.footage_path:
             release_waiting(db, item)  # the footage is there already: the story goes into the feed now

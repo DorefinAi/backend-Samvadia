@@ -184,7 +184,7 @@ def _combine_footage(target: Item, others: list[Item]) -> None:
     with none takes the first other's; files under another folder are left out (a file is named inside its folder).
     What the desk took off a story stays off in the story they become."""
     off = set(footage.left_out(target))
-    if target.footage_status != "manual":
+    if target.footage_status not in ("manual", "none"):  # "none": the desk said there is none
         for other in others:
             if other.footage_status not in ("found", "manual") or not other.footage_path:
                 continue

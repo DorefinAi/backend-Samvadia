@@ -145,7 +145,7 @@ def _restart_footage(item: Item) -> None:
     """The desk moved the story to another district: the footage search starts again there (a folder the desk picked
     by hand stays)."""
     from app.services import footage
-    if item.footage_status == "manual":
+    if item.footage_status in ("manual", "none"):
         return
     item.footage_status, item.footage_path, item.footage_files, item.footage_bytes = "not_checked", None, [], 0
     item.footage_wait_until, item.footage_checked_at = None, None

@@ -575,6 +575,12 @@ def wait_hours() -> timedelta:
     return timedelta(hours=get_settings().footage_wait_hours)
 
 
+def none(item) -> None:
+    """The desk says the story has no footage on the newsroom FTP: nothing is looked for until it asks again."""
+    item.footage_status, item.footage_path, item.footage_files, item.footage_bytes = "none", None, [], 0
+    item.footage_wait_until, item.footage_left_out = None, None
+
+
 def eligible(item) -> bool:
     """A story with a district (that has an FTP folder) and a reporter slug: something to match on."""
     return (item.kind == "story" and bool(item.slug_key) and item.district is not None
@@ -583,7 +589,7 @@ def eligible(item) -> bool:
 
 def start(item, now: datetime | None = None) -> None:
     """Called when an item gets its slug, district or kind: start (or stop) looking for its footage."""
-    if item.footage_status == "manual":
+    if item.footage_status in ("manual", "none"):
         return
     if eligible(item):
         if item.footage_status == "not_checked":
@@ -633,6 +639,8 @@ def compute(lister: Lister, item) -> Match | None:
     """The footage for an item as it is now on the FTP (manual: what is at the desk's path)."""
     if item.footage_status == "manual":
         return files_at(lister, item.footage_path) if item.footage_path else None
+    if item.footage_status == "none":
+        return None
     district = _district_of(item)
     if district is None or not eligible(item):
         return None
@@ -659,6 +667,8 @@ def _rivals(item) -> list[str]:
 def apply(item, match: Match | None, now: datetime) -> bool:
     """Write a check's result onto the item. Returns True when what the desk sees changed."""
     manual = item.footage_status == "manual"
+    if item.footage_status == "none":
+        return False  # the desk said so, maybe while the FTP was being read
     if match is not None and ((match.how == "manual") != manual or (
             manual and match.path != ftp.clean_path(item.footage_path or ""))):
         # Computed for another state (the desk picked, changed or cleared a manual path while the FTP was being

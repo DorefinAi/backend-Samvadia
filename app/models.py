@@ -60,7 +60,8 @@ QUEUES = ("default", "media", "gpu", "cloud", "previews", "checks", "portal_medi
 ITEM_KINDS = ("story", "press_release", "day_plan", "not_a_story")
 # not_checked: nothing to match on (no district or no reporter slug, or not a story) · waiting: looked for on the
 # newsroom FTP until footage_wait_until · found · not_found: still nothing at footage_wait_until · manual: the desk
-FOOTAGE_STATES = ("not_checked", "waiting", "found", "not_found", "manual")
+# picked it · none: the desk says there is none
+FOOTAGE_STATES = ("not_checked", "waiting", "found", "not_found", "manual", "none")
 # footage_previews: what one FTP footage file is, and its thumbnail / 480p preview (app/services/footage_previews.py)
 FOOTAGE_FILE_KINDS = ("image", "video", "other")
 FOOTAGE_PREVIEW_STATES = ("pending", "done", "failed", "skipped")

@@ -1556,6 +1556,7 @@ class NewStoryIn(BaseModel):
     priority: str = "normal"
     slug: str | None = None  # any form that can name a folder; empty: the desk still has to make one
     footage_path: str | None = None  # a folder or file on the newsroom drive, as PUT .../footage takes
+    no_footage: bool = False  # the desk says there is none: it is not looked for
 
 
 def _item_json(db: Session, caller: Caller, item: Item) -> dict:
@@ -1635,6 +1636,8 @@ def new_story(body: NewStoryIn, response: Response, caller: Caller = Depends(req
             raise HTTPException(422, too_long.replace(" Nothing was saved.", ""))
     if match is not None:
         _apply_footage_pick(db, item, match)
+    elif body.no_footage:
+        footage.none(item)
     finalize(db, item)  # the slug (built or typed), then ready for Approve, or needs_desk with its note
     db.add(Audit(actor_id=caller.user.id, action="item.create", target_type="item", target_id=str(item.id),
                  before=None, after=_snapshot(item)))
@@ -1968,6 +1971,7 @@ def cancel_upload(upload_id: uuid.UUID, caller: Caller = Depends(require("desk.r
 
 class FootageIn(BaseModel):
     path: str | None = Field(default=None, max_length=1000)
+    none: bool = False  # the story has no footage
     version: int
 
 
@@ -2020,6 +2024,12 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
                     db: Session = Depends(get_db)):
     """Run the matcher now, without the listing cache, and look for another FOOTAGE_WAIT_HOURS from now. A manual pick is re-listed (files keep arriving)."""
     item = _item(db, item_id, lock=True, caller=caller)
+    if item.footage_status == "none" and not footage.eligible(item):  # "no footage" taken back; nothing to search with yet
+        item.footage_status = "not_checked"
+        item.version += 1
+        item_changed(db, item)
+        db.commit()
+        return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
     if item.footage_status != "manual" and not footage.eligible(item):
         reason = ("it is not a story" if item.kind != "story" else "it has no district" if item.district is None
                   else "its district has no FTP folder" if not item.district.ftp_folder
@@ -2027,7 +2037,7 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
         raise HTTPException(409, f"Nothing to look for: {reason}. Pick the footage by hand instead.")
     if item.footage_status != "manual":  # the search starts over: often for the first minutes, then up to FOOTAGE_WAIT_HOURS
         item.footage_wait_until = now() + footage.wait_hours()
-    if item.footage_status in ("not_found", "not_checked"):
+    if item.footage_status in ("not_found", "not_checked", "none"):  # none: the desk looks for it again
         item.footage_status = "waiting"
     checked = (item.footage_status, item.footage_path)  # what this check is computed for
     db.commit()
@@ -2042,7 +2052,7 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
     _refuse_merged(item, caller)  # merged while the FTP answered
     # No lock was held while the FTP answered: if the desk picked (or changed, or cleared) a manual path
     # meanwhile, this result belongs to the old state; drop it, as footage_scan does.
-    if "manual" in (checked[0], item.footage_status) and (item.footage_status, item.footage_path) != checked:
+    if {"manual", "none"} & {checked[0], item.footage_status} and (item.footage_status, item.footage_path) != checked:
         db.rollback()
         return {"item": item_out(db.get(Item, item_id), full=caller.can("page.inbox"), desk=True)}
     footage.apply(item, match, now())
@@ -2055,12 +2065,17 @@ def recheck_footage(item_id: uuid.UUID, caller: Caller = Depends(require("desk.r
 @router.put("/items/{item_id}/footage")
 def set_footage(item_id: uuid.UUID, body: FootageIn, caller: Caller = Depends(require("desk.review")),
                 db: Session = Depends(get_db)):
-    """The desk picks the footage by hand (status manual), or clears its pick (path null: back to waiting)."""
+    """The desk picks the footage by hand (status manual), clears its pick (path null: back to waiting), or says the story
+    has none (none true: not looked for any more, until the desk asks again)."""
     item = _item(db, item_id, lock=True, caller=caller)
     if body.version != item.version:
         raise HTTPException(409, "Someone else changed this story. Reload it and try again.")
     before = _footage_snapshot(item)
-    if body.path is None or not body.path.strip():
+    if body.none:
+        if body.path:
+            raise HTTPException(422, "Send a footage path or none, not both.")
+        footage.none(item)
+    elif body.path is None or not body.path.strip():
         item.footage_status, item.footage_path, item.footage_files, item.footage_bytes = "not_checked", None, [], 0
         item.footage_wait_until = None
         footage.start(item)
