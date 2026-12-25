@@ -16,7 +16,7 @@ def _own_settings(monkeypatch):
 
 
 def _item(received_utc: datetime, typed: str | None):
-    return SimpleNamespace(received_at=received_utc, parsed={"date": typed} if typed else {}, slug="S", id="x")
+    return SimpleNamespace(received_at=received_utc, parsed={"date": typed} if typed else {}, slug="S", reporter_slug=None, id="x")
 
 
 @pytest.mark.parametrize("typed, want", [
@@ -34,6 +34,18 @@ def _item(received_utc: datetime, typed: str | None):
 def test_slug_date_trusted_only_when_near(typed, want):
     from app.tasks import _story_day
     assert _story_day(_item(datetime(2026, 12, 9, 6, 0, tzinfo=timezone.utc), typed)) == want
+
+
+@pytest.mark.parametrize("slug, own, came, want", [
+    ("121226_JPR_X_AV_A", None, 9, date(2026, 12, 12)),              # made at the desk three days after it came
+    ("121226_JPR_X_AV_A", "121226_JPR_X_AV_A", 9, date(2026, 12, 9)),  # the reporter's own: too far from its day
+    ("051226_JPR_X_AV_A", None, 9, date(2026, 12, 9)),               # too old to be trusted
+    ("131226_JPR_X_AV_A", None, 9, date(2026, 12, 9))])              # tomorrow
+def test_a_slug_made_at_the_desk_carries_its_own_day(monkeypatch, slug, own, came, want):
+    from app import tasks
+    monkeypatch.setattr(tasks, "now", lambda: datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc))
+    item = SimpleNamespace(received_at=datetime(2026, 12, came, 6, 0, tzinfo=timezone.utc), parsed={}, slug=slug, reporter_slug=own, id="x")
+    assert tasks._story_day(item) == want
 
 
 def test_arrival_day_is_ist():

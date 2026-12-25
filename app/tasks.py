@@ -35,7 +35,8 @@ from app.jobs import GiveUp, RetryLater, enqueue, now
 from app.models import KV, Event, FeedLog, Item, Job, Location, LoginEvent, Media, Message, OpsHeartbeat, OpsLog
 from app.services import footage, footage_previews, ftp, mail, missed, previews, storage, whatsapp
 from app.services.filenames import generated_name, safe_name, unique_name
-from app.services.slug import IST, dated, renamed_folder
+from app.services.reporter_slug import folder_slug
+from app.services.slug import IST, dated, renamed_folder, slug_day
 from app.stories import release_waiting
 
 log = logging.getLogger("tasks")
@@ -299,8 +300,12 @@ def ftp_upload_failed(db: Session, payload: dict, error: str) -> None:
 # A reporter's typo (09012026 on 9 Dec, 041026 on 4 Dec) would otherwise make a bogus JAN_2026 or OCT folder on the FTP.
 def _story_day(item: Item):
     """The day a story is filed under: the date in its slug when it is near the day the story came in (a story sent
-    late keeps its own day), else the day it came in (IST)."""
+    late keeps its own day), else the day it came in (IST). A slug made at the desk carries the day it was made (owner,
+    25 Dec 2026), so its date counts up to today, however long the story waited."""
     came = item.received_at.astimezone(IST).date()
+    made = slug_day(item.slug) if item.slug and item.slug.lower() != (folder_slug(item.reporter_slug) or "").lower() else None
+    if made and came - timedelta(days=get_settings().slug_date_before_days) <= made <= now().astimezone(IST).date():
+        return made
     parsed = (item.parsed or {}).get("date")
     if parsed:
         try:

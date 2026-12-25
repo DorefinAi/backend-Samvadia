@@ -24,7 +24,7 @@ def _client(make_user, username="choices_admin", role="admin"):
     return client
 
 
-def _story(reporter_slug=None, slug_edited=False, intake_state="ready"):
+def _story(reporter_slug=None, slug_edited=False, intake_state="ready", story_type="AV"):
     from app.config import get_settings
     from app.db import session_scope
     from app.models import Item, Reporter
@@ -39,7 +39,7 @@ def _story(reporter_slug=None, slug_edited=False, intake_state="ready"):
         item = Item(org_id=get_settings().org_id, source="whatsapp", headline=STORY.splitlines()[0], body=STORY,
                     intake_state=intake_state, review_state="pending", received_at=at, last_message_at=at, kind="story",
                     sender_contact=phone, reporter_id=r.id, conversation_key=phone,
-                    reporter_slug=reporter_slug, slug_edited=slug_edited)
+                    reporter_slug=reporter_slug, slug_edited=slug_edited, story_type=story_type)
         db.add(item)
         db.flush()
         return str(item.id)
@@ -202,6 +202,11 @@ def test_generate_builds_the_slug_once_for_a_story_with_a_reporter_and_no_slug(s
         it = db.get(Item, __import__("uuid").UUID(item))
         assert it.slug == slug and it.slug_edited is False
     assert client.post(f"/desk/items/{item}/slug/generate").json()["item"]["slug"] == slug       # a second call changes nothing
+
+
+def test_generate_needs_a_visual_type(stack, make_user, model_on):
+    r = _client(make_user).post(f"/desk/items/{_story(story_type=None)}/slug/generate")
+    assert r.status_code == 422 and "visual type" in r.json()["detail"]
 
 
 def test_generate_does_nothing_without_a_reporter_or_with_a_typed_slug(stack, make_user, model_on):

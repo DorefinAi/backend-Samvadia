@@ -9,7 +9,7 @@ folder; a file name already there gets _2, _3 ...
 """
 import re
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from app.services.translit import has_devanagari, transliterate
 
@@ -101,6 +101,15 @@ def build_slug(received_at: datetime, city_code: str | None, subject: str, story
 _DATED = re.compile(r"(?<!\d)(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])(?:20)?\d\d(?!\d)|"
                     r"(?<!\d)(?:0?[1-9]|[12]\d|3[01])_(?:0?[1-9]|1[0-2])_(?:20)?\d\d(?!\d)|"
                     r"(?<!\d)\d{1,2}_?(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:_|\d|$)", re.I)
+
+
+def slug_day(slug: str | None) -> date | None:
+    """The day a slug starts with (251226_...), None when it does not start with one."""
+    m = re.match(r"(\d\d)(\d\d)(?:20)?(\d\d)(?!\d)", slug or "", re.ASCII)
+    try:
+        return date(2000 + int(m[3]), int(m[2]), int(m[1])) if m else None
+    except ValueError:
+        return None
 
 
 def dated(slug: str, day: str) -> str:

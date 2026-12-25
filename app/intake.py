@@ -493,9 +493,10 @@ class SlugAsk:
     emails: tuple[str, ...] = ()
     sender: str | None = None
     item_id: uuid.UUID | None = None
+    dated: datetime | None = None  # the day in the slug; None: the day the story came in
 
     def slug(self, subject: str) -> str:
-        return build_slug(self.received_at, self.city, subject, self.story_type, self.slug_code,
+        return build_slug(self.dated or self.received_at, self.city, subject, self.story_type, self.slug_code,
                           get_settings().slug_subject_max_words)
 
 

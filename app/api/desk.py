@@ -375,7 +375,7 @@ class SlugIn(BaseModel):
     reporter_id: uuid.UUID | None = None
     city_code: str | None = Field(default=None, max_length=8)
     story_type: str | None = Field(default=None, max_length=8)
-    item_id: uuid.UUID | None = None  # the message it is made from: its day goes in the slug
+    item_id: uuid.UUID | None = None  # the message it is made from
     tried: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=60)
     # A reporter being added now, saved only when the story is sent: the code they will get, so the slug ends with it
     new_reporter: str | None = Field(default=None, max_length=16, pattern=r"^[A-Za-z0-9]+$")
@@ -386,14 +386,18 @@ class SlugIn(BaseModel):
 @router.post("/slug/generate")
 def generate_new_slug(body: SlugIn, caller: Caller = Depends(require("desk.review", ("page.inbox",))), db: Session = Depends(get_db)):
     """The Generate button in New story: the rules pick the words, the trained model improves them, the rules build the
-    slug. Each press gives other words than those in `tried`. Nothing is saved. {"choice": {"slug", "subject", "model"}};
+    slug, dated today. It needs a reporter and a visual type (owner, 25 Dec 2026). Each press gives other words than those in `tried`. Nothing is saved. {"choice": {"slug", "subject", "model"}};
     "model" false: the rules alone made it. {"choice": null}: nothing new, or "busy": true, the model has a queue."""
     if body.story_type and body.story_type not in STORY_TYPES:
         raise HTTPException(422, f"story_type must be one of {', '.join(STORY_TYPES)}.")
     reporter = db.get(Reporter, body.reporter_id) if body.reporter_id else None
+    if reporter is None and not body.new_reporter:
+        raise HTTPException(422, "Add the reporter name from the dropdown first.")
+    if not body.story_type:
+        raise HTTPException(422, "Select the visual type first.")
     item = _item(db, body.item_id) if body.item_id else None
-    ask = SlugAsk(text=body.text.strip(), received_at=item.received_at if item else now(),
-                  story_type=body.story_type or get_settings().default_story_type,
+    ask = SlugAsk(text=body.text.strip(), received_at=item.received_at if item else now(), dated=now(),
+                  story_type=body.story_type,
                   city=body.city_code or (reporter.city_code if reporter else None),
                   reporter_id=reporter.id if reporter else None,
                   slug_code=reporter.slug_code if reporter else (body.new_reporter or "").upper() or None,
@@ -440,11 +444,13 @@ def magic_slug(item_id: uuid.UUID, body: MagicIn, caller: Caller = Depends(requi
 @router.post("/items/{item_id}/slug/generate")
 def generate_slug(item_id: uuid.UUID, caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
     """Opening a story that has a reporter but no slug yet: build it now (rules + trained model), as picking the reporter
-    does, and let the story move on (finalize). It stays an ordinary slug: editable, and the magic button changes it.
+    does, and let the story move on (finalize). 422 without a visual type, as the Generate button. It stays an ordinary slug: editable, and the magic button changes it.
     Does nothing for a story that already has a slug, has no reporter, or whose reporter typed the slug."""
     item = _item(db, item_id, caller=caller)  # not locked yet: the model answers first, without holding the story or a connection
     if item.slug or item.reporter_id is None or item.reporter_slug or latest_story(db, item) is not None:
         return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+    if not item.story_type:
+        raise HTTPException(422, "Select the visual type first.")
     picked = _picked_subject(db, item, item.reporter, release=db.rollback)  # the connection goes back before the model is asked
     item = _item(db, item_id, lock=True, caller=caller)  # now lock, and look again: another tab or the worker may have been first
     if item.slug or item.reporter_id is None or item.reporter_slug or latest_story(db, item) is not None:
