@@ -129,7 +129,7 @@ def test_an_unknown_or_inactive_reporter_is_a_404(desk, local_ftp):  # noqa: F81
 @pytest.mark.parametrize("field,value,says", [
     ("headline", "   ", "Type a headline."),
     ("headline", "x" * 161, "at most 160"),
-    ("body", "x" * 20001, "at most 20000"),
+    pytest.param("body", "x" * 40003, "3 over the limit", id="body-too-long"),
     ("category", "Gossip", "category must be one of"),
     ("priority", "urgent", "priority must be one of"),
     ("slug", "??", "Slug is required"),

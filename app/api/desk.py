@@ -245,10 +245,20 @@ def mark_unread(item_id: uuid.UUID, caller: Caller = Depends(require("desk.view"
     return _read_state(item_id, caller, db, reads.mark_unread)
 
 
+BODY_MAX = 40000  # characters (owner, 25 Dec 2026); the reporter portal keeps its own limit
+
+
+def _body_fits(text: str) -> None:
+    """422 when the story is too long. It is never cut: the desk shortens it."""
+    if len(text) > BODY_MAX:
+        raise HTTPException(422, f"The story text is {len(text):,} characters, {len(text) - BODY_MAX:,} over the limit of "
+                                 f"{BODY_MAX:,}. Shorten it; nothing was cut.")
+
+
 class ItemPatch(BaseModel):
     version: int
     headline: str | None = Field(default=None, max_length=160)
-    body: str | None = Field(default=None, max_length=20000)
+    body: str | None = None  # at most BODY_MAX, checked in the endpoint: the desk is told how much is over
     slug_subject: str | None = Field(default=None, max_length=80)
     story_type: str | None = None
     reporter_id: uuid.UUID | None = None
@@ -292,6 +302,8 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
         raise HTTPException(422, f"category must be one of {', '.join(CATEGORIES)}.")
     if patch.priority is not None and patch.priority not in PRIORITIES:
         raise HTTPException(422, f"priority must be one of {', '.join(PRIORITIES)}.")
+    if patch.body is not None and patch.body != item.body:  # a longer one that arrived so is never touched
+        _body_fits(patch.body)
     if patch.city_code == "":
         patch.city_code = None  # back to the reporter's city
     if patch.city_code:
@@ -358,7 +370,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
 
 class SlugIn(BaseModel):
     """The story as it stands in the desk's New story panel; none of it need be saved yet."""
-    text: str = Field(default="", max_length=21000)  # BODY_MAX and a headline
+    text: str = Field(default="", max_length=21000)  # the start of a long story is enough for its slug
     reporter_id: uuid.UUID | None = None
     city_code: str | None = Field(default=None, max_length=8)
     story_type: str | None = Field(default=None, max_length=8)
@@ -1520,9 +1532,6 @@ def fetch_runs(limit: int = Query(30, le=200), caller: Caller = Depends(require(
 # files from the PC (sent in parts, app/services/desk_uploads.py) and/or a footage folder already on the newsroom drive.
 # The story is like any other once made: the slug is built (or typed), it waits "ready" for Approve.
 
-BODY_MAX = 20000  # as ItemPatch.body and the reporter portal
-
-
 class NewStoryIn(BaseModel):
     """Types only here: lengths and choices are checked in the endpoint, so a wrong field gets a plain sentence."""
     client_id: uuid.UUID  # made by the form once; the same form sent again returns the story it made
@@ -1554,8 +1563,7 @@ def _new_story_fields(db: Session, body: NewStoryIn) -> tuple[str, str, str | No
         raise HTTPException(422, "Type a headline.")
     if len(headline) > HEADLINE_MAX:
         raise HTTPException(422, f"The headline is {len(headline)} characters; at most {HEADLINE_MAX}.")
-    if len(text) > BODY_MAX:
-        raise HTTPException(422, f"The story text is {len(text)} characters; at most {BODY_MAX}.")
+    _body_fits(text)
     if body.category is not None and body.category not in CATEGORIES:
         raise HTTPException(422, f"category must be one of {', '.join(CATEGORIES)}.")
     if body.priority not in PRIORITIES:
