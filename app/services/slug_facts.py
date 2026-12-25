@@ -39,14 +39,31 @@ _FACTS: tuple[tuple[str, str], ...] = (
     (r"ACC?IDENTS?|HADSA|HADSE|DURGHATNA",
      "हादस*|दुर्घटना*|टक्कर*|टकरा*|भिडंत*|भिड गय*|भिड गई|पलट*|एक्सीडेंट*|एक्सिडेंट*|ऐक्सीडेंट*|एक्सीडेन्ट*|कुचल*|रौंद*|चपेट|गिरने से|गिरकर|गिर गय*|गिर गई|गिर गए"
      "|अनियंत्रित|बेकाबू|डूब*|फिसल*|धंस*|ढह*|accident*|hadsa*|crash*|collision*|overturn*|durghatna*"),
+    # An agency or a party (owner, 25 Dec 2026: NHAI on a story that never names it)
+    (r"NHAI", "एनएचएआई*|एनएचआई|एन एच ए आई|राष्ट्रीय राजमार्ग*|नेशनल हाईवे*|नेशनल हाइवे*|हाईवे अथॉरिटी|हाइवे अथॉरिटी|nhai|national highway*"),
+    (r"JDA", "जेडीए*|जे डी ए|जविप्रा|विकास प्राधिकरण*|jda|development authority"),
+    (r"PWD", "पीडब्ल्यूडी*|पीडब्लूडी*|पी डब्ल्यू डी|सार्वजनिक निर्माण*|सानिवि|pwd|public works"),
+    (r"PHED", "पीएचईडी*|जलदाय*|जन स्वास्थ्य अभियांत्रिकी*|जनस्वास्थ्य अभियांत्रिकी*|phed"),
+    (r"CBI", "सीबीआई*|सी बी आई|केंद्रीय अन्वेषण*|केंद्रीय जांच ब्यूरो|cbi"),
+    (r"NIA", "एनआईए*|एन आई ए|राष्ट्रीय जांच एजेंसी|राष्ट्रीय अन्वेषण*|nia"),
+    (r"SOG", "एसओजी*|एस ओ जी|स्पेशल ऑपरेशन*|sog"),
+    (r"BSF", "बीएसएफ*|बी एस एफ|सीमा सुरक्षा बल|bsf"),
+    (r"RIICO", "रीको*|riico"),
+    (r"BJP|BHAJPA", "भाजपा*|बीजेपी*|बी जे पी|भारतीय जनता पार्टी|bjp|bhajpa"),
+    (r"CONGRESS", "कांग्रेस*|काँग्रेस*|कॉंग्रेस*|congress*"),
+    (r"RLP", "आरएलपी*|आर एल पी|रालोपा|राष्ट्रीय लोकतांत्रिक पार्टी|rlp"),
 )
 _WORD = re.compile(r"[ऀ-ॣ०-९ॲ-ॿA-Za-z0-9]+|[।.!?\n]")
+# सी.बी.आई. and N.H.A.I.: letters with full stops are one word, not sentences
+_LETTER = r"(?:[a-z]|डब्ल्यू|डब्लू|क्यू|एक्स|वाई|जेड|एफ|एच|आई|एल|एम|एन|आर|एस|ए|बी|सी|डी|ई|जी|जे|के|ओ|पी|टी|यू|वी)"
+_DOTTED = re.compile(rf"(?<![\wऀ-ॿ]){_LETTER}(?:\.\s?{_LETTER}(?![\wऀ-ॿ]))+")
 _DENIED = re.compile(r" (?:कोई (?:[^ |]+ ){0,5}?|किसी (?:की|का|के) (?:[^ |]+ ){1,3}?)(?:नहीं|नही|ना|न)(?= )")
 
 
 def _plain(text: str) -> str:
     """The story as single words with a space on each side, | between sentences, nukta and joiners away (पकड़ = पकड)."""
     text = re.sub("[़​-‍]", "", unicodedata.normalize("NFD", text)).lower()
+    text = _DOTTED.sub(lambda m: re.sub(r"[.\s]", "", m[0]), text)
     words = [w if w[0] not in "।.!?\n" else "|" for w in _WORD.findall(text)]
     line = f" {' '.join(words)} "
     line = line.replace(" ए | सी | बी ", " एसीबी ").replace(" आत्म हत्या", " आत्महत्या")

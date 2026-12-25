@@ -132,3 +132,23 @@ def test_an_odd_answer_from_ollama_still_loads_the_model(monkeypatch, tmp_path):
 def test_a_renamed_folder_keeps_its_day(old, new):
     from app.services.slug import renamed_folder
     assert renamed_folder(old, "BUS_AAG", "221226") == new
+
+
+@pytest.mark.parametrize("word, story, wrong", [
+    ("NHAI", "सड़क पर गड्ढे से हादसा", True), ("NHAI", "एनएचएआई ने टोल बढ़ाया", False), ("NHAI", "राष्ट्रीय राजमार्ग पर जाम", False),
+    ("BJP", "भाजपा की बैठक", False), ("BJP", "पार्षद का धरना", True), ("CONGRESS", "कांग्रेस का प्रदर्शन", False),
+    ("JDA", "जेडीए की कार्रवाई", False), ("JDA", "नगर निगम की कार्रवाई", True), ("PHED", "जलदाय विभाग की लापरवाही", False),
+    ("CBI", "सी.बी.आई. ने छापा मारा", False), ("JDA", "जे. डी. ए. की टीम", False), ("NHAI", "N.H.A.I. ने कहा", False),
+    ("PWD", "पी.डब्ल्यू.डी. की सड़क", False), ("BJP", "बी.जे.पी. की बैठक", False), ("SOG", "एस.ओ.जी. की दबिश", False),
+    ("CBI", "जयपुर में सीबीएसई परीक्षा", True)])
+def test_an_agency_is_only_named_when_the_story_names_it(word, story, wrong):
+    assert unsaid(word, story) is wrong
+
+
+def test_the_model_never_adds_a_name_the_story_does_not_have():
+    story = "जयपुर में रमेश सिंह ने पानी की समस्या को लेकर धरना दिया और कलेक्टर को ज्ञापन सौंपा।"
+    rules = S.pick(story)
+    people = frozenset({"SINGH", "RAMESH", "DINESH"})
+    ask = lambda _: "DINESH_RAMESH_DHARNA"  # noqa: E731
+    assert M.model_words(rules, reporter="A", city="x", reporter_key=None, call=ask, people=people) == ["RAMESH", "DHARNA"]
+    assert M.model_words(rules, reporter="A", city="x", reporter_key=None, call=lambda _: "SINGH_DHARNA", people=people) == ["SINGH", "DHARNA"]

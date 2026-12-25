@@ -363,7 +363,8 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter, release=None, m
         skip = _district_words(db) | slug_subject.name_words(reporter.name) | slug_subject.near_names(text, reporter.name)
         lex = slug_subject.lexicon()
         who = slug_subject.reporter_key(lex, item.sender_contact, *reporter.email_list)  # the reporter's own habits
-        rules = slug_subject.pick(text, skip=skip, people=_people(db), max_words=get_settings().slug_subject_max_words,
+        people = _people(db)
+        rules = slug_subject.pick(text, skip=skip, people=people, max_words=get_settings().slug_subject_max_words,
                                   received=item.received_at.astimezone(IST).date(), words=lex, reporter=who)
         words = rules.words
         if model and get_settings().slug_model_enabled:  # the trained model mixed with the rules (slug_model.py); the rules' when it gives none
@@ -372,7 +373,7 @@ def _picked_subject(db: Session, item: Item, reporter: Reporter, release=None, m
             if release:
                 release()
             words = slug_model.pick(rules, reporter=who_name, city=city, reporter_key=who, db_usual=usual, skip=skip,
-                                    max_words=get_settings().slug_subject_max_words) or words
+                                    max_words=get_settings().slug_subject_max_words, people=people) or words
         elif model and get_settings().slug_llm_enabled:  # the local LLM's words first (slug_llm.py); the rules' when it gives none
             words = slug_llm.pick(text, reporter.name, skip, get_settings().slug_subject_max_words,
                                   received=item.received_at.astimezone(IST).date(),
@@ -438,12 +439,13 @@ def slug_choices(db: Session, item: Item, release=None) -> list[dict]:
         lex = slug_subject.lexicon()
         who = slug_subject.reporter_key(lex, sender, *emails)
         max_words = get_settings().slug_subject_max_words
-        rules = slug_subject.pick(text, skip=skip, people=_people(db), max_words=max_words, words=lex, reporter=who,
+        people = _people(db)
+        rules = slug_subject.pick(text, skip=skip, people=people, max_words=max_words, words=lex, reporter=who,
                                   received=received_at.astimezone(IST).date())
         usual = _reporter_usual(db, emails, rname, item_id, received_at)
         if release:
             release()
-        words = slug_model.model_words(rules, reporter=slug_code or rname, city=city, reporter_key=who, db_usual=usual)
+        words = slug_model.model_words(rules, reporter=slug_code or rname, city=city, reporter_key=who, db_usual=usual, people=people)
         if not words:
             return []  # the model is down or said nothing: nothing to choose between, and nothing remembered
         with _CHOICES_LOCK:
@@ -525,7 +527,8 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
         lex = slug_subject.lexicon()
         who = slug_subject.reporter_key(lex, ask.sender, *ask.emails)
         max_words = get_settings().slug_subject_max_words
-        rules = slug_subject.pick(ask.text, skip=skip, people=_people(db), max_words=max_words, words=lex, reporter=who,
+        people = _people(db)
+        rules = slug_subject.pick(ask.text, skip=skip, people=people, max_words=max_words, words=lex, reporter=who,
                                   received=ask.received_at.astimezone(IST).date())
         usual = _reporter_usual(db, list(ask.emails), ask.name, ask.item_id, ask.received_at)
         if release:
@@ -533,7 +536,7 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
         cands = [c.word for c in rules.candidates]
         with _CHOICES_LOCK:
             words = _WORDS.get(stamp) if model_on else None
-        asked = dict(reporter=ask.slug_code or ask.name, city=ask.city, reporter_key=who, db_usual=usual)
+        asked = dict(reporter=ask.slug_code or ask.name, city=ask.city, reporter_key=who, db_usual=usual, people=people)
 
         def turn() -> None:  # one of the model's places, waited for only when the model is really asked
             nonlocal holding

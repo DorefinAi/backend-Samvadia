@@ -294,11 +294,22 @@ def ollama_call(messages: list[dict], temperature: float = 0) -> str:
     return ((r.json().get("message") or {}).get("content")) or ""
 
 
+def _named(word: str, rules: "S.SubjectPick") -> bool:
+    """The story has this name, in any spelling: सिंह is SINH here and SINGH in the slugs."""
+    spelling = S.lexicon().spelling
+    said = {c.word for c in rules.candidates}
+    for _, w in S.words_of(rules.story):
+        said.update((w, S.stem(w), spelling.get(S.stem(w)) or w))
+    return any(S.same_word(word, w) for w in said)
+
+
 def model_words(rules: "S.SubjectPick", *, reporter: str | None, city: str | None, reporter_key: str | None,
-                db_usual: list[str] | None = None, call: Call | None = None, temperature: float = 0) -> list[str]:
+                db_usual: list[str] | None = None, call: Call | None = None, temperature: float = 0,
+                people: frozenset[str] = frozenset()) -> list[str]:
     """The model's own subject words (before the mix), [] when it fails or says nothing usable. Never raises.
     temperature > 0 gives a different answer each time (the desk's magic button); 0 is the answer the slug is built from.
-    rules: slug_subject.pick(...) for this story. db_usual: the reporter's latest subjects from the database, newest first."""
+    rules: slug_subject.pick(...) for this story. db_usual: the reporter's latest subjects from the database, newest first.
+    people: every reporter's name words; one of them is only used when the story has it (it is habit otherwise)."""
     if not rules.sentences or not rules.candidates:
         return []
     if call is None and held():  # training has the graphics card: asking would load the model beside it
@@ -315,7 +326,8 @@ def model_words(rules: "S.SubjectPick", *, reporter: str | None, city: str | Non
                          usual=usual[:USUAL_N], similar=ctx.similar(stems_of(rules.sentences)) if ctx else [])
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
         send = call or (ollama_call if temperature == 0 else (lambda msgs: ollama_call(msgs, temperature)))
-        return [w for w in clean_answer(send(messages)) if not (rules.story and unsaid(w, rules.story))]
+        return [w for w in clean_answer(send(messages))
+                if not rules.story or not (unsaid(w, rules.story) or w in people and not _named(w, rules))]
     except httpx.TimeoutException:
         log.warning("slug model timed out after %.1fs", time.monotonic() - started)
     except Exception as e:  # noqa: BLE001  the model is down, a 4xx, bad JSON: the rules answer at once
@@ -325,7 +337,8 @@ def model_words(rules: "S.SubjectPick", *, reporter: str | None, city: str | Non
 
 def pick(rules: "S.SubjectPick", *, reporter: str | None, city: str | None, reporter_key: str | None,
          db_usual: list[str] | None = None, skip: frozenset[str] = frozenset(), max_words: int = MAX_WORDS,
-         call: Call | None = None) -> list[str]:
+         call: Call | None = None, people: frozenset[str] = frozenset()) -> list[str]:
     """The mixed subject words, [] when the model gives nothing (the caller then uses the rules' words)."""
-    words = model_words(rules, reporter=reporter, city=city, reporter_key=reporter_key, db_usual=db_usual, call=call)
+    words = model_words(rules, reporter=reporter, city=city, reporter_key=reporter_key, db_usual=db_usual, call=call,
+                        people=people)
     return mix([c.word for c in rules.candidates], words, skip, max_words) if words else []
