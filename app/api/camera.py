@@ -130,9 +130,26 @@ def _answer(db: Session, item: Item, caller: Caller, before: list, action: str) 
     after = [x.path for x in camera_links.of(db, [item.id]).get(item.id, [])]
     db.add(Audit(actor_id=caller.user.id, action=action, target_type="item", target_id=str(item.id),
                  before={"camera": before}, after={"camera": after}))
+    if after != before:
+        _tell_octopus(db, item, caller)
     item_changed(db, item, reporter=False, portal=False)
     db.commit()
     return {"item": item_out(item, full=caller.can("page.inbox"), desk=True)}
+
+
+def _tell_octopus(db: Session, item: Item, caller: Caller) -> None:
+    """A video put on (or taken off) a story already sent: Octopus gets the story again with its camera lines, as an
+    update under the same slug (owner, 26 Dec 2026). The video itself is never copied: it stays on the camera drive."""
+    from app.stories import create_story, latest_story
+
+    if item.review_state != "approved":
+        return
+    last = latest_story(db, item)
+    if last is None or last.kind == "kill":
+        return
+    story = create_story(db, item, caller.user, "update")
+    db.add(Audit(actor_id=caller.user.id, action="story.update", target_type="item", target_id=str(item.id),
+                 after={"story_id": str(story.id), "version": story.version, "why": "camera"}))
 
 
 @router.post("/items/{item_id}/camera")
