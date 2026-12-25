@@ -440,6 +440,7 @@ def slug_choices(db: Session, item: Item, release=None) -> list[dict]:
     item_id, received_at, story_type = item.id, item.received_at, item.story_type or get_settings().default_story_type
     city = item.city_code or reporter.city_code
     slug_code, rname, sender, emails = reporter.slug_code, reporter.name, item.sender_contact, list(reporter.email_list)
+    own = own_code(db, reporter)
     stamp = (item_id, hash(text), story_type, city, reporter.id, slug_code, slug_model.context_stamp())
     with _CHOICES_LOCK:
         if stamp in _CHOICES:
@@ -469,7 +470,7 @@ def slug_choices(db: Session, item: Item, release=None) -> list[dict]:
             if not subject_words(subject) or any(o["subject"] == subject for o in out):
                 continue
             out.append({"id": key, "label": label, "subject": subject,
-                        "slug": build_slug(received_at, city, subject, story_type, slug_code, max_words)})
+                        "slug": build_slug(received_at, city, subject, story_type, own, max_words)})
         out = out if len(out) > 1 else []
     except Exception:
         log.exception("slug choices failed for item %s", item_id, extra={"item_id": str(item_id)})
@@ -510,6 +511,16 @@ class SlugAsk:
                           get_settings().slug_subject_max_words)
 
 
+def own_code(db: Session, reporter: Reporter | None) -> str | None:
+    """The reporter's code for a slug Samvadia makes; None when another active reporter has the same one (six reporters
+    are DINESH): the slug is then made without it and the desk writes the name (owner, 26 Dec 2026)."""
+    if reporter is None or not reporter.slug_code:
+        return None
+    others = db.scalar(select(func.count()).select_from(Reporter).where(
+        func.upper(Reporter.slug_code) == reporter.slug_code.upper(), Reporter.active.is_(True), Reporter.id != reporter.id))
+    return None if others else reporter.slug_code
+
+
 def slug_magic(db: Session, item: Item, tried: list[str], release=None) -> dict | None:
     """slug_idea for a story as it is saved. None too for one without a reporter or with the reporter's own slug."""
     reporter = item.reporter
@@ -520,7 +531,7 @@ def slug_magic(db: Session, item: Item, tried: list[str], release=None) -> dict 
         text = f"{item.headline}\n{text}"
     return slug_idea(db, SlugAsk(
         text=text, received_at=item.received_at, story_type=item.story_type or get_settings().default_story_type,
-        city=item.city_code or reporter.city_code, reporter_id=reporter.id, slug_code=reporter.slug_code,
+        city=item.city_code or reporter.city_code, reporter_id=reporter.id, slug_code=own_code(db, reporter),
         name=reporter.name, emails=tuple(reporter.email_list), sender=item.sender_contact, item_id=item.id), tried, release)
 
 
@@ -661,7 +672,7 @@ def slug_for(db: Session, item: Item, picked: str | None = None, model: bool = T
         raise SlugError("Unknown sender: pick a reporter to build the slug.")
     subject = item.slug_subject or picked or _picked_subject(db, item, reporter, model=model) or item.headline or item.body
     slug = build_slug(item.received_at, item.city_code or reporter.city_code, subject, item.story_type or get_settings().default_story_type,
-                      reporter.slug_code, get_settings().slug_subject_max_words)
+                      own_code(db, reporter), get_settings().slug_subject_max_words)
     return same_slug_ci(db, item, slug)
 
 

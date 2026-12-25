@@ -24,7 +24,7 @@ from app.config import get_settings
 from app.db import SessionLocal, get_db
 from app.events import emit, item_changed
 from app.intake import (HEADLINE_MAX, MagicBusy, SlugAsk, _picked_subject, add_media, finalize, find_reporter, known_name, new_item, slug_choices, slug_idea, slug_magic, clean_tags, reporter_copy, reporter_linked, same_slug_ci, save_path_note, schedule_finalize,
-                         slug_for, start_move, start_upload, moves_on_approve)
+                         slug_for, start_move, start_upload, moves_on_approve, own_code)
 from app.jobs import enqueue, now
 from app.brain import config as brain_config
 from app.brain import tags as brain_tags
@@ -400,22 +400,25 @@ def generate_new_slug(body: SlugIn, caller: Caller = Depends(require("desk.revie
                   story_type=body.story_type,
                   city=body.city_code or (reporter.city_code if reporter else None),
                   reporter_id=reporter.id if reporter else None,
-                  slug_code=reporter.slug_code if reporter else (body.new_reporter or "").upper() or None,
+                  slug_code=own_code(db, reporter) if reporter else (body.new_reporter or "").upper() or None,
                   name=reporter.name if reporter else None, emails=tuple(reporter.email_list) if reporter else (),
                   sender=item.sender_contact if item else None, item_id=item.id if item else None)
     if body.words:
         db.rollback()
         try:
-            return {"choice": {"slug": ask.slug(body.words), "subject": body.words, "model": False}}
+            return {"choice": {"slug": ask.slug(body.words), "subject": body.words, "model": False,
+                               "shared_code": reporter is not None and ask.slug_code is None and bool(reporter.slug_code)}}
         except SlugError as e:
             raise HTTPException(422, str(e))
+    shared = reporter is not None and ask.slug_code is None and bool(reporter.slug_code)
     try:
         choice = slug_idea(db, ask, body.tried, release=db.rollback)  # the connection goes back before the model is asked
     except MagicBusy:
         return {"choice": None, "busy": True}
     finally:
         db.rollback()
-    return {"choice": choice and {k: choice[k] for k in ("slug", "subject", "model")}}
+    # shared: several reporters have this code, so the slug ends without it and the desk writes the name
+    return {"choice": choice and {**{k: choice[k] for k in ("slug", "subject", "model")}, "shared_code": shared}}
 
 
 class MagicIn(BaseModel):
