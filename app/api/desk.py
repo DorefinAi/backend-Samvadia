@@ -1352,7 +1352,16 @@ _INVISIBLE = re.compile("[\u200b-\u200f\u2028-\u202e\u2060\ufeff]")
 
 
 def _same_name(name: str) -> str:
-    return " ".join(_INVISIBLE.sub("", unicodedata.normalize("NFKC", name)).split()).casefold()
+    """A name whatever its case, spaces, dots and invisible characters."""
+    plain = _INVISIBLE.sub("", unicodedata.normalize("NFKC", name)).casefold()
+    return "".join(ch for ch in plain if unicodedata.category(ch)[0] in "LNM")
+
+
+def _refuse_same_name(db: Session, name: str) -> None:
+    """409 when an active reporter has this name already, whoever adds it (owner, 25 Dec 2026)."""
+    found = next((n for n in db.scalars(select(Reporter.name).where(Reporter.active)) if _same_name(n) == _same_name(name)), None)
+    if found:
+        raise HTTPException(409, f"{found} is already in the reporter list. Pick the name there.")
 
 
 def _desk_reporter(db: Session, body: ReporterIn) -> ReporterIn:
@@ -1366,8 +1375,7 @@ def _desk_reporter(db: Session, body: ReporterIn) -> ReporterIn:
     district = _district_code(db, body.district_code)
     if district is None:
         raise HTTPException(422, "Choose the reporter's district: their stories are saved in its folder.")
-    if _same_name(name) in {_same_name(n) for n in db.scalars(select(Reporter.name).where(Reporter.active))}:
-        raise HTTPException(409, f"{name} is already in the reporter list. Pick the name there.")
+    _refuse_same_name(db, name)
     taken = {c.upper() for c in db.scalars(select(Reporter.slug_code)) if c}
     base = code = body.slug_code.upper()
     n = 2
@@ -1386,6 +1394,8 @@ def add_reporter(body: ReporterIn, caller: Caller = Depends(require("desk.view",
         if not caller.can("desk.review"):
             raise HTTPException(403, "Your role cannot do this.")
         body = _desk_reporter(db, body)
+    else:
+        _refuse_same_name(db, body.name)
     reporter = Reporter(org_id=get_settings().org_id, name=body.name.strip(), slug_code=body.slug_code.upper())
     db.add(reporter)
     _apply_reporter(db, reporter, body.model_dump(exclude_unset=True))
@@ -1483,6 +1493,8 @@ def _edit_reporter(db: Session, caller: Caller, reporter_id: uuid.UUID, values: 
     if reporter is None:
         raise HTTPException(404, "Reporter not found.")
     before = reporter_out(reporter)
+    if reporter.active and values.get("name") and _same_name(values["name"]) != _same_name(reporter.name):
+        _refuse_same_name(db, values["name"])
     _apply_reporter(db, reporter, values)
     db.add(Audit(actor_id=caller.user.id, action="reporter.edit", target_type="reporter", target_id=str(reporter.id),
                  before=before, after=reporter_out(reporter)))
