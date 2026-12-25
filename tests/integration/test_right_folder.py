@@ -57,7 +57,7 @@ def test_the_desk_still_cannot_edit_a_reporter(desk):  # noqa: F811
 
 
 def test_a_reporter_being_added_is_already_in_the_slug(desk):  # noqa: F811
-    r = desk.post("/desk/slug/generate", json={"words": "FIRE", "city_code": "KOT", "new_reporter": "testnaya"})
+    r = desk.post("/desk/slug/generate", json={"words": "FIRE", "city_code": "KOT", "story_type": "AV", "new_reporter": "testnaya"})
     assert r.status_code == 200 and r.json()["choice"]["slug"].endswith("_KOT_FIRE_AV_TESTNAYA")
     assert desk.post("/desk/slug/generate", json={"words": "FIRE", "new_reporter": "../x"}).status_code == 422
 

@@ -27,8 +27,14 @@ def _slug_city(slug: str | None) -> str:
 
 
 def location_for(db: Session, item: Item) -> tuple[str, str, str]:
-    """(code, English name, Hindi name) for the story's city."""
-    code = item.city_code or (item.reporter.city_code if item.reporter else "") or item.district_code or ""
+    """(code, English name, Hindi name) of the place Octopus is given: the district whose folder the story is saved in
+    (owner, 25 Dec 2026). A location that shares that folder (Salumbar in Udaipur) is kept; without a district, the story's
+    location, else its reporter's."""
+    code = item.city_code or item.district_code or (item.reporter.city_code if item.reporter else "") or ""
+    if item.district is not None and code != item.district_code:
+        city = db.get(Location, code)
+        if city is None or not city.ftp_folder or city.ftp_folder.casefold() != (item.district.ftp_folder or "").casefold():
+            code = item.district_code
     if not code and db.get(Location, _slug_city(item.slug) or "-") is not None:
         code = _slug_city(item.slug)
     loc = db.get(Location, code) if code else None

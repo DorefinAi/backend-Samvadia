@@ -704,6 +704,11 @@ def _check_first(db: Session, item: Item) -> list[dict]:
         name = (twin.headline or "").strip()[:80].rstrip(". ।")
         out.append({"code": "same_slug", "message": "Another story already went to Octopus with this slug" + (f": {name}" if name else "")
                     + ". Both stories' files would be in one folder."})
+    here = item.district.ftp_folder if item.district else None
+    city = db.get(Location, item.city_code) if item.city_code and item.city_code != item.district_code else None
+    if city is not None and here and (city.ftp_folder or "").casefold() != here.casefold():
+        out.append({"code": "location_district", "message": f"The location is {city.name}, but the story will be saved in the "
+                    f"{item.district.name} folder. Octopus will be given {item.district.name}."})
     words = re.split(r"[_\s]+", item.slug.strip())
     named = district_service.match_token(words[1], district_service.load(db)) if len(words) > 2 else None
     own = (item.district.ftp_folder or "").casefold() if item.district else ""
