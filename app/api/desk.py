@@ -764,15 +764,68 @@ def _refuse_same_slug_today(db: Session, item: Item) -> None:
     A withdrawn (killed) one does not count, nor one of an earlier day (_check_first says that one). Two approvals of the
     same slug at once: the second waits here for the first."""
     db.execute(select(func.pg_advisory_xact_lock(func.hashtext(f"slug-sent:{item.slug.lower()}"))))
+    why = _slug_sent_today(db, item.slug, [item.id])
+    if why:
+        raise HTTPException(409, why)
+
+
+def _slug_sent_today(db: Session, slug: str, leave_out: list[uuid.UUID]) -> str | None:
+    """Why this slug cannot be sent today: another story (none of leave_out) was sent with it today (IST) and not
+    withdrawn. None when it is free."""
     today = now().astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
     twin = db.execute(select(Item.headline).where(
-        func.lower(Item.slug) == item.slug.lower(), Item.id != item.id, Item.org_id == item.org_id,
-        Item.review_state == "approved", Item.reviewed_at >= today,
+        func.lower(Item.slug) == slug.strip().lower(), Item.id.not_in(leave_out or [uuid.uuid4()]),
+        Item.org_id == get_settings().org_id, Item.review_state == "approved", Item.reviewed_at >= today,
         Item.id.not_in(select(Story.item_id).where(Story.kind == "kill"))).limit(1)).first()
-    if twin:
-        name = (twin.headline or "").strip()[:80].rstrip(". ।")
-        raise HTTPException(409, "Another story was sent today with this slug" + (f": {name}" if name else "")
-                            + ". Change the slug, then send again.")
+    if not twin:
+        return None
+    name = (twin.headline or "").strip()[:80].rstrip(". ।")
+    return "Another story was sent today with this slug" + (f": {name}" if name else "") + ". Change the slug, then send again."
+
+
+class SendCheckIn(BaseModel):
+    """The New story panel before Send changes anything (owner, 26 Dec 2026): a refused Send leaves no story made, and
+    no messages combined."""
+    slug: str = Field(min_length=1, max_length=200)
+    item_ids: list[uuid.UUID] = Field(default_factory=list, max_length=50)  # the messages in the draft
+    district_code: str | None = Field(default=None, max_length=8)
+    place: str | None = Field(default=None, max_length=200)
+    footage_path: str | None = Field(default=None, max_length=1000)
+    files: bool = False  # the story has files of its own to save (from its messages or the PC)
+
+
+@router.post("/send-check")
+def send_check(body: SendCheckIn, caller: Caller = Depends(require("desk.review")), db: Session = Depends(get_db)):
+    """What would stop Send, asked before anything is saved: {"problem": a sentence, or null}. The same checks as
+    approve: a slug sent today already, and a district with no folder for the story. Nothing is changed."""
+    from app.tasks import _story_day
+
+    why = _slug_sent_today(db, body.slug, body.item_ids)
+    if why:
+        return {"problem": why}
+    if not get_settings().save_in_districts_only:
+        return {"problem": None}
+    code = (body.district_code or "").strip().upper()
+    location = db.get(Location, code) if code else None
+    if location is None:
+        return {"problem": None}  # approve asks for the district itself
+    if body.footage_path and not body.files:
+        return {"problem": None}  # the footage is on the drive and nothing else is saved
+    first = db.scalar(select(Item).where(Item.id.in_(body.item_ids)).order_by(Item.received_at).limit(1)) if body.item_ids else None
+    try:
+        sub = _place(location, body.place)
+    except HTTPException as e:
+        return {"problem": str(e.detail)}
+    story = SimpleNamespace(slug=body.slug.strip(), reporter_slug=first.reporter_slug if first else None,
+                            parsed=dict(first.parsed or {}) if first else {})
+    if first is not None:
+        day = _story_day(SimpleNamespace(id=first.id, received_at=first.received_at, slug=story.slug, reporter_slug=first.reporter_slug,
+                                         parsed=story.parsed))
+    else:
+        day = now().astimezone(IST).date()
+    spot = SimpleNamespace(ftp_folder=location.ftp_folder, name=location.name)
+    db.rollback()  # no connection is held while the drive answers
+    return {"problem": save_place.refusal(story, spot, day, sub)}
 
 
 def _no_folder(db: Session, item: Item, district_code: str | None, place: str | None = None) -> str | None:
@@ -1687,6 +1740,9 @@ def new_story(body: NewStoryIn, response: Response, caller: Caller = Depends(req
     if reporter is None or not reporter.active:
         raise HTTPException(404, "Reporter not found.")
     headline, text, district_code, slug = _new_story_fields(db, body)
+    taken = _slug_sent_today(db, slug, []) if slug else None
+    if taken:  # refused before anything is made: a refused Send leaves no story behind (owner, 26 Dec 2026)
+        raise HTTPException(409, taken)
     footage_path = (body.footage_path or "").strip() or None
     match = None
     if footage_path:  # listed before the story exists: nothing is created if the path is wrong
