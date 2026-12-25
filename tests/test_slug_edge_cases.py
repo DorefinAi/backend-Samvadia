@@ -194,7 +194,7 @@ def test_pick_is_the_same_every_time():
 # ---------------------------------------------------------------- story type 121 (one to one)
 def test_121_is_a_house_type_and_builds_and_parses_back():
     from app import models
-    assert "121" in S.STORY_TYPES and S.STORY_TYPES == models.STORY_TYPES
+    assert "121" in S.STORY_TYPES and S.STORY_TYPES + (S.NO_VISUALS,) == models.STORY_TYPES  # NONE: the desk only (26 Dec 2026)
     slug = S.build_slug(AT, "JPR", "tanker overturn", "121", "KAMALKANT")
     assert slug == "111226_JPR_TANKER_OVERTURN_121_KAMALKANT" and S.slug_error(slug) is None
     got = parse(slug, received=date(2026, 12, 11))

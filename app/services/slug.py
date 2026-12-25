@@ -17,6 +17,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 # Same list as app.models.STORY_TYPES (the items check constraint); kept here so this module stays
 # free of the database. tests/test_slug.py checks the two match.
 STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF", "121")  # 121 = one to one
+NO_VISUALS = "NONE"  # a story type of the desk only (models.STORY_TYPES): never written in a slug
 SUBJECT_MAX_CHARS = 30
 # items.slug and stories.slug are varchar(160) (0021; 96 before). The slug is the FTP folder name and the Octopus title,
 # whole: it is never cut to fit (owner, 8 Dec 2026); a longer one is refused and the desk types a shorter one. A house
@@ -86,7 +87,9 @@ def build_slug(received_at: datetime, city_code: str | None, subject: str, story
     reporter = code(reporter_code)
     kind = code(story_type)
     words = subject_words(subject, max_words)
-    if kind not in STORY_TYPES:
+    if kind == NO_VISUALS:  # the desk chose No Visuals: no AV or any other type in the slug (owner, 26 Dec 2026)
+        kind = ""
+    elif kind not in STORY_TYPES:
         raise SlugError(f"Story type must be one of {', '.join(STORY_TYPES)}.")
     if not words:
         raise SlugError("Add subject keywords: nothing usable in the headline.")
