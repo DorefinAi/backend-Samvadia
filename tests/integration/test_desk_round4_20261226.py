@@ -145,13 +145,22 @@ def test_a_video_on_a_story_not_sent_yet_sends_nothing(desk, camera_drive):  # n
         assert db.scalars(select(Story).where(Story.item_id == uuid.UUID(iid))).all() == []
 
 
-def test_a_code_several_reporters_share_is_left_for_the_desk(desk):  # noqa: F811
+def test_a_slug_ends_with_the_reporters_name(desk):  # noqa: F811
+    """Owner, 26 Dec 2026: the first name; the full name when two share it; the desk is never asked to type it."""
     from tests.integration.test_camera_ingest import _reporter
-    one, _two = _reporter("Dinesh Kasana"), _reporter("Dinesh Jangid")  # both DINESH
-    r = desk.post("/desk/slug/generate", json={"reporter_id": str(one), "city_code": "JPR", "story_type": "AV",
-                                                "words": "BUS HADSA"}).json()["choice"]
-    assert r["slug"].endswith("_JPR_BUS_HADSA_AV") and r["shared_code"] is True
+
+    def ending(**who):
+        r = desk.post("/desk/slug/generate", json={"city_code": "JPR", "story_type": "AV", "words": "BUS HADSA", **who})
+        assert r.status_code == 200 and set(r.json()["choice"]) == {"slug", "subject", "model"}, r.text
+        return r.json()["choice"]["slug"].split("_JPR_BUS_HADSA_AV_")[1]
     alone = _reporter("Kamal Kant Vyas")
-    r = desk.post("/desk/slug/generate", json={"reporter_id": str(alone), "city_code": "JPR", "story_type": "AV",
-                                                "words": "BUS HADSA"}).json()["choice"]
-    assert r["slug"].endswith("_AV_KAMAL") and r["shared_code"] is False
+    assert ending(reporter_id=str(alone)) == "KAMAL"
+    assert ending(new_reporter="KAMALMIDDA", new_reporter_name="Kamal Midda") == "KAMAL_MIDDA"  # being added now
+    assert ending(new_reporter="NAYA") == "NAYA"  # a desk opened before this version sends no name
+    one, two = _reporter("Subhash Jain"), _reporter("Subhash Trivedi Trivedi")
+    assert [ending(reporter_id=str(i)) for i in (one, two)] == ["SUBHASH_JAIN", "SUBHASH_TRIVEDI"]
+    from app.db import session_scope
+    from app.models import Reporter
+    with session_scope() as db:
+        db.get(Reporter, one).active = False
+    assert ending(reporter_id=str(two)) == "SUBHASH"  # nobody else left with that name

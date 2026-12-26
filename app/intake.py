@@ -33,7 +33,7 @@ from app.services import district_suggest, duplicates, footage, ftp
 from app.services import slug_llm, slug_model, slug_subject
 from app.services.filenames import kind_of
 from app.services.reporter_slug import ParsedSlug, folder_slug, parse, parse_message
-from app.services.slug import IST, SLUG_MAX, STORY_TYPES, SlugError, build_slug, subject_words
+from app.services.slug import IST, SLUG_MAX, STORY_TYPES, SlugError, build_slug, reporter_in_slug, subject_words
 from app.services.triage import classify
 from app.services.whatsapp import digits, is_label
 
@@ -440,8 +440,8 @@ def slug_choices(db: Session, item: Item, release=None) -> list[dict]:
     item_id, received_at, story_type = item.id, item.received_at, item.story_type or get_settings().default_story_type
     city = item.city_code or reporter.city_code
     slug_code, rname, sender, emails = reporter.slug_code, reporter.name, item.sender_contact, list(reporter.email_list)
-    own = own_code(db, reporter)
-    stamp = (item_id, hash(text), story_type, city, reporter.id, slug_code, slug_model.context_stamp())
+    own = name_in_slug(db, reporter)
+    stamp = (item_id, hash(text), story_type, city, reporter.id, slug_code, own, slug_model.context_stamp())
     with _CHOICES_LOCK:
         if stamp in _CHOICES:
             return _CHOICES[stamp]
@@ -499,7 +499,8 @@ class SlugAsk:
     story_type: str
     city: str | None = None
     reporter_id: uuid.UUID | None = None
-    slug_code: str | None = None
+    slug_code: str | None = None  # what the model was trained on
+    signs: str | None = None  # the name the slug ends with (name_in_slug)
     name: str | None = None
     emails: tuple[str, ...] = ()
     sender: str | None = None
@@ -507,18 +508,18 @@ class SlugAsk:
     dated: datetime | None = None  # the day in the slug; None: the day the story came in
 
     def slug(self, subject: str) -> str:
-        return build_slug(self.dated or self.received_at, self.city, subject, self.story_type, self.slug_code,
+        return build_slug(self.dated or self.received_at, self.city, subject, self.story_type, self.signs,
                           get_settings().slug_subject_max_words)
 
 
-def own_code(db: Session, reporter: Reporter | None) -> str | None:
-    """The reporter's code for a slug Samvadia makes; None when another active reporter has the same one (six reporters
-    are DINESH): the slug is then made without it and the desk writes the name (owner, 26 Dec 2026)."""
-    if reporter is None or not reporter.slug_code:
-        return None
-    others = db.scalar(select(func.count()).select_from(Reporter).where(
-        func.upper(Reporter.slug_code) == reporter.slug_code.upper(), Reporter.active.is_(True), Reporter.id != reporter.id))
-    return None if others else reporter.slug_code
+def name_in_slug(db: Session, reporter: Reporter | None, new_name: str | None = None, new_code: str | None = None) -> str | None:
+    """The reporter's name at the end of a slug Samvadia makes: the first name, the full name when another active reporter
+    has the same first name (owner, 26 Dec 2026). new_name: a reporter being added now, not saved yet."""
+    who = (reporter.name, reporter.slug_code) if reporter is not None else (new_name or new_code, new_code)
+    q = select(Reporter.name, Reporter.slug_code).where(Reporter.active.is_(True))
+    if reporter is not None:
+        q = q.where(Reporter.id != reporter.id)
+    return reporter_in_slug(*who, [tuple(r) for r in db.execute(q)])
 
 
 def slug_magic(db: Session, item: Item, tried: list[str], release=None) -> dict | None:
@@ -531,7 +532,8 @@ def slug_magic(db: Session, item: Item, tried: list[str], release=None) -> dict 
         text = f"{item.headline}\n{text}"
     return slug_idea(db, SlugAsk(
         text=text, received_at=item.received_at, story_type=item.story_type or get_settings().default_story_type,
-        city=item.city_code or reporter.city_code, reporter_id=reporter.id, slug_code=own_code(db, reporter),
+        city=item.city_code or reporter.city_code, reporter_id=reporter.id, slug_code=reporter.slug_code,
+        signs=name_in_slug(db, reporter),
         name=reporter.name, emails=tuple(reporter.email_list), sender=item.sender_contact, item_id=item.id), tried, release)
 
 
@@ -547,7 +549,8 @@ def slug_idea(db: Session, ask: SlugAsk, tried: list[str], release=None) -> dict
         seen |= {s.lower() for s in db.scalars(select(Item.slug).where(
             Item.review_state == "approved", Item.reviewed_at >= today, Item.slug.is_not(None), Item.id != ask.item_id,
             Item.org_id == get_settings().org_id, Item.id.not_in(select(Story.item_id).where(Story.kind == "kill"))))}
-    stamp = (ask.item_id, hash(ask.text), ask.story_type, ask.city, ask.reporter_id, ask.slug_code, slug_model.context_stamp())
+    stamp = (ask.item_id, hash(ask.text), ask.story_type, ask.city, ask.reporter_id, ask.slug_code, ask.signs,
+             slug_model.context_stamp())
     model_on, holding = get_settings().slug_model_enabled, False
     try:
         skip = _district_words(db) | slug_subject.name_words(ask.name) | slug_subject.near_names(ask.text, ask.name)
@@ -672,7 +675,7 @@ def slug_for(db: Session, item: Item, picked: str | None = None, model: bool = T
         raise SlugError("Unknown sender: pick a reporter to build the slug.")
     subject = item.slug_subject or picked or _picked_subject(db, item, reporter, model=model) or item.headline or item.body
     slug = build_slug(item.received_at, item.city_code or reporter.city_code, subject, item.story_type or get_settings().default_story_type,
-                      own_code(db, reporter), get_settings().slug_subject_max_words)
+                      name_in_slug(db, reporter), get_settings().slug_subject_max_words)
     return same_slug_ci(db, item, slug)
 
 

@@ -21,11 +21,17 @@ NO_VISUALS = "NONE"  # a story type of the desk only (models.STORY_TYPES): never
 SUBJECT_MAX_CHARS = 30
 # items.slug and stories.slug are varchar(160) (0021; 96 before). The slug is the FTP folder name and the Octopus title,
 # whole: it is never cut to fit (owner, 8 Dec 2026); a longer one is refused and the desk types a shorter one. A house
-# slug is at most 66 characters (6 date + 5 city + 30 subject + 5 type + 16 reporter code + 4 underscores).
+# slug is some 60 characters, more when it ends with the reporter's full name.
 SLUG_MAX = 160
 
 SLUG_RE = re.compile(r"^\d{6}_[A-Z]{2,5}_[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:" + "|".join(STORY_TYPES)
                      + r")_[A-Z0-9]+(?:_\d+)?$", re.ASCII)  # ASCII: \d must not match Devanagari digits
+
+# The same with the reporter's full name at the end; group 1 is the subject
+_HOUSE = re.compile(r"\d{6}_[A-Z]{2,5}_([A-Z0-9]+(?:_[A-Z0-9]+)*)_(?:" + "|".join(STORY_TYPES)
+                    + r")_[A-Z0-9]+(?:_[A-Z0-9]+){0,5}", re.ASCII)
+
+_FULL_NAME = re.compile(r"[A-Za-z]+(?:_[A-Za-z]+)+", re.ASCII)
 
 _SAFE = re.compile(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*", re.ASCII)
 _RESERVED = re.compile(r"CON|PRN|AUX|NUL|(?:COM|LPT)\d", re.I | re.A)  # Windows cannot make a folder of these names
@@ -84,7 +90,8 @@ def date_part(received_at: datetime) -> str:
 def build_slug(received_at: datetime, city_code: str | None, subject: str, story_type: str | None,
                reporter_code: str | None, max_words: int = 3) -> str:
     city = code(city_code)
-    reporter = code(reporter_code)
+    # A full name keeps its _ (SUBHASH_TRIVEDI); anything else is one code
+    reporter = reporter_code.upper() if _FULL_NAME.fullmatch(reporter_code or "") else code(reporter_code)
     kind = code(story_type)
     words = subject_words(subject, max_words)
     if kind == NO_VISUALS:  # the desk chose No Visuals: no AV or any other type in the slug (owner, 26 Dec 2026)
@@ -146,9 +153,44 @@ def slug_error(slug: str) -> str | None:
 
 def house_words(slug: str | None) -> str:
     """The subject words of a slug in our own form ("PARYATAN SEASON"), "" for any other form."""
-    if not slug or not SLUG_RE.fullmatch(slug):
-        return ""
-    parts = slug.split("_")
-    if parts[-1].isdigit() and parts[-3] in STORY_TYPES:  # ..._AV_SUNITA_2
-        parts = parts[:-1]
-    return " ".join(parts[2:-2])
+    found = _HOUSE.fullmatch(slug or "")
+    return found[1].replace("_", " ") if found else ""
+
+
+# Who a slug is by: the reporter's name as the reporters sign themselves (owner, 26 Dec 2026)
+_TITLES = {"DR", "MR", "MRS", "MS", "SHRI", "SMT", "ADV", "PROF", "KAVI", "REPORTER", "JOURNALIST", "PATRAKAR",
+           "MD", "MOHD", "PT", "SH"}
+_HINDI_TITLES = re.compile(r"^(?:\s*(?:डॉ|डॉ|डा|श्रीमती|श्री|सुश्री|पंडित|पं|कवि|एडवोकेट|पत्रकार|रिपोर्टर)(?:\.|\s)\s*)+")
+_NAME_WORDS_MAX = 6  # as many as _HOUSE reads back
+_OUTLET = {"NEWS", "KHABAR", "EXPRESS", "MEDIA", "VIEWS", "TV", "SAMACHAR", "TIMES", "PATRIKA", "CHANNEL"}
+
+
+def _name_words(name: str | None) -> list[str]:
+    """SUBHASH TRIVEDI of "Dr. Subhash Trivedi Trivedi पत्रकार": English letters only (never a phone number), no titles,
+    no word twice. A name that starts in Hindi is written in English letters."""
+    text = _HINDI_TITLES.sub("", unicodedata.normalize("NFKC", name or ""))
+    if (first := re.search(r"[^\W\d_]", text)) and has_devanagari(first[0]):
+        text = transliterate(text)
+    words = re.findall(r"[A-Z]+", text.upper())
+    while words and (len(words[0]) < 2 or (words[0] in _TITLES and len(words) > 1)):
+        words.pop(0)
+    return list(dict.fromkeys(words))[:_NAME_WORDS_MAX]
+
+
+def _signature(name: str | None, reporter_code: str | None) -> list[str]:
+    """The words a reporter can be named with. An outlet ("News Pratapgarh", whose reporter signs SANJAY) has its code."""
+    words = _name_words(name)
+    at = next((i for i, w in enumerate(words) if w in _OUTLET), None)
+    if at is not None:
+        words = words[:at] if at and words[0] == code(reporter_code) else []
+    return words or [w for w in [code(reporter_code)] if w]
+
+
+def reporter_in_slug(name: str | None, reporter_code: str | None, others: list[tuple[str | None, str | None]]) -> str | None:
+    """How a slug names its reporter: the first name, or the full name when another reporter has the same first name.
+    others: (name, code) of the other active reporters."""
+    words = _signature(name, reporter_code)
+    if not words:
+        return None
+    shared = any(theirs[:1] == words[:1] for theirs in (_signature(*o) for o in others))
+    return "_".join(words) if shared else words[0]
