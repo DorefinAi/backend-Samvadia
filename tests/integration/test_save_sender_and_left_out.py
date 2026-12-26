@@ -79,6 +79,46 @@ def test_the_desk_adds_to_a_saved_reporter_but_changes_nothing_else(make_user):
     assert client.patch(f"/desk/reporters/{rid}", json={"name": "X"}).status_code == 403  # changing stays with admins
 
 
+def test_the_desk_fills_in_a_missing_district_once(make_user):
+    """Owner, 26 Dec 2026: the same button for a reporter saved without a district; any desk user picks it."""
+    from app.db import session_scope
+    from app.models import Item, Reporter, ReporterEmail, ReporterPhone
+    client = _client(make_user, "desk1", "assignment_desk")
+    rid = _reporter(name="Bina Zila")
+    with session_scope() as db:
+        r = db.get(Reporter, rid)
+        r.district_code = r.city_code = None
+        r.phone, r.email = PHONE, "bina@example.com"
+        r.phones.append(ReporterPhone(phone=PHONE))
+        r.emails.append(ReporterEmail(email="bina@example.com"))
+    at = datetime.now(timezone.utc)
+    a = _story("one", at=at, key="a", sender_contact=PHONE)
+    mail = _story("two", at=at, key="b", sender_contact="bina@example.com")
+    has_one = _story("three", at=at, key="c", sender_contact=PHONE)
+    not_story = _story("four", at=at, key="d", sender_contact=PHONE)
+    old = _story("five", at=at - timedelta(days=9), key="e", sender_contact=PHONE)
+    with session_scope() as db:
+        for iid in (a, mail, has_one, not_story, old):
+            db.get(Item, uuid.UUID(iid)).reporter_id = rid
+        db.get(Item, uuid.UUID(mail)).source = "outlook"
+        db.get(Item, uuid.UUID(has_one)).district_code = "JPR"
+        db.get(Item, uuid.UUID(not_story)).kind = "not_a_story"
+    assert _save(client, a, **NEW).status_code == 409  # not as somebody new
+    assert _save(client, a, reporter_id=str(_reporter(name="Koi Aur")), district_code="DNP").status_code == 409
+    assert _save(client, a, reporter_id=str(rid)).status_code == 422  # still no district
+    assert _save(_client(make_user, "chief1", "chief_editor"), a, reporter_id=str(rid), district_code="DNP").status_code == 403
+    r = _save(client, a, reporter_id=str(rid), district_code="DNP", sub_district="Sikrai", name="Changed", slug_code="CHANGED")
+    assert r.status_code == 200, r.text
+    got = r.json()["reporter"]
+    assert (got["name"], got["district_code"], got["sub_district"]) == ("Bina Zila", "DNP", "Sikrai")
+    assert got["phones"] == [PHONE] and got["emails"] == ["bina@example.com"] and r.json()["stories"] == 2
+    with session_scope() as db:
+        assert [db.get(Item, uuid.UUID(i)).district_code for i in (a, mail, has_one, not_story, old)] == ["DNP", "DNP", "JPR", None, None]
+        assert db.get(Item, uuid.UUID(not_story)).kind == "not_a_story"
+    again = _save(client, a, reporter_id=str(rid), district_code="JPR")  # a saved district stays with the admins
+    assert again.status_code == 409
+
+
 def test_who_and_what_is_refused(make_user):
     from app.db import session_scope
     from app.models import Item, KnownNumber
