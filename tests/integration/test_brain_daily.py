@@ -104,6 +104,18 @@ def test_an_ai_that_only_answers_nonsense_is_left_alone(stack, ai, monkeypatch):
     assert d.run(stack.engine, NOW, d.START) == (0, d.UNUSABLE)
 
 
+def test_older_stories_run_when_only_unreadable_new_ones_are_due(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    since, answers = [], iter([(0, 3), (5, 0)])
+    monkeypatch.setitem(sys.modules, "nightly", SimpleNamespace(engine=lambda: SimpleNamespace(dispose=lambda: None)))
+    monkeypatch.setattr(d.live_guard, "low_priority", lambda: None)
+    monkeypatch.setattr(d, "LOG", tmp_path / "daily.log")
+    monkeypatch.setattr(d, "run", lambda eng, now, day, limit, until: since.append(day) or next(answers))
+    monkeypatch.setattr(sys, "argv", ["brain_daily.py", "--older", "2026-12-01"])
+    assert d.main() == 0
+    assert since == [d.START, d.ist_day("2026-12-01")]
+
+
 def test_a_follow_up_is_offered_the_event(stack, ai):
     with session_scope() as db:
         add(db, minutes=120)
