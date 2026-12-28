@@ -83,6 +83,27 @@ def test_stops_when_the_ai_is_down(stack, ai, monkeypatch):
     assert d.run(stack.engine, NOW, d.START) == (0, 3)
 
 
+def test_unreadable_answers_do_not_end_the_night(stack, ai, monkeypatch):
+    good, calls = d.brain_tags.ask, []
+
+    def ask(*a):
+        calls.append(1)
+        return ("not json", 1, 100) if len(calls) <= 4 else good(*a)
+    monkeypatch.setattr(d.brain_tags, "ask", ask)
+    with session_scope() as db:
+        for _ in range(6):
+            add(db)
+    assert d.run(stack.engine, NOW, d.START) == (2, 4)
+
+
+def test_an_ai_that_only_answers_nonsense_is_left_alone(stack, ai, monkeypatch):
+    monkeypatch.setattr(d.brain_tags, "ask", lambda *a: ("not json", 1, 100))
+    with session_scope() as db:
+        for _ in range(d.UNUSABLE + 3):
+            add(db)
+    assert d.run(stack.engine, NOW, d.START) == (0, d.UNUSABLE)
+
+
 def test_a_follow_up_is_offered_the_event(stack, ai):
     with session_scope() as db:
         add(db, minutes=120)
