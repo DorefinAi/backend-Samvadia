@@ -30,6 +30,7 @@ from app.services.slug import IST
 SECONDS_PER_WORD = 0.33
 ATOM = "http://www.w3.org/2005/Atom"
 DC = "http://purl.org/dc/elements/1.1/"
+MEDIA = "http://search.yahoo.com/mrss/"
 CREATOR = "Vartamaan AI"
 SOURCE_LINE = "स्रोत: वर्तमान एआई"
 PRIORITY_HI = {"normal": "सामान्य", "high": "उच्च", "breaking": "ब्रेकिंग"}
@@ -130,6 +131,14 @@ def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str
         _text(item, "link", f"{link_base.rstrip('/')}/{s['slug']}")
         _text(item, "guid", s["guid"], isPermaLink="false")
         _cdata(item, "category", s["district"])
+        # Test stories only (FEED_TEST_FILE): which of these does Octopus take as tags?
+        for tag in s.get("categories", ()):
+            _cdata(item, "category", octopus_safe(tag))
+        if s.get("keywords"):
+            words = etree.SubElement(item, f"{{{MEDIA}}}keywords", nsmap={"media": MEDIA})
+            words.text = octopus_safe(", ".join(s["keywords"]))
+        for subject in s.get("subjects", ()):
+            _text(item, f"{{{DC}}}subject", octopus_safe(subject))
         _cdata(item, f"{{{DC}}}creator", CREATOR)
         _text(item, "pubDate", rfc2822(s["published_at"]))
     return etree.tostring(rss, xml_declaration=True, encoding="UTF-8", pretty_print=True)

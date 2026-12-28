@@ -8,6 +8,9 @@ A new day starts with a cleared feed on the same address (FEED_DAILY; owner, 23 
 story deleted there and takes it again at the next read, so old stories must not stay listed. See day_start().
 """
 import hashlib
+import json
+import logging
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
@@ -22,6 +25,7 @@ from app.security import client_ip
 from app.services.rss import build_feed
 from app.services.slug import IST
 
+log = logging.getLogger("feed")
 router = APIRouter(tags=["octopus feed"])
 
 
@@ -43,6 +47,7 @@ def feed(feed_secret: str, request: Request):
 
     with session_scope() as db:
         stories = current_stories(db)
+    stories = sorted(stories + test_stories(), key=lambda r: r["published_at"], reverse=True)
 
     body = build_feed(stories, self_url=str(request.url), link_base=s.feed_link_base, title=s.feed_title)
     etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
@@ -71,6 +76,22 @@ def current_stories(db) -> list[dict]:
     rows = db.scalars(query.order_by(Story.published_at.desc()).limit(s.feed_limit)).all()
     return [{"title": r.title, "description": r.description, "district": r.district, "guid": r.guid,
              "slug": r.slug, "published_at": r.published_at} for r in rows]
+
+
+def test_stories() -> list[dict]:
+    """The stories of FEED_TEST_FILE. A missing or broken file gives none: the real feed never fails because of it."""
+    path = get_settings().feed_test_file.strip()
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            rows = json.load(f)
+        return [{**{k: str(r[k]) for k in ("title", "description", "district", "guid", "slug")},
+                 **{k: [str(v) for v in r.get(k, ())] for k in ("categories", "keywords", "subjects")},
+                 "published_at": datetime.fromisoformat(r["published_at"]).astimezone(timezone.utc)} for r in rows]
+    except Exception:
+        log.exception("the feed's test file cannot be read; no test stories")
+        return []
 
 
 def day_start(now: datetime, last_read: datetime | None) -> datetime:

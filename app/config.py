@@ -156,6 +156,9 @@ class Settings(BaseSettings):
     # Each item's <link>: FEED_LINK_BASE/<slug> (Octopus ignores it; it only has to be ours and stable)
     feed_link_base: str = "https://samvadia.vartamaanai.com/wire"
     feed_limit: int = 200
+    # A JSON file of test stories added to the feed as they are (tags and keywords test in Octopus, 26 Dec 2026). They are
+    # not in the database. Empty, or no such file = none.
+    feed_test_file: str = ""
     # Only stories that entered the feed at or after this time (ISO 8601 with offset) are listed. Set it when the
     # feed moves to a new address, so Octopus never imports the older stories a second time. Empty = all.
     feed_since: str = ""
