@@ -164,3 +164,21 @@ def test_a_slug_ends_with_the_reporters_name(desk):  # noqa: F811
     with session_scope() as db:
         db.get(Reporter, one).active = False
     assert ending(reporter_id=str(two)) == "SUBHASH"  # nobody else left with that name
+
+
+def test_several_types_on_one_story(desk):  # noqa: F811
+    """Owner, 28 Dec 2026: types are picked like tags; the slug has them all and follows a change."""
+    from tests.integration.test_camera_ingest import _reporter
+    who = str(_reporter("Kamal Kant Vyas"))
+
+    def made(kind):
+        return desk.post("/desk/slug/generate", json={"reporter_id": who, "city_code": "JPR", "story_type": kind, "words": "BUS HADSA"})
+    assert made("AV_AVB").json()["choice"]["slug"].endswith("_JPR_BUS_HADSA_AV_AVB_KAMAL")
+    assert made("AV_AV").status_code == 422
+    iid = desk.post("/desk/items", json={"client_id": str(uuid.uuid4()), "reporter_id": who, "headline": "Bus", "body": "Bus hadsa."}).json()
+    iid = iid.get("item", iid)
+    for kind in ("AV_AVB", "VO_GFX", "PKG"):  # the words stay, the types follow
+        r = desk.patch(f"/desk/items/{iid['id']}", json={"version": iid["version"], "story_type": kind, "slug_subject": "BUS HADSA"})
+        assert r.status_code == 200, r.text
+        iid = r.json().get("item", r.json())
+        assert iid["story_type"] == kind and iid["slug"].endswith(f"_BUS_HADSA_{kind}_KAMAL"), iid["slug"]

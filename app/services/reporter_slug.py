@@ -64,11 +64,11 @@ _LOOSE = ("DDMM", "DD Mon")
 # LIVE, TEXT, BRIEF). Intake keeps the ones in slug.STORY_TYPES as the item's story type.
 _TYPES = {"AV": "AV", "AVB": "AVB", "SF": "SF", "PKG": "PKG", "PKJ": "PKG", "PACKAGE": "PKG", "SPL": "SPL", "SPECIAL": "SPL",
           "EXCLUSIVE": "SPL", "EXL": "SPL", "WT": "WT", "WALKTHROUGH": "WT", "121": "121", "OTO": "121", "PTC": "PTC",
-          "GFX": "GFX", "VOXPOP": "VOXPOP", "WOXPOP": "VOXPOP",
+          "GFX": "GFX", "VO": "VO", "VOXPOP": "VOXPOP", "WOXPOP": "VOXPOP",
           "BYTE": "BYTE", "BYTES": "BYTE", "LIVE": "LIVE", "TEXT": "TEXT", "BRIEF": "BRIEF", "BRIEFS": "BRIEF"}
 # Also plain words ("CM BYTE", "LIVE telecast"): a type only when the slug has no other type, so
 # ..._AV_BYTE_RAMESH stays AV and ..._BYTE_RAMESH is BYTE.
-_WEAK_TYPES = {"BYTE", "LIVE", "TEXT", "BRIEF"}
+_WEAK_TYPES = {"BYTE", "LIVE", "TEXT", "BRIEF", "VO"}
 # 121 is also a plain number ("121 cases"): a real type in a built slug, but it does not make a loose-dated headline a slug,
 # and a word type (AV, PKG ...) wins over it when a line has both.
 _NUMBER_TYPES = {"121"}
@@ -93,6 +93,7 @@ class ParsedSlug:
     city_token: str | None
     type: str | None
     reporter_name: str | None
+    types: str | None = None  # every type written side by side, as the desk keeps it: AV_AVB
     subject: str = ""  # the words between the city and the type: what the fuzzy FTP match compares
 
     def parsed(self) -> dict:
@@ -274,6 +275,8 @@ def normalise_type(token: str | None) -> str | None:
 def _type_at(toks: list[str], i: int) -> tuple[str, int] | None:
     """(type, tokens used) when a type starts at toks[i]. Handles A V B and VOX POP."""
     kind = normalise_type(toks[i])
+    if kind == "VO" and i + 1 == len(toks):
+        return None  # the last word is the reporter: one signs VO
     if kind:
         return kind, 1
     t = toks[i].upper()
@@ -309,6 +312,24 @@ def _find_type(toks: list[str], start: int) -> tuple[str, int, int] | None:
     with_name = [f for f in found if f[1] + f[2] < len(toks) and not _DEVANAGARI.search(toks[f[1] + f[2]])]
     later = [f for f in with_name if f[1] > start]  # 21_10_26_av_Oct_..._av_JHL-5: not the one right at the start
     return (later or with_name)[0] if with_name else found[-1]
+
+
+def _types_around(toks: list[str], index: int, length: int, start: int) -> str | None:
+    """The type at index with the ones written beside it: ..._AV_AVB_RAM -> AV_AVB, ..._VO_PKG_RAM -> VO_PKG.
+    "special" and "exclusive" are words of the story here, not the type SPL; LIVE, BYTE or 121 beside another type stay out."""
+    def beside(i: int) -> tuple[str, int] | None:
+        hit = _type_at(toks, i)
+        return hit if hit and hit[0] not in (_WEAK_TYPES | _NUMBER_TYPES) - {"VO"} else None
+
+    first = index
+    while first > start and (hit := beside(first - 1)) and hit[1] == 1:
+        first -= 1
+    found, i = [], first
+    while i < len(toks) and (hit := _type_at(toks, i) if i == index else beside(i)):
+        if hit[0] != "SPL" or toks[i].upper() == "SPL":
+            found.append(hit[0])
+        i += hit[1]
+    return "_".join(list(dict.fromkeys(found))[:4]) or None
 
 
 def _is_place(word: str, aliases: frozenset[str], hindi: frozenset[str]) -> bool:
@@ -444,17 +465,18 @@ def _parse_one(text: str, source: str, received: date | None, aliases, hindi) ->
         if after and letters(after[0]) == letters(code):
             start = max(start, 1)  # ...and again after the date
     typed = _find_type(after, start)
-    kind = name = None
+    kind = name = types = None
     subject_words = after[start:]
     if typed:
         kind, index, length = typed
+        types = _types_around(after, index, length, start)
         tail = after[index + length:]
         name = _name_after(tail, aliases, hindi) if tail else _name_before(after, index, start, aliases, hindi)
         subject_words = after[start:index]
         if not tail and name and subject_words and subject_words[-1].upper() == name:
             subject_words = subject_words[:-1]
     return ParsedSlug(reporter_slug=raw, slug_key=match_key(raw), source=source, date=when, date_style=style,
-                      city_token=city, type=kind, reporter_name=name, subject=" ".join(subject_words))
+                      city_token=city, type=kind, types=types, reporter_name=name, subject=" ".join(subject_words))
 
 
 def _path_tail(line: str) -> tuple[str, ...]:

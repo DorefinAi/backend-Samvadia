@@ -68,7 +68,7 @@ AT = datetime(2026, 12, 11, 6, 0, tzinfo=UTC)
 @pytest.mark.parametrize("args, message", [
     (("JPR", "", "AV", "R"), "nothing usable"),
     (("JPR", "x", "XX", "R"), "Story type"),
-    (("JPR", "x", "SPL", "R"), "Story type"),         # SPL is a reporter's type, not one of the house types
+    (("JPR", "x", "AV_AV", "R"), "Story type"),       # several types are joined, each once
 ])
 def test_build_slug_refuses(args, message):
     city, subject, kind, reporter = args

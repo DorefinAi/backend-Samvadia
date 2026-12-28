@@ -16,7 +16,9 @@ from app.services.translit import has_devanagari, transliterate
 IST = timezone(timedelta(hours=5, minutes=30))
 # Same list as app.models.STORY_TYPES (the items check constraint); kept here so this module stays
 # free of the database. tests/test_slug.py checks the two match.
-STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF", "121")  # 121 = one to one
+STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF", "121",  # 121 = one to one
+               "VO", "VOXPOP", "SPL", "GFX")
+TYPES_MAX = 4  # one story can have several, joined in the slug in the order picked: ..._AV_AVB_RAM (owner, 28 Dec 2026)
 NO_VISUALS = "NONE"  # a story type of the desk only (models.STORY_TYPES): never written in a slug
 SUBJECT_MAX_CHARS = 30
 # items.slug and stories.slug are varchar(160) (0021; 96 before). The slug is the FTP folder name and the Octopus title,
@@ -87,16 +89,26 @@ def date_part(received_at: datetime) -> str:
     return received_at.astimezone(IST).strftime("%d%m%y")
 
 
+def story_types(value: str | None) -> str | None:
+    """The story's type as it is kept and written: "AV", "AV_AVB", "NONE"; None when a part is not a type, is there twice,
+    or there are more than TYPES_MAX."""
+    parts = (value or "").strip().upper().split("_")
+    if parts == [NO_VISUALS]:
+        return NO_VISUALS
+    ok = len(parts) <= TYPES_MAX and len(set(parts)) == len(parts) and all(p in STORY_TYPES for p in parts)
+    return "_".join(parts) if ok else None
+
+
 def build_slug(received_at: datetime, city_code: str | None, subject: str, story_type: str | None,
                reporter_code: str | None, max_words: int = 3) -> str:
     city = code(city_code)
     # A full name keeps its _ (SUBHASH_TRIVEDI); anything else is one code
     reporter = reporter_code.upper() if _FULL_NAME.fullmatch(reporter_code or "") else code(reporter_code)
-    kind = code(story_type)
+    kind = story_types(story_type)
     words = subject_words(subject, max_words)
     if kind == NO_VISUALS:  # the desk chose No Visuals: no AV or any other type in the slug (owner, 26 Dec 2026)
         kind = ""
-    elif kind not in STORY_TYPES:
+    elif kind is None:
         raise SlugError(f"Story type must be one of {', '.join(STORY_TYPES)}.")
     if not words:
         raise SlugError("Add subject keywords: nothing usable in the headline.")
@@ -151,10 +163,16 @@ def slug_error(slug: str) -> str | None:
     return None
 
 
-def house_words(slug: str | None) -> str:
-    """The subject words of a slug in our own form ("PARYATAN SEASON"), "" for any other form."""
+def house_words(slug: str | None, story_type: str | None = None) -> str:
+    """The subject words of a slug in our own form ("PARYATAN SEASON"), "" for any other form.
+    story_type: the type the slug was made with; of several (AV_AVB) only the last is not read as a subject word."""
     found = _HOUSE.fullmatch(slug or "")
-    return found[1].replace("_", " ") if found else ""
+    if not found:
+        return ""
+    words, before = found[1].split("_"), (story_type or "").upper().split("_")[:-1]
+    if before and len(words) > len(before) and words[-len(before):] == before:
+        words = words[:-len(before)]
+    return " ".join(words)
 
 
 # Who a slug is by: the reporter's name as the reporters sign themselves (owner, 26 Dec 2026)

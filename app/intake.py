@@ -33,7 +33,7 @@ from app.services import district_suggest, duplicates, footage, ftp
 from app.services import slug_llm, slug_model, slug_subject
 from app.services.filenames import kind_of
 from app.services.reporter_slug import ParsedSlug, folder_slug, parse, parse_message
-from app.services.slug import IST, SLUG_MAX, STORY_TYPES, SlugError, build_slug, reporter_in_slug, subject_words
+from app.services.slug import IST, SLUG_MAX, SlugError, build_slug, reporter_in_slug, story_types, subject_words
 from app.services.triage import classify
 from app.services.whatsapp import digits, is_label
 
@@ -244,8 +244,8 @@ def annotate(db: Session, item: Item, *, subject: str | None, text: str | None, 
         if parsed:
             item.reporter_slug, item.slug_key, item.parsed = parsed.reporter_slug, parsed.slug_key, parsed.stored()
             found_slug = True
-            if parsed.type in STORY_TYPES and not item.story_type:
-                item.story_type = parsed.type
+            if not item.story_type:
+                item.story_type = story_types(parsed.types)  # all of them: AV_AVB
     if found_slug or item.district_code is None:
         assign_district(db, item, districts)
     district_suggest.refresh(db, item, districts)  # only a story with no district gets one (switch on)

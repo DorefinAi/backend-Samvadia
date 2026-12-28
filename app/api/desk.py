@@ -43,7 +43,7 @@ from app.services import merge as merge_service
 from app.services.filenames import safe_name
 from app.services import same_story, save_place
 from app.services.reporter_slug import typed_slug
-from app.services.slug import IST, SlugError, house_words, renamed_folder, slug_error
+from app.services.slug import IST, TYPES_MAX, SlugError, house_words, renamed_folder, slug_error, story_types
 from app.services.whatsapp import PHONE_TEXT_MAX, digits, phone_with_country
 from app.stories import collected_at_subquery, create_story, latest_story
 
@@ -286,6 +286,13 @@ _TAG_FIELDS = {"beat", "event_id", "event_name", "entities", "urgency", "sensiti
 _NOT_NULL_FIELDS = ("headline", "body", "priority", "tags")
 
 
+def _types(value: str) -> str:
+    kind = story_types(value)
+    if kind is None:
+        raise HTTPException(422, f"story_type must be one of {', '.join(STORY_TYPES)}, or up to {TYPES_MAX} of them joined with _ (AV_AVB).")
+    return kind
+
+
 @router.patch("/items/{item_id}")
 def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(require("desk.review")),
               db: Session = Depends(get_db)):
@@ -297,8 +304,8 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
     if nulls:
         raise HTTPException(422, f"{', '.join(nulls)} cannot be null; leave the field out to keep it "
                                  "(an empty headline or body is \"\").")
-    if patch.story_type is not None and patch.story_type not in STORY_TYPES:
-        raise HTTPException(422, f"story_type must be one of {', '.join(STORY_TYPES)}.")
+    if patch.story_type is not None:
+        patch.story_type = _types(patch.story_type)
     if patch.category is not None and patch.category not in CATEGORIES:
         raise HTTPException(422, f"category must be one of {', '.join(CATEGORIES)}.")
     if patch.priority is not None and patch.priority not in PRIORITIES:
@@ -313,7 +320,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
             raise HTTPException(422, f"Unknown location code {patch.city_code}.")
     if patch.tags is not None:
         patch.tags = clean_tags(patch.tags)
-    before = _edit_snapshot(item)
+    before, old_type = _edit_snapshot(item), item.story_type
     fields = patch.model_dump(exclude_unset=True, exclude={"version", "slug", "confirm_tags", *_TAG_FIELDS})
     tag_values = patch.model_dump(exclude_unset=True, include=_TAG_FIELDS)
     if "reporter_id" in fields and fields["reporter_id"] is not None and db.get(Reporter, fields["reporter_id"]) is None:
@@ -335,7 +342,7 @@ def edit_item(item_id: uuid.UUID, patch: ItemPatch, caller: Caller = Depends(req
         item.slug, item.slug_edited = same_slug_ci(db, item, _typed_slug(patch.slug)), True  # a slug in use shares its folder
     elif slug_inputs_changed and item.reporter_id and not item.slug_edited and (old_slug or item.slug_subject):
         # The words stay, the changed part follows; a story without a slug gets one when the desk asks for it
-        words = house_words(old_slug)
+        words = house_words(old_slug, old_type)
         try:
             item.slug = slug_for(db, item, words) if words or item.slug_subject or item.reporter_slug else old_slug
         except SlugError as e:
@@ -374,7 +381,7 @@ class SlugIn(BaseModel):
     text: str = Field(default="", max_length=21000)  # the start of a long story is enough for its slug
     reporter_id: uuid.UUID | None = None
     city_code: str | None = Field(default=None, max_length=8)
-    story_type: str | None = Field(default=None, max_length=8)
+    story_type: str | None = Field(default=None, max_length=40)  # several are joined: AV_AVB
     item_id: uuid.UUID | None = None  # the message it is made from
     tried: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=60)
     # A reporter being added now, saved only when the story is sent: the code they will get, so the slug ends with it
@@ -389,8 +396,8 @@ def generate_new_slug(body: SlugIn, caller: Caller = Depends(require("desk.revie
     """The Generate button in New story: the rules pick the words, the trained model improves them, the rules build the
     slug, dated today. It needs a reporter and a visual type (owner, 25 Dec 2026). Each press gives other words than those in `tried`. Nothing is saved. {"choice": {"slug", "subject", "model"}};
     "model" false: the rules alone made it. {"choice": null}: nothing new, or "busy": true, the model has a queue."""
-    if body.story_type and body.story_type not in STORY_TYPES:
-        raise HTTPException(422, f"story_type must be one of {', '.join(STORY_TYPES)}.")
+    if body.story_type:
+        body.story_type = _types(body.story_type)
     reporter = db.get(Reporter, body.reporter_id) if body.reporter_id else None
     if reporter is None and not body.new_reporter:
         raise HTTPException(422, "Add the reporter name from the dropdown first.")

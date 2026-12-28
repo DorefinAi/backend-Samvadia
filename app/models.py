@@ -30,7 +30,10 @@ PRIORITIES = ("normal", "high", "breaking")
 # Same list as assignment-desk/src/lib/slug.ts CATEGORIES
 CATEGORIES = ("Politics", "Crime", "Accident", "Courts", "Civic", "Education", "Weather", "Health", "Business",
               "Agriculture", "Sports", "Entertainment")
-STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF", "121", "NONE")  # NONE = No Visuals: the slug carries no type (owner, 26 Dec 2026)
+STORY_TYPES = ("AV", "AVB", "PKG", "SF", "WT", "PTC", "BYTE", "LIVE", "TEXT", "BRIEF", "121",
+               "VO", "VOXPOP", "SPL", "GFX", "NONE")  # NONE = No Visuals: the slug carries no type (owner, 26 Dec 2026)
+_ONE_TYPE = "(" + "|".join(t for t in STORY_TYPES if t != "NONE") + ")"
+_STORY_TYPE_CHECK = f"story_type IS NULL OR story_type = 'NONE' OR story_type ~ '^{_ONE_TYPE}(_{_ONE_TYPE}){{0,3}}$'"
 # collecting: messages/files still arriving · needs_desk: slug cannot be built (unknown sender,
 # no usable subject); intake_note says why · uploading: slug built, files going to FTP
 # on_ftp: done · ftp_failed: retries used up
@@ -209,7 +212,7 @@ class Item(Base):
         CheckConstraint(_in("source", SOURCES), name="items_source_check"),
         CheckConstraint(_in("intake_state", INTAKE_STATES), name="items_intake_state_check"),
         CheckConstraint(_in("review_state", REVIEW_STATES), name="items_review_state_check"),
-        CheckConstraint(f"story_type IS NULL OR {_in('story_type', STORY_TYPES)}", name="items_story_type_check"),
+        CheckConstraint(_STORY_TYPE_CHECK, name="items_story_type_check"),
         CheckConstraint(_in("priority", PRIORITIES), name="items_priority_check"),
         CheckConstraint(_in("kind", ITEM_KINDS), name="items_kind_check"),
         CheckConstraint(_in("footage_status", FOOTAGE_STATES), name="items_footage_status_check"),
@@ -255,7 +258,7 @@ class Item(Base):
     headline: Mapped[str] = mapped_column(Text, nullable=False, server_default="", default="")
     body: Mapped[str] = mapped_column(Text, nullable=False, server_default="", default="")
     slug_subject: Mapped[str | None] = mapped_column(Text)  # English keywords for the slug, if given
-    story_type: Mapped[str | None] = mapped_column(String(8))
+    story_type: Mapped[str | None] = mapped_column(String(40))  # one, or several joined as in the slug: AV_AVB (0036)
     category: Mapped[str | None] = mapped_column(Text)
     priority: Mapped[str] = mapped_column(String(16), nullable=False, server_default="normal", default="normal")
     tags: Mapped[list[str]] = mapped_column(ARRAY(Text), nullable=False, server_default=text("'{}'"), default=list)
