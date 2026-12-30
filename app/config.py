@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     api_docs_enabled: bool = False  # /docs, /redoc and /openapi.json; keep off on a public address
     cookie_secure: bool = True
     session_days: int = 7
+    # Who is on the desk and which story they have open; admins with page.live also see page, cursor and last action
+    # (app/live.py, in memory only). Off: POST /live/here answers 404 and the streams carry stories only.
+    live_people: bool = True
 
     supabase_url: str = ""
     supabase_service_key: str = ""

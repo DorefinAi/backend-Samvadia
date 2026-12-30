@@ -50,6 +50,8 @@ CATALOGUE: list[dict] = [
      "description": "Open the reporter list (/reporters)."},
     {"key": "page.access", "group": "pages", "label": "Users and roles", "roles": ADMINS,
      "description": "Open the users page (/access) and list every login."},
+    {"key": "page.live", "group": "pages", "label": "Live", "roles": ADMINS,
+     "description": "Open the live page (/live): each person's page, open story, cursor and last action."},
     {"key": "desk.view", "group": "actions", "label": "See desk data", "roles": DESK_READ,
      "description": "Read stories, reporters and districts at all; every desk page also needs this."},
     {"key": "desk.review", "group": "actions", "label": "Review stories", "roles": DESK_WRITE,
@@ -82,10 +84,11 @@ ADMIN_KEYS = ("users.manage", "page.access", "desk.view")
 ADMIN_CHANGE_LOCK = 730_100_006
 # Page key -> the desk app route it guards (Assignment-desk-samvadia src/app/(desk)/<route>)
 PAGE_ROUTES = {"page.dashboard": "/dashboard", "page.inbox": "/inbox", "page.feed": "/feed", "page.ftp": "/ftp",
-               "page.reporters": "/reporters", "page.access": "/access"}
+               "page.reporters": "/reporters", "page.access": "/access", "page.live": "/live"}
 # The desk app builds these pages from the story list it loads on every page, so that read needs any one of them
 ITEM_PAGES = ("page.dashboard", "page.inbox", "page.feed", "page.ftp")
-ANY_DESK_PAGE = tuple(PAGE_ROUTES)
+# page.live shows people, not stories: on its own it opens no desk data
+ANY_DESK_PAGE = tuple(p for p in PAGE_ROUTES if p != "page.live")
 
 
 def client_ip(request: Request) -> str:

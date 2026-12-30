@@ -8,7 +8,7 @@ from sqlalchemy import text
 
 from app import opslog
 from app.api import camera as camera_api
-from app.api import admin, auth, desk, events, feed, media, owner, reporter, webhooks
+from app.api import admin, auth, desk, events, feed, live, media, owner, reporter, webhooks
 from app.config import get_settings
 from app.db import SessionLocal
 from app.services import slug_model
@@ -61,7 +61,7 @@ app.add_middleware(
 
 app.add_middleware(NeverCached)
 
-for module in (auth, reporter, desk, media, admin, webhooks, events, feed):
+for module in (auth, reporter, desk, media, admin, webhooks, events, live, feed):
     app.include_router(module.router)
 app.include_router(camera_api.router)  # camera ingest: /desk/items/{id}/camera, /desk/camera
 app.include_router(media.footage_router)  # GET /items/{id}/footage/{key}/thumb|preview

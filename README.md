@@ -162,6 +162,7 @@ Every request sends cookies (`credentials: "include"`). Every POST, PATCH, PUT a
 | Desk retries | `POST /desk/items/{id}/retry-ftp` (admin), `POST /desk/media/{id}/retry`, `POST /desk/refresh` |
 | Access page | `GET/POST /admin/users`, `PATCH /admin/users/{id}` |
 | Live updates | `new EventSource(API + "/events?app=desk", {withCredentials: true})`, or `app=reporter` |
+| Live people | `POST /live/here` every 15 s per tab (in memory only, off with `LIVE_PEOPLE=false`); `presence` and, with `page.live`, `activity` events on the desk stream |
 
 Sources are `portal`, `outlook` and `whatsapp`. Priorities are `normal`, `high` and `breaking`.
 The desk has two decisions (owner, 2 Dec 2026): approve and reject, both from `pending`, `held` or `sent_back` (the

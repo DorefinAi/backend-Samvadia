@@ -3,7 +3,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import logins
+from app import live, logins
+from app.config import get_settings
 from app.db import get_db
 from app.models import Reporter, User
 from app.security import (
@@ -26,7 +27,8 @@ def me_out(caller: Caller) -> dict:
         # effective: a per-user override (owner console) if there is one, else the role; page.* keys included
         "permissions": caller.permissions,
         # the desk app routes this user may open, for its nav and page guard
-        "pages": [route for key, route in PAGE_ROUTES.items() if caller.can(key)],
+        "pages": [route for key, route in PAGE_ROUTES.items()
+                  if caller.can(key) and (key != "page.live" or get_settings().live_people)],
         "assignable_roles": assignable_roles(caller.user.role),
         "reporter": reporter_out(caller.reporter),
         "csrf_token": caller.session.csrf_token,
@@ -59,6 +61,7 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
 def logout(request: Request, response: Response, caller: Caller = Depends(current), db: Session = Depends(get_db)):
     end_session(db, request, response)
     db.commit()
+    live.board.drop_session(caller.session.id)
     return {"ok": True}
 
 

@@ -4,9 +4,11 @@ One poller per API process reads new rows from the events table every second and
 to every open stream, so 50 open browsers cost one query a second, not fifty.
 The browser opens the stream with EventSource (withCredentials). On reconnect it sends
 Last-Event-ID and we replay what it missed (the table keeps 24 hours).
+Desk streams also carry `presence` and `activity` (app/live.py): no id, never in the table, never replayed.
 """
 import asyncio
 import json
+import logging
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -14,10 +16,13 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select, text
 from starlette.concurrency import run_in_threadpool
 
+from app import live
+from app.config import get_settings
 from app.db import SessionLocal
 from app.models import Event
 from app.security import ANY_DESK_PAGE, load_caller
 
+log = logging.getLogger(__name__)
 router = APIRouter(tags=["live updates"])
 POLL_SECONDS = 1.0
 PING_SECONDS = 25.0
@@ -32,7 +37,7 @@ class Hub:
         self.task: asyncio.Task | None = None
 
     def subscribe(self) -> asyncio.Queue:
-        queue: asyncio.Queue = asyncio.Queue(maxsize=1000)
+        queue: asyncio.Queue = asyncio.Queue(maxsize=1001)  # 1000 stories and one wake-up (live.Listener.wake)
         self.subscribers.add(queue)
         if self.task is None or self.task.done():
             self.task = asyncio.create_task(self._poll())
@@ -96,11 +101,16 @@ async def stream(request: Request, app: str = Query(..., pattern="^(desk|reporte
             return c.can("desk.view") and c.can_open(ANY_DESK_PAGE)
         return c.reporter is not None
 
+    people: live.Listener | None = None  # live people, desk streams only
+
     def still_allowed() -> bool:
         """Re-read the session and permissions: a disabled user, a deleted session or a removed permission ends
         the stream. A database blip does not."""
         try:
-            return may_listen(auth())
+            c = auth()
+            if people is not None:
+                people.may_watch = c.can("page.live")
+            return may_listen(c)
         except HTTPException:
             return False
         except Exception:
@@ -122,7 +132,19 @@ async def stream(request: Request, app: str = Query(..., pattern="^(desk|reporte
     def frame(row: dict) -> str:
         return f"id: {row['id']}\nevent: {row['type']}\ndata: {json.dumps(row['payload'], ensure_ascii=False)}\n\n"
 
+    def live_frames() -> list[str]:
+        """Extra to the stories: when it fails, the stream goes on without it."""
+        nonlocal people
+        try:
+            return people.frames() if people is not None else []
+        except Exception:
+            log.exception("live people: left out of one stream")
+            people.close()
+            people = None
+            return []
+
     async def gen():
+        nonlocal people
         queue = hub.subscribe()
         try:
             yield "retry: 3000\n\n"
@@ -137,17 +159,26 @@ async def stream(request: Request, app: str = Query(..., pattern="^(desk|reporte
                     if len(rows) < FETCH_MAX or header.isdigit():
                         break  # all of it; after a break the desk reads its whole list again anyway
                     after = seen
+            if app == "desk" and get_settings().live_people:
+                try:
+                    people = live.board.listen(queue, str(caller.user.id), caller.can("page.live"))
+                except Exception:
+                    log.exception("live people: left out of one stream")
+            for part in live_frames():
+                yield part
             checked = pinged = time.monotonic()
             while not await request.is_disconnected():
                 try:
                     row = await asyncio.wait_for(queue.get(), timeout=min(PING_SECONDS, RECHECK_SECONDS))
                 except asyncio.TimeoutError:
-                    row = None
+                    row = None  # and None from the queue: only live people changed
                 t = time.monotonic()
                 if t - checked >= RECHECK_SECONDS:
                     checked = t
                     if not await run_in_threadpool(still_allowed):
                         return  # signed out or no longer allowed: close; the browser's retry then gets 401/403
+                for part in live_frames():
+                    yield part
                 if row is None:
                     if t - pinged >= PING_SECONDS:
                         pinged = t
@@ -157,6 +188,8 @@ async def stream(request: Request, app: str = Query(..., pattern="^(desk|reporte
                     yield frame(row)
         finally:
             hub.unsubscribe(queue)
+            if people is not None:
+                people.close()
 
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
