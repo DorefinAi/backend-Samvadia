@@ -69,3 +69,16 @@ def test_test_stories_may_carry_more_rss_parts():  # Octopus test round 2, 30 De
     # a story without them is as before
     assert plain.find("author") is None and plain.find("source") is None and plain.find("enclosure") is None
     assert plain.findtext("dc:creator", namespaces=ns) == "Vartamaan AI" and plain.findtext("link") == "https://desk/x/T"
+
+
+def test_test_stories_may_carry_any_extra_rss_part():  # Octopus test round 3, 30 Dec 2026
+    at = datetime(2026, 12, 30, 6, tzinfo=timezone.utc)
+    s = {"title": "T", "description": "x", "district": "Jaipur", "guid": "g", "slug": "T", "published_at": at, "extra": [
+        {"tag": "keywords", "text": "KWA"}, {"tag": "news:keywords", "text": "KWB"}, {"tag": "category", "text": "CATA", "attrs": {"domain": "keywords"}},
+        {"tag": "priority", "text": "1"}, {"tag": "evil:thing", "text": "no"}, {"tag": "bad tag", "text": "no"}]}
+    x = etree.fromstring(build_feed([s], self_url="u", link_base="https://desk/x"))
+    item = x.find("channel/item")
+    assert item.findtext("keywords") == "KWA" and item.findtext("priority") == "1"
+    assert item.findtext("{http://www.google.com/schemas/sitemap-news/0.9}keywords") == "KWB"
+    assert [c.get("domain") for c in item.findall("category")] == [None, "keywords"]
+    assert b"evil" not in etree.tostring(item) and b"bad" not in etree.tostring(item)

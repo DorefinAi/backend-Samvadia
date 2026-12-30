@@ -32,6 +32,10 @@ ATOM = "http://www.w3.org/2005/Atom"
 DC = "http://purl.org/dc/elements/1.1/"
 MEDIA = "http://search.yahoo.com/mrss/"
 CREATOR = "Vartamaan AI"
+# Test stories only (FEED_TEST_FILE, round 3, 30 Dec 2026): any extra RSS part, by prefix:name or a plain name
+EXTRA_NS = {"dc": DC, "media": MEDIA, "atom": ATOM, "news": "http://www.google.com/schemas/sitemap-news/0.9",
+            "itunes": "http://www.itunes.com/dtds/podcast-1.0.dtd", "content": "http://purl.org/rss/1.0/modules/content/"}
+_PLAIN_TAG = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,40}")
 SOURCE_LINE = "स्रोत: वर्तमान एआई"
 PRIORITY_HI = {"normal": "सामान्य", "high": "उच्च", "breaking": "ब्रेकिंग"}
 
@@ -112,6 +116,19 @@ def _text(parent, tag: str, text: str, **attrs):
     return el
 
 
+def _extra(item, extra: dict) -> None:
+    """One extra part of a test story: {"tag": "keywords" or "news:keywords", "text": "...", "attrs": {...}}. A tag
+    that is neither a plain name nor one of EXTRA_NS is left out: the feed never breaks on a test story."""
+    tag = str(extra.get("tag", ""))
+    prefix, _, name = tag.rpartition(":")
+    if prefix and prefix not in EXTRA_NS or not _PLAIN_TAG.fullmatch(name):
+        return
+    attrs = {str(k): str(v) for k, v in (extra.get("attrs") or {}).items() if _PLAIN_TAG.fullmatch(str(k))}
+    el = etree.SubElement(item, f"{{{EXTRA_NS[prefix]}}}{name}" if prefix else name, nsmap={prefix: EXTRA_NS[prefix]} if prefix else None, **attrs)
+    if extra.get("text") is not None:
+        el.text = octopus_safe(str(extra["text"]))
+
+
 def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str = "Vartamaan AI News Wire") -> bytes:
     """stories: newest first, each {title, description, district, guid, slug, published_at}."""
     rss = etree.Element("rss", version="2.0", nsmap={"dc": DC, "atom": ATOM})
@@ -149,6 +166,8 @@ def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str
                   length=str(s.get("enclosure_length") or 0))
         if s.get("thumbnail"):
             etree.SubElement(item, f"{{{MEDIA}}}thumbnail", url=s["thumbnail"], nsmap={"media": MEDIA})
+        for extra in s.get("extra", ()):
+            _extra(item, extra)
         _cdata(item, f"{{{DC}}}creator", octopus_safe(s.get("creator") or CREATOR))
         _text(item, "pubDate", rfc2822(s["published_at"]))
     return etree.tostring(rss, xml_declaration=True, encoding="UTF-8", pretty_print=True)
