@@ -51,3 +51,21 @@ def test_emoji_and_control_characters_never_reach_octopus():
                       self_url="http://x/feed.xml", link_base="http://x/wire")
     item = etree.fromstring(feed).find("channel/item")
     assert item.findtext("title") == "051226_JPR_X_AV_Y" and "\U0001F643" not in item.findtext("description")
+
+
+def test_test_stories_may_carry_more_rss_parts():  # Octopus test round 2, 30 Dec 2026
+    at = datetime(2026, 12, 30, 6, tzinfo=timezone.utc)
+    base = {"title": "T", "description": "<b>TAGS: CRIME</b><br>x", "district": "Jaipur", "guid": "g1", "slug": "T", "published_at": at}
+    more = {**base, "guid": "g2", "author": "news@vartamaanai.com (Ramesh)", "creator": "Ramesh", "source": "Vartamaan AI · CRIME",
+            "source_url": "https://vartamaanai.com", "link": "https://vartamaanai.com/x", "enclosure": "https://vartamaanai.com/a.jpg",
+            "thumbnail": "https://vartamaanai.com/a.jpg"}
+    x = etree.fromstring(build_feed([more, base], self_url="u", link_base="https://desk/x"))
+    ns = {"dc": "http://purl.org/dc/elements/1.1/", "media": "http://search.yahoo.com/mrss/"}
+    one, plain = x.findall("channel/item")
+    assert one.findtext("author") == "news@vartamaanai.com (Ramesh)" and one.findtext("dc:creator", namespaces=ns) == "Ramesh"
+    assert one.find("source").get("url") == "https://vartamaanai.com" and one.findtext("link") == "https://vartamaanai.com/x"
+    assert one.find("enclosure").get("type") == "image/jpeg" and one.find("media:thumbnail", ns).get("url").endswith("a.jpg")
+    assert one.findtext("description") == "<b>TAGS: CRIME</b><br>x"  # HTML passes as it is
+    # a story without them is as before
+    assert plain.find("author") is None and plain.find("source") is None and plain.find("enclosure") is None
+    assert plain.findtext("dc:creator", namespaces=ns) == "Vartamaan AI" and plain.findtext("link") == "https://desk/x/T"

@@ -128,7 +128,7 @@ def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str
         item = etree.SubElement(channel, "item")
         _cdata(item, "title", octopus_safe(s["title"]))  # also cleans stories saved before this rule
         _cdata(item, "description", octopus_safe(s["description"]))
-        _text(item, "link", f"{link_base.rstrip('/')}/{s['slug']}")
+        _text(item, "link", s.get("link") or f"{link_base.rstrip('/')}/{s['slug']}")
         _text(item, "guid", s["guid"], isPermaLink="false")
         _cdata(item, "category", s["district"])
         # Test stories only (FEED_TEST_FILE): which of these does Octopus take as tags?
@@ -139,6 +139,16 @@ def build_feed(stories: list[dict], *, self_url: str, link_base: str, title: str
             words.text = octopus_safe(", ".join(s["keywords"]))
         for subject in s.get("subjects", ()):
             _text(item, f"{{{DC}}}subject", octopus_safe(subject))
-        _cdata(item, f"{{{DC}}}creator", CREATOR)
+        # Test stories only, round 2 (30 Dec 2026): which other RSS parts does Octopus show?
+        if s.get("author"):
+            _text(item, "author", octopus_safe(s["author"]))
+        if s.get("source"):
+            _text(item, "source", octopus_safe(s["source"]), url=s.get("source_url") or link_base)
+        if s.get("enclosure"):
+            _text(item, "enclosure", None, url=s["enclosure"], type=s.get("enclosure_type") or "image/jpeg",
+                  length=str(s.get("enclosure_length") or 0))
+        if s.get("thumbnail"):
+            etree.SubElement(item, f"{{{MEDIA}}}thumbnail", url=s["thumbnail"], nsmap={"media": MEDIA})
+        _cdata(item, f"{{{DC}}}creator", octopus_safe(s.get("creator") or CREATOR))
         _text(item, "pubDate", rfc2822(s["published_at"]))
     return etree.tostring(rss, xml_declaration=True, encoding="UTF-8", pretty_print=True)

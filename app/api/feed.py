@@ -88,6 +88,8 @@ def test_stories() -> list[dict]:
             rows = json.load(f)
         return [{**{k: str(r[k]) for k in ("title", "description", "district", "guid", "slug")},
                  **{k: [str(v) for v in r.get(k, ())] for k in ("categories", "keywords", "subjects")},
+                 **{k: str(r[k]) for k in ("author", "creator", "source", "source_url", "link", "enclosure", "enclosure_type",
+                                           "enclosure_length", "thumbnail") if r.get(k)},
                  "published_at": datetime.fromisoformat(r["published_at"]).astimezone(timezone.utc)} for r in rows]
     except Exception:
         log.exception("the feed's test file cannot be read; no test stories")
