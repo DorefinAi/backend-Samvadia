@@ -1,0 +1,178 @@
+"""Users page (/access): add, remove (switch off), restore and reset a password through /admin/users, with the role
+rules: a super admin manages anyone, an admin only people below admin, nobody their own role or login, and the last
+super admin always stays."""
+import uuid
+
+import pytest
+
+from tests.integration.conftest import PASSWORD
+
+NEW_PASSWORD = "another-pass-456"
+
+
+@pytest.fixture
+def login(make_user):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    def sign_in(username, role=None, password=PASSWORD, status=200):
+        if role:
+            make_user(username, role)
+        client = TestClient(app)
+        r = client.post("/auth/login", json={"username": username, "password": password})
+        assert r.status_code == status, r.text
+        if status == 200:
+            client.headers["X-CSRF"] = r.json()["csrf_token"]
+        return client
+    return sign_in
+
+
+def add(client, status=200, **body):
+    body = {"name": "New Person", "username": "newperson", "password": PASSWORD, "role": "assignment_desk", **body}
+    r = client.post("/admin/users", json=body)
+    assert r.status_code == status, r.text
+    return r.json()
+
+
+def patch(client, user_id, status=200, **body):
+    r = client.patch(f"/admin/users/{user_id}", json=body)
+    assert r.status_code == status, r.text
+    return r.json()
+
+
+def test_super_admin_makes_another_super_admin_who_can_sign_in_and_manage(login):
+    boss = login("boss", "super_admin")
+    made = add(boss, name="  Second Boss ", username="Boss2", role="super_admin", email=" Boss2@Example.com ")["user"]
+    assert made["username"] == "boss2" and made["name"] == "Second Boss" and made["email"] == "boss2@example.com"
+    assert made["role"] == "super_admin" and made["active"] is True
+
+    second = login("boss2")
+    me = second.get("/me").json()
+    assert me["user"]["role"] == "super_admin"
+    add(second, username="deskone")  # the new super admin can manage users at once
+
+
+def test_admin_adds_only_below_admin(login):
+    admin = login("ritika", "admin")
+    add(admin, username="desk1", role="assignment_desk")
+    add(admin, username="editor1", role="chief_editor")
+    for role in ("admin", "super_admin"):
+        add(admin, 403, username=f"x{role}", role=role)
+
+
+def test_desk_roles_cannot_add_users(login):
+    for role in ("assignment_desk", "chief_editor"):
+        client = login(f"user_{role}", role)
+        add(client, 403, username=f"made_by_{role}")
+
+
+def test_username_taken_and_removed_login_named(login, make_user):
+    boss = login("boss", "super_admin")
+    make_user("taken", "assignment_desk")
+    assert "taken" in add(boss, 409, username="TAKEN")["detail"].lower()
+    make_user("gone", "assignment_desk", active=False, name="Gone Person")
+    assert "Restore it" in add(boss, 409, username="gone")["detail"]
+
+
+def test_bad_input_refused(login):
+    boss = login("boss", "super_admin")
+    add(boss, 422, name="   ")
+    add(boss, 422, email="not-an-email")
+    add(boss, 422, password="short")
+    add(boss, 422, username="has space")
+
+
+def test_remove_signs_out_and_restore_lets_back_in(login, make_user):
+    boss = login("boss", "super_admin")
+    user_id = make_user("mohit", "assignment_desk")
+    mohit = login("mohit")
+    assert mohit.get("/me").status_code == 200
+
+    assert patch(boss, user_id, active=False)["user"]["active"] is False
+    assert mohit.get("/me").status_code == 401  # signed out everywhere at once
+    login("mohit", status=401)
+
+    assert patch(boss, user_id, active=True)["user"]["active"] is True
+    login("mohit")
+
+
+def test_reset_password(login, make_user):
+    boss = login("boss", "super_admin")
+    user_id = make_user("sunita", "assignment_desk")
+    old = login("sunita")
+    patch(boss, user_id, password=NEW_PASSWORD)
+    assert old.get("/me").status_code == 401
+    login("sunita", status=401)
+    login("sunita", password=NEW_PASSWORD)
+
+
+def test_password_change_is_in_the_audit_without_the_password(login, make_user):
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models import Audit
+    boss = login("boss", "super_admin")
+    for username, role in (("lead", "admin"), ("desk", "assignment_desk"), ("chief", "chief_editor")):
+        user_id = make_user(username, role)
+        patch(boss, user_id, password=NEW_PASSWORD)
+        login(username, password=NEW_PASSWORD)
+        with session_scope() as db:
+            row = db.scalars(select(Audit).where(Audit.action == "user.edit", Audit.target_id == str(user_id))).one()
+            assert row.after["password_changed"] is True
+            assert NEW_PASSWORD not in str(row.before) + str(row.after) and "password_hash" not in row.after
+    patch(boss, user_id, active=False)
+    with session_scope() as db:
+        rows = db.scalars(select(Audit).where(Audit.target_id == str(user_id))).all()
+        assert sum("password_changed" in (r.after or {}) for r in rows) == 1  # only the password change says so
+
+
+def test_admin_cannot_touch_admins_or_super_admins(login, make_user):
+    admin = login("ritika", "admin")
+    other_admin = make_user("admin2", "admin")
+    boss = make_user("boss", "super_admin")
+    desk = make_user("desk1", "assignment_desk")
+    for target in (other_admin, boss):
+        patch(admin, target, 403, active=False)
+        patch(admin, target, 403, password=NEW_PASSWORD)
+    patch(admin, desk, 403, role="admin")  # cannot lift anyone to their own level
+    patch(admin, desk, active=False)
+
+
+def test_nobody_changes_their_own_role_or_login(login, make_user):
+    make_user("boss2", "super_admin")  # so "last super admin" is not why it is refused
+    boss = login("boss", "super_admin")
+    me = boss.get("/me").json()["user"]["id"]
+    assert "own" in patch(boss, me, 403, active=False)["detail"]
+    assert "own" in patch(boss, me, 403, role="admin")["detail"]
+    patch(boss, me, password=NEW_PASSWORD)  # one's own password may change
+    assert boss.get("/me").status_code == 200  # and keeps the session it was done from
+
+
+def test_admin_changes_own_password_but_nothing_else(login):
+    admin = login("ritika", "admin")
+    me = admin.get("/me").json()["user"]["id"]
+    patch(admin, me, password=NEW_PASSWORD)
+    assert admin.get("/me").status_code == 200
+    login("ritika", password=NEW_PASSWORD)
+    patch(admin, me, 403, active=False)
+    patch(admin, me, 403, role="super_admin")
+    patch(admin, me, 403, role="assignment_desk")
+
+
+def test_desk_cannot_use_the_users_api_on_itself(login):
+    desk = login("mohit", "assignment_desk")
+    patch(desk, desk.get("/me").json()["user"]["id"], 403, password=NEW_PASSWORD)
+
+
+def test_list_shows_removed_logins(login, make_user):
+    boss = login("boss", "super_admin")
+    make_user("gone", "assignment_desk", active=False)
+    users = {u["username"]: u for u in boss.get("/admin/users").json()["users"]}
+    assert users["gone"]["active"] is False and users["boss"]["active"] is True
+
+
+def test_reporter_login_needs_a_reporter(login):
+    boss = login("boss", "super_admin")
+    assert "reporter" in add(boss, 422, username="rep1", role="reporter")["detail"]
+    add(boss, 422, username="rep2", role="reporter", reporter_id=str(uuid.uuid4()))
