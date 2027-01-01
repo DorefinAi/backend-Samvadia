@@ -184,13 +184,18 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+def session_length(role: str) -> timedelta:
+    s = get_settings()
+    return timedelta(days=s.session_days) if role == "reporter" else timedelta(hours=s.desk_session_hours)
+
+
 def start_session(db: Session, user: User, response: Response) -> UserSession:
     s = get_settings()
     token = secrets.token_urlsafe(32)
     session = UserSession(user_id=user.id, token_hash=_digest(token), csrf_token=secrets.token_urlsafe(24),
-                          expires_at=now() + timedelta(days=s.session_days))
+                          expires_at=now() + session_length(user.role))
     db.add(session)
-    response.set_cookie(COOKIE, token, max_age=s.session_days * 86400, httponly=True, secure=s.cookie_secure,
+    response.set_cookie(COOKIE, token, max_age=int(session_length(user.role).total_seconds()), httponly=True, secure=s.cookie_secure,
                         samesite="lax", path="/")
     return session
 
@@ -233,6 +238,9 @@ def load_caller(db: Session, request: Request) -> Caller:
     user = db.get(User, session.user_id)
     if user is None or not user.active:
         raise HTTPException(401, "This account is disabled.")
+    # From the sign-in, not the last click. Checked here too: a login from before the rule, or a role changed since
+    if session.created_at + session_length(user.role) < now():
+        raise HTTPException(401, "Your session has ended. Sign in again.")
     if request.method not in ("GET", "HEAD", "OPTIONS"):
         if not secrets.compare_digest(request.headers.get("X-CSRF", ""), session.csrf_token):
             raise HTTPException(403, "Missing or wrong X-CSRF header.")

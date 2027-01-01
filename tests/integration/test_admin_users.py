@@ -176,3 +176,41 @@ def test_reporter_login_needs_a_reporter(login):
     boss = login("boss", "super_admin")
     assert "reporter" in add(boss, 422, username="rep1", role="reporter")["detail"]
     add(boss, 422, username="rep2", role="reporter", reporter_id=str(uuid.uuid4()))
+
+
+def _age(username, **ago):
+    """The person's login was made so long ago."""
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from app.db import SessionLocal
+    from app.models import User, UserSession
+    with SessionLocal() as db:
+        for s in db.scalars(select(UserSession).join(User, User.id == UserSession.user_id).where(User.username == username)):
+            s.created_at -= timedelta(**ago)
+        db.commit()
+
+
+def test_a_desk_login_lasts_24_hours(login):
+    desk = login("deskday", "assignment_desk")
+    _age("deskday", hours=23, minutes=55)
+    assert desk.get("/me").status_code == 200  # and using the desk does not make it longer
+    _age("deskday", minutes=10)
+    r = desk.get("/me")
+    assert (r.status_code, r.json()["detail"]) == (401, "Your session has ended. Sign in again.")
+    assert login("deskday").get("/me").status_code == 200
+
+
+def test_the_cookie_ends_with_the_login(make_user):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    make_user("deskcookie", "assignment_desk")
+    r = TestClient(app).post("/auth/login", json={"username": "deskcookie", "password": PASSWORD})
+    assert "max-age=86400" in r.headers["set-cookie"].lower()
+
+
+def test_a_reporter_stays_signed_in_for_a_week(make_user):
+    from app.security import session_length
+    assert session_length("reporter").days == 7 and session_length("super_admin").days == 1

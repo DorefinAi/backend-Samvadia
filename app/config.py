@@ -17,7 +17,8 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     api_docs_enabled: bool = False  # /docs, /redoc and /openapi.json; keep off on a public address
     cookie_secure: bool = True
-    session_days: int = 7
+    session_days: int = 7  # reporters, in the portal
+    desk_session_hours: int = Field(default=24, ge=1)  # desk staff sign in again after this (owner, 2 Jan 2027)
     # Who is on the desk and which story they have open; admins with page.live also see page, cursor and last action
     # (app/live.py, in memory only). Off: POST /live/here answers 404 and the streams carry stories only.
     live_people: bool = True
