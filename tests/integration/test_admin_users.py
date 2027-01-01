@@ -145,14 +145,14 @@ def test_nobody_changes_their_own_role_or_login(login, make_user):
     me = boss.get("/me").json()["user"]["id"]
     assert "own" in patch(boss, me, 403, active=False)["detail"]
     assert "own" in patch(boss, me, 403, role="admin")["detail"]
-    patch(boss, me, password=NEW_PASSWORD)  # one's own password may change
+    patch(boss, me, password=NEW_PASSWORD, current_password=PASSWORD)  # one's own password may change
     assert boss.get("/me").status_code == 200  # and keeps the session it was done from
 
 
 def test_admin_changes_own_password_but_nothing_else(login):
     admin = login("ritika", "admin")
     me = admin.get("/me").json()["user"]["id"]
-    patch(admin, me, password=NEW_PASSWORD)
+    patch(admin, me, password=NEW_PASSWORD, current_password=PASSWORD)
     assert admin.get("/me").status_code == 200
     login("ritika", password=NEW_PASSWORD)
     patch(admin, me, 403, active=False)
@@ -198,6 +198,96 @@ def test_who_may_edit_details(login, make_user):
     patch(admin, boss, 403, username="mine")
     patch(admin, admin.get("/me").json()["user"]["id"], name="Ritika S", username="ritika.s")
     patch(desk, desk.get("/me").json()["user"]["id"], 403, name="Me")
+
+
+def test_own_password_needs_the_current_one(login):
+    boss = login("boss", "super_admin")
+    me = boss.get("/me").json()["user"]["id"]
+    assert "current password" in patch(boss, me, 422, password=NEW_PASSWORD)["detail"]
+    assert "not right" in patch(boss, me, 422, password=NEW_PASSWORD, current_password="wrong-one-1")["detail"]
+    login("boss")  # still the old one
+    for _ in range(9):
+        patch(boss, me, 422, password=NEW_PASSWORD, current_password="wrong-one-1")
+    patch(boss, me, 429, password=NEW_PASSWORD, current_password=PASSWORD)  # no endless guessing
+    patch(boss, me, name="Boss B")  # the rest needs no password
+
+
+def _deny(username, permission):
+    from sqlalchemy import select
+
+    from app.db import session_scope
+    from app.models import User, UserPermissionOverride
+    with session_scope() as db:
+        user_id = db.scalar(select(User.id).where(User.username == username))
+        db.merge(UserPermissionOverride(user_id=user_id, permission=permission, allowed=False))
+
+
+def test_what_the_owner_took_does_not_come_back_through_a_new_login(login):
+    admin, boss = login("ritika", "admin"), login("boss", "super_admin")
+    _deny("ritika", "desk.review")
+    _deny("boss", "feed.manage")
+    assert "desk.review" in add(admin, 403, username="mydesk", role="assignment_desk")["detail"]
+    add(admin, username="editor1", role="chief_editor")  # a role without it
+    add(boss, 403, username="boss2", role="super_admin")
+    add(boss, username="desk2", role="assignment_desk")
+
+
+def test_somebody_removed_while_their_change_waited_does_not_get_it_through(login, make_user):
+    """Their request passed the first check; the removal is committed before it gets the lock."""
+    import threading
+    import time
+
+    from sqlalchemy import delete, select
+
+    from app.db import SessionLocal
+    from app.models import User, UserSession
+    from app.security import lock_admin_changes
+    out = login("out", "super_admin")
+    target = make_user("mohit", "assignment_desk")
+    got = []
+    with SessionLocal() as db:
+        lock_admin_changes(db)
+        asks = [threading.Thread(target=lambda: got.append(out.patch(f"/admin/users/{target}", json={"password": NEW_PASSWORD}).status_code)),
+                threading.Thread(target=lambda: got.append(out.post("/admin/users", json={
+                    "name": "Mine", "username": "mine", "password": PASSWORD, "role": "super_admin"}).status_code))]
+        for t in asks:
+            t.start()
+        time.sleep(0.6)
+        assert got == []  # both wait
+        user = db.scalar(select(User).where(User.username == "out"))
+        user.active = False
+        db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+        db.commit()
+    for t in asks:
+        t.join(10)
+    assert got == [401, 401]
+    login("mohit")
+    login("mine", status=401)
+
+
+def test_a_sign_in_during_a_password_change_does_not_outlive_it(login, make_user):
+    import threading
+    import time
+
+    from sqlalchemy import func, select
+
+    from app.db import SessionLocal, session_scope
+    from app.models import User, UserSession
+    from app.security import end_all_sessions, hash_password
+    user_id = make_user("mohit", "assignment_desk")
+    got = []
+    with SessionLocal() as db:  # the change has written the new password and is about to commit
+        db.get(User, user_id).password_hash = hash_password(NEW_PASSWORD)
+        db.flush()
+        t = threading.Thread(target=lambda: got.append(login("mohit", status=401)))
+        t.start()
+        time.sleep(0.5)
+        end_all_sessions(db, user_id)
+        db.commit()
+    t.join(10)
+    assert got  # refused with the old password
+    with session_scope() as db:
+        assert db.scalar(select(func.count()).select_from(UserSession).where(UserSession.user_id == user_id)) == 0
 
 
 def test_list_shows_removed_logins(login, make_user):

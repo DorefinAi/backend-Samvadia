@@ -2,7 +2,7 @@
 import re
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -12,8 +12,8 @@ from app.config import get_settings
 from app.db import get_db
 from app.models import ROLES, Audit, Reporter, User
 from app.security import (
-    ROLE_RANK, Caller, assignable_roles, effective_permissions, end_all_sessions, hash_password, leaves_an_admin,
-    load_overrides, lock_admin_changes, require, uncovered,
+    ROLE_RANK, Caller, assignable_roles, client_ip, effective_permissions, end_all_sessions, hash_password,
+    leaves_an_admin, load_caller, load_overrides, lock_admin_changes, own_password_limiter, require, uncovered, verify_password,
 )
 from app.serialize import user_out
 
@@ -39,6 +39,7 @@ class UserPatch(BaseModel):
     role: str | None = None
     active: bool | None = None
     password: str | None = Field(default=None, min_length=8, max_length=200)
+    current_password: str | None = Field(default=None, max_length=200)  # needed for one's own new password
 
 
 def _name(raw: str | None) -> str:
@@ -74,6 +75,30 @@ def _save_user(db: Session) -> None:
         raise HTTPException(409, "That username is taken.") from e
 
 
+def _caller_now(db: Session, request: Request) -> Caller:
+    """Wait for changes to users under way, then read who is asking again: somebody removed, signed out or made less in
+    the meantime must not get one more change through."""
+    lock_admin_changes(db)
+    db.expire_all()
+    caller = load_caller(db, request)
+    if not caller.can("users.manage"):
+        raise HTTPException(403, "Your role cannot do this.")
+    return caller
+
+
+def _check_own_password(user: User, typed: str | None, request: Request) -> None:
+    """An unlocked desk is not enough to take the login over. Guesses are limited as at sign-in."""
+    key = f"{user.id}|{client_ip(request)}"
+    if own_password_limiter.blocked(key):
+        raise HTTPException(429, "Too many wrong tries. Try again in 15 minutes.")
+    if not typed:
+        raise HTTPException(422, "Type your current password.")
+    if not verify_password(user.password_hash, typed):
+        own_password_limiter.fail(key)
+        raise HTTPException(422, "Your current password is not right.")
+    own_password_limiter.clear(key)
+
+
 def _may_manage(caller: Caller, target_role: str) -> bool:
     if caller.user.role == "super_admin":
         return True
@@ -86,9 +111,14 @@ def list_users(caller: Caller = Depends(require("users.manage", ("page.access",)
 
 
 @router.post("/users")
-def create_user(body: UserIn, caller: Caller = Depends(require("users.manage")), db: Session = Depends(get_db)):
+def create_user(body: UserIn, request: Request, _: Caller = Depends(require("users.manage")), db: Session = Depends(get_db)):
+    caller = _caller_now(db, request)
     if body.role not in ROLES or body.role not in assignable_roles(caller.user.role):
         raise HTTPException(403, "You cannot give this role.")
+    # what the owner took from someone does not come back through a login they make themselves
+    missing = uncovered(caller.permissions, effective_permissions(body.role, {}))
+    if missing:
+        raise HTTPException(403, f"This role has access you do not have: {', '.join(missing)}.")
     name, email, username = _name(body.name), _email(body.email), _free_username(db, body.username)
     reporter = None
     if body.role == "reporter":
@@ -109,9 +139,9 @@ def create_user(body: UserIn, caller: Caller = Depends(require("users.manage")),
 
 
 @router.patch("/users/{user_id}")
-def update_user(user_id: uuid.UUID, body: UserPatch, caller: Caller = Depends(require("users.manage")),
-                db: Session = Depends(get_db)):
-    lock_admin_changes(db)
+def update_user(user_id: uuid.UUID, body: UserPatch, request: Request,
+                _: Caller = Depends(require("users.manage")), db: Session = Depends(get_db)):
+    caller = _caller_now(db, request)
     # read after the lock (and past the identity map: the caller may be editing themselves)
     user = db.get(User, user_id, populate_existing=True)
     if user is None:
@@ -134,6 +164,8 @@ def update_user(user_id: uuid.UUID, body: UserPatch, caller: Caller = Depends(re
         raise HTTPException(403, f"This person has access you do not have: {', '.join(dict.fromkeys(missing))}.")
     if not leaves_an_admin(db, user, role, active, overrides):
         raise HTTPException(409, "This is the last active super admin. Make someone else super admin first.")
+    if body.password and user.id == caller.user.id:
+        _check_own_password(user, body.current_password, request)
     before = user_out(user)
     user.role, user.active = role, active
     # sessions hold the user's id, so a new name, username or email signs nobody out

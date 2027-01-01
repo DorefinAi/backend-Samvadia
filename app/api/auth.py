@@ -42,7 +42,9 @@ def login(body: LoginIn, request: Request, response: Response, db: Session = Dep
         if login_limiter.first_refusal(key):  # once per lockout window, not on every refused request
             logins.record(db, request, body.username, "locked")
         raise HTTPException(429, "Too many failed attempts. Try again in 15 minutes.")
-    user = db.scalar(select(User).where(User.username == body.username.strip().lower()))
+    # Shared lock until the commit: a password change or removal at this very moment waits, then ends this session too,
+    # or is done first and this sign-in is checked against it
+    user = db.scalar(select(User).where(User.username == body.username.strip().lower()).with_for_update(read=True))
     if user is None or not user.active or not verify_password(user.password_hash, body.password):
         login_limiter.fail(key)
         # a switched-off account is "locked" whatever the password; the answer to the caller stays the same

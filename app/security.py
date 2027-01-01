@@ -319,6 +319,8 @@ class LoginLimiter:
 
 
 login_limiter = LoginLimiter()
+# Wrong "current password" tries on one's own login. Apart from sign-in, whose keys hold whatever somebody typed
+own_password_limiter = LoginLimiter()
 # Owner API (/owner/*): at most 20 wrong/missing keys per IP in 10 minutes. A right key always passes and is never
 # counted. The IP is client_ip(), so TRUSTED_PROXY_HOPS must match the deployment: too low and everyone shares the
 # proxy address; too high and the caller picks the address via X-Forwarded-For.
