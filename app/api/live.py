@@ -1,4 +1,5 @@
-"""POST /live/here: a desk tab says it is open, what it shows and, while an admin watches, where its cursor is.
+"""POST /live/here: a desk tab says it is open, what it shows and, while somebody else looks, where its cursor is.
+Everyone on the desk may look, as in a shared document; only page.live also gets each person's last action.
 Kept in memory only (app/live.py); the others hear of it on GET /events?app=desk."""
 from typing import Annotated, Literal
 from uuid import UUID
@@ -46,6 +47,13 @@ class PointIn(Strict):
     y: Share
 
 
+class AnchorIn(Strict):
+    """The message, story or row under the cursor and where in it, so it is drawn right on any window size or scroll."""
+    id: str = Field(pattern=r"^[a-z]{1,12}:[A-Za-z0-9_-]{1,64}$")
+    x: Share
+    y: Share
+
+
 class HereIn(Strict):
     client_id: str = Field(pattern=r"^[A-Za-z0-9_-]{8,64}$")
     page: str | None = Field(default=None, max_length=100)
@@ -59,6 +67,7 @@ class HereIn(Strict):
                     "reject", "search"] | None = None
     screen: ScreenIn | None = None
     cursor: list[PointIn] = Field(default=[], max_length=40)
+    anchor: AnchorIn | None = None
 
 
 @router.post("/live/here")
@@ -76,9 +85,10 @@ def here(body: HereIn, caller: Caller = Depends(require("desk.view", ANY_DESK_PA
                 # a route we do not know is left out, never passed on
                 page=body.page if body.page in PAGE_ROUTES.values() else None,
                 item_id=str(body.item_id) if body.item_id else None, chat_key=body.chat_key, mode=body.mode,
-                hidden=body.hidden, watch=body.watch and caller.can("page.live"), action=body.action,
+                hidden=body.hidden, watch=body.watch, action=body.action,
                 screen=body.screen.model_dump() if body.screen else None,
-                cursor=[p.model_dump() for p in body.cursor])
+                cursor=[p.model_dump() for p in body.cursor],
+                anchor=body.anchor.model_dump() if body.anchor else None)
         except live.TooManyTabs:
             raise HTTPException(429, "Too many tabs are open.") from None
         except live.TabTaken:

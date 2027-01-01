@@ -56,6 +56,7 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-CSRF", "Last-Event-ID"],
     # the desk's part uploads are cross-origin XHRs: the browser shows a 503's Retry-After only when exposed
     expose_headers=["Retry-After"],
+    max_age=7200,  # the longest Chrome keeps it: one OPTIONS per address in two hours, not one in ten minutes
 )
 
 

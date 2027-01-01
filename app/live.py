@@ -1,6 +1,6 @@
 """Live people: who is on the desk, in this process's memory only (no table, no history, no log).
 
-Browsers beat with POST /live/here (app/api/live.py, worker threads). Every half second one task in the event loop turns
+Browsers beat with POST /live/here (app/api/live.py, worker threads). Four times a second one task in the event loop turns
 the beats into a snapshot, and each open /events stream works out for itself what its browser has not seen yet. Nothing
 is queued per stream, so a slow browser misses cursor movement, never a story event.
 """
@@ -16,7 +16,7 @@ from uuid import UUID
 from app.jobs import now
 
 log = logging.getLogger(__name__)
-TICK_SECONDS = 0.5  # presence and activity go out at most this often
+TICK_SECONDS = 0.25  # presence and activity go out at most this often
 BEAT_SECONDS = 15
 GONE_SECONDS = 40.0  # no beat for this long: the tab is gone
 TABS_PER_USER = 20
@@ -24,9 +24,13 @@ TABS_MAX = 300
 REQUESTS_PER_SECOND = 10  # per session
 PATHS_MAX = 10  # cursor paths of one tab waiting for the next tick
 
-PRESENCE_KEYS = ("client_id", "user_id", "name", "role", "item_id", "chat_key", "mode", "hidden")
+PRESENCE_KEYS = ("client_id", "user_id", "name", "role", "page", "item_id", "chat_key", "mode", "hidden")
+LIVE_PAGE = "/live"  # shows everybody, whatever page they are on
 ACTIVITY_KEYS = ("client_id", "user_id", "name", "role", "page", "item_id", "mode", "hidden", "since", "action",
-                 "action_at", "screen", "cursor")
+                 "action_at", "screen", "cursor", "anchor")
+# What everyone on the desk gets, as in a shared document: where the others are. What they did last stays with page.live
+SHARED_KEYS = ("client_id", "user_id", "name", "role", "page", "item_id", "mode", "hidden", "screen", "cursor", "anchor")
+DRAWN = {"screen": None, "cursor": None, "anchor": None}  # kept only while somebody else looks
 
 
 class TooManyTabs(Exception):
@@ -86,8 +90,8 @@ class Board:
             return True
 
     def here(self, client_id: str, session_id: UUID, person: dict, *, watch: bool, action: str | None,
-             screen: dict | None, cursor: list[dict], **state) -> bool:
-        """One beat of one tab. True when an admin is watching."""
+             screen: dict | None, cursor: list[dict], anchor: dict | None = None, **state) -> bool:
+        """One beat of one tab. True when somebody else sees its cursor."""
         with self.lock:
             t = time.monotonic()
             self._settle(t)
@@ -104,10 +108,12 @@ class Board:
             tab.row |= person | state
             if action:
                 tab.row |= {"action": action, "action_at": now().isoformat()}
-            watched = self._watched()
+            watched = self._seen_by_others(tab)
             if watched:  # else neither is kept
                 if screen:
                     tab.row["screen"] = screen
+                if anchor or cursor:  # a cursor that left every row has no anchor any more
+                    tab.row["anchor"] = anchor
                 if cursor:
                     tab.row["cursor"] = {"x": cursor[-1]["x"], "y": cursor[-1]["y"]}
                     tab.paths = [*tab.paths, cursor][-PATHS_MAX:]
@@ -121,7 +127,7 @@ class Board:
             if tab is not None and tab.user_id == user_id:
                 self._remove([client_id])
             self._settle(time.monotonic())
-            return self._watched()
+            return False  # gone: nothing of it is wanted any more
 
     def drop_session(self, session_id: UUID) -> None:
         """Signed out: do not wait for the beats to stop."""
@@ -130,8 +136,11 @@ class Board:
 
     # --- with the lock held ---
 
-    def _watched(self) -> bool:
-        return any(tab.watch for tab in self.tabs.values())
+    def _seen_by_others(self, tab: Tab) -> bool:
+        """Somebody else has the same page on screen, or the Live page. Only then does a browser send its cursor, so a
+        person working alone on a page costs one call in BEAT_SECONDS."""
+        return any(t.watch and t.user_id != tab.user_id and t.row["page"] in (tab.row["page"], LIVE_PAGE)
+                   for t in self.tabs.values())
 
     def _remove(self, client_ids: list[str]) -> None:
         for client_id in client_ids:
@@ -139,14 +148,13 @@ class Board:
             self.changed = True
 
     def _settle(self, t: float) -> None:
-        """Forget the tabs that stopped beating, and every screen and cursor once nobody watches."""
+        """Forget the tabs that stopped beating, and a screen and cursor once nobody else watches."""
         self._remove([c for c, tab in self.tabs.items() if t - tab.seen > GONE_SECONDS])
-        if not self._watched():
-            for tab in self.tabs.values():
-                if tab.paths or tab.row["screen"] or tab.row["cursor"]:
-                    tab.row |= {"screen": None, "cursor": None}
-                    tab.paths = []
-                    self.changed = True
+        for tab in self.tabs.values():
+            if (tab.paths or any(tab.row[k] for k in DRAWN)) and not self._seen_by_others(tab):
+                tab.row |= DRAWN
+                tab.paths = []
+                self.changed = True
 
     # --- event loop ---
 
@@ -194,6 +202,7 @@ class Listener:
     def __init__(self, board: Board, queue: asyncio.Queue, user_id: str, may_watch: bool):
         self.board, self.queue, self.user_id = board, queue, user_id
         self.may_watch = may_watch  # page.live, set again at every permission re-check of the stream
+        self.full = may_watch  # what self.sent was made with
         self.version = -1
         self.people: list[dict] | None = None
         self.sent: dict[str, dict] | None = None  # activity; None = not watching
@@ -211,14 +220,17 @@ class Listener:
         if snap.people is not self.people:
             self.people = snap.people
             out.append(_frame("presence", {"people": snap.people}))
-        if not (self.may_watch and self.user_id in snap.watchers):
+        if self.full != self.may_watch:
+            self.full, self.sent = self.may_watch, None
+        if self.user_id not in snap.watchers:
             self.sent = None
         elif self.sent is None:
-            self.sent = snap.activity
-            out.append(_frame("activity", {"people": list(snap.activity.values())}))
+            self.sent = self._seen(snap)
+            out.append(_frame("activity", {"people": list(self.sent.values())}))
         elif snap.version != self.version:
-            out += [_frame("activity", {"client_id": c, "gone": True}) for c in self.sent if c not in snap.activity]
-            for c, row in snap.activity.items():
+            activity = self._seen(snap)
+            out += [_frame("activity", {"client_id": c, "gone": True}) for c in self.sent if c not in activity]
+            for c, row in activity.items():
                 before = self.sent.get(c, {})
                 change = {k: v for k, v in row.items() if k not in before or before[k] != v}
                 paths = snap.paths.get(c, [])
@@ -228,9 +240,13 @@ class Listener:
                     out.append(_frame("activity", {"client_id": c, **change}))
                 # each path counts its t from its own start, so two of them are never joined
                 out += [_frame("activity", {"client_id": c, "cursor_path": p}) for p in paths[1:]]
-            self.sent = snap.activity
+            self.sent = activity
         self.version = snap.version
         return out
+
+    def _seen(self, snap: Snapshot) -> dict[str, dict]:
+        """Everything for page.live; for the others without what each person did last and since when they are here."""
+        return snap.activity if self.full else {c: {k: row[k] for k in SHARED_KEYS} for c, row in snap.activity.items()}
 
 
 board = Board()

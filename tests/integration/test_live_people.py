@@ -148,12 +148,12 @@ def test_everyone_on_the_desk_sees_who_is_there_and_reporters_do_not(login, make
                 await s.until(lambda s=s: s.names() == ["Asha"])
             person = desk.of("presence")[-1]["people"][0]
             assert person.pop("user_id") and person == {
-                "client_id": "asha-tab-1", "name": "Asha", "role": "assignment_desk", "item_id": ITEM, "chat_key": "chat 1",
+                "client_id": "asha-tab-1", "name": "Asha", "role": "assignment_desk", "page": "/inbox", "item_id": ITEM, "chat_key": "chat 1",
                 "mode": "work", "hidden": False}
             seen = len(desk.of("presence"))
-            await send(asha, "asha-tab-1", page="/feed", item_id=ITEM, chat_key="chat 1", mode="work")
+            await send(asha, "asha-tab-1", page="/inbox", item_id=ITEM, chat_key="chat 1", mode="work", action="search")
             await asyncio.sleep(0.2)
-            assert len(desk.of("presence")) == seen  # the page is not presence: nothing changed for the others
+            assert len(desk.of("presence")) == seen  # nothing the others see has changed
             assert not desk.of("activity") and not own.of("activity")
             await asyncio.to_thread(lambda: story_event("reporter", "mine", reporter_id=reporter_id))
             await portal.until(lambda: portal.of("mine"))
@@ -163,7 +163,7 @@ def test_everyone_on_the_desk_sees_who_is_there_and_reporters_do_not(login, make
     asyncio.run(run())
 
 
-def test_activity_goes_only_to_an_admin_with_the_live_page_open(login):
+def test_activity_goes_only_to_those_who_look_and_the_last_action_only_to_admins(login):
     asha, boss, other = login("asha", "assignment_desk"), login("boss", "admin"), login("other", "admin")
 
     async def run():
@@ -171,12 +171,11 @@ def test_activity_goes_only_to_an_admin_with_the_live_page_open(login):
             await send(asha, "asha-tab-1", page="/inbox", action="open_chat")
             await admin.until(lambda: admin.names() == ["Asha"])
             assert not admin.of("activity")  # not watching yet
-            assert (await send(asha, "asha-tab-1", page="/inbox", watch=True)) == {"watched": False, "beat": 15}  # not hers to ask
-            assert (await send(boss, "boss-tab-1", page="/live", watch=True))["watched"] is True
+            assert (await send(boss, "boss-tab-1", page="/live", watch=True))["watched"] is False  # nobody else looks
             full = (await admin.until(lambda: admin.of("activity")))[0]["people"]
             person = {p["client_id"]: p for p in full}["asha-tab-1"]
             assert set(person) == {"client_id", "user_id", "name", "role", "page", "item_id", "mode", "hidden", "since",
-                                   "action", "action_at", "screen", "cursor"}
+                                   "action", "action_at", "screen", "cursor", "anchor"}
             assert person["page"] == "/inbox" and person["action"] == "open_chat" and person["action_at"]
             assert person["screen"] is None and person["cursor"] is None
 
@@ -193,6 +192,44 @@ def test_activity_goes_only_to_an_admin_with_the_live_page_open(login):
             assert not idle.of("activity") and not desk.of("activity")
             assert all(i is None for s in (admin, idle, desk) for _, _, i in s.got)
     asyncio.run(run())
+
+
+ANCHOR = {"id": "story:" + ITEM, "x": 0.25, "y": 0.5}
+
+
+def test_everyone_sees_the_others_cursors_but_not_what_they_did_last(login):
+    """Owner, 2 Jan 2027: as in a shared document, the desk sees the admin and the admin sees the desk."""
+    asha, chief, boss = login("asha", "assignment_desk"), login("chief", "chief_editor"), login("boss", "super_admin")
+
+    async def run():
+        async with listening(asha) as desk, listening(chief) as editor:
+            assert (await send(asha, "asha-tab-1", page="/inbox", watch=True))["watched"] is False  # alone
+            assert (await send(chief, "chief-tab-1", page="/inbox", watch=True))["watched"] is True
+            assert (await send(boss, "boss-tab-1", page="/inbox", watch=True, action="send", screen=SCREEN, cursor=PATH,
+                               anchor=ANCHOR))["watched"] is True
+            for s in (desk, editor):
+                seen = lambda s=s: [p for a in s.of("activity") for p in a.get("people", [a]) if p["client_id"] == "boss-tab-1"]  # noqa: E731
+                await s.until(lambda: any(p.get("anchor") == ANCHOR for p in seen()))
+                row = {k: v for p in seen() for k, v in p.items()}
+                assert row["name"] == "Boss" and row["page"] == "/inbox" and row["cursor"] == {"x": 0.5, "y": 0.6}
+                assert not {"action", "action_at", "since"} & set(row)
+            await send(boss, "boss-tab-1", page="/inbox", watch=True, cursor=PATH)  # off every row
+            await desk.until(lambda: desk.of("activity")[-1].get("anchor", 0) is None)
+    asyncio.run(run())
+
+
+def test_a_cursor_is_asked_for_only_while_somebody_has_the_same_page_open(login):
+    from app import live
+    asha, chief, boss = login("asha", "assignment_desk"), login("chief", "chief_editor"), login("boss", "admin")
+    drawn = lambda: live.board.tabs["asha-tab-1"].row["cursor"]  # noqa: E731
+    beat(chief, "chief-tab-1", page="/dashboard", watch=True)
+    assert beat(asha, "asha-tab-1", page="/inbox", watch=True, cursor=PATH)["watched"] is False and drawn() is None
+    beat(chief, "chief-tab-1", page="/inbox", watch=True)
+    assert beat(asha, "asha-tab-1", page="/inbox", watch=True, cursor=PATH)["watched"] is True and drawn()
+    beat(chief, "chief-tab-1", page="/dashboard", watch=True)
+    assert drawn() is None
+    beat(boss, "boss-tab-1", page="/live", watch=True)  # the Live page shows every page
+    assert beat(asha, "asha-tab-1", page="/inbox", watch=True, cursor=PATH)["watched"] is True and drawn()
 
 
 def test_two_paths_in_one_tick_stay_two():
@@ -222,11 +259,12 @@ def test_screen_and_cursor_are_not_kept_when_nobody_watches(login):
     tab = lambda: live.board.tabs["asha-tab-1"]  # noqa: E731
     assert beat(asha, "asha-tab-1", screen=SCREEN, cursor=PATH) == {"watched": False, "beat": 15}
     assert tab().row["screen"] is None and tab().row["cursor"] is None and tab().paths == []
-    assert beat(boss, "boss-tab-1", watch=True)["watched"] is True
-    beat(asha, "asha-tab-1", screen=SCREEN, cursor=PATH)
-    assert tab().row["screen"] == SCREEN and tab().row["cursor"] == {"x": 0.5, "y": 0.6} and tab().paths == [PATH]
+    assert beat(boss, "boss-tab-1", watch=True, screen=SCREEN, cursor=PATH)["watched"] is False
+    assert live.board.tabs["boss-tab-1"].row["cursor"] is None  # only the boss looks, and nobody is shown their own
+    assert beat(asha, "asha-tab-1", screen=SCREEN, cursor=PATH, anchor=ANCHOR)["watched"] is True
+    assert tab().row["anchor"] == ANCHOR and tab().row["screen"] == SCREEN and tab().row["cursor"] == {"x": 0.5, "y": 0.6} and tab().paths == [PATH]
     assert beat(boss, "boss-tab-1", watch=False)["watched"] is False
-    assert tab().row["screen"] is None and tab().row["cursor"] is None and tab().paths == []
+    assert not any(tab().row[k] for k in live.DRAWN) and tab().paths == []
 
 
 def test_leaving_signing_out_and_silence_remove_a_tab(login, monkeypatch):
@@ -252,26 +290,26 @@ def test_leaving_signing_out_and_silence_remove_a_tab(login, monkeypatch):
     asyncio.run(run())
 
 
-def test_losing_page_live_stops_activity_on_an_open_stream(login):
+def test_losing_page_live_hides_the_last_action_on_an_open_stream(login):
     asha, boss = login("asha", "assignment_desk"), login("boss", "admin")
 
     async def run():
         async with listening(boss) as admin:
-            await send(asha, "asha-tab-1", page="/inbox")
+            await send(asha, "asha-tab-1", page="/inbox", action="open_chat")
             await send(boss, "boss-tab-1", watch=True)
             await admin.until(lambda: admin.of("activity"))
+            assert admin.of("activity")[0]["people"][0]["action"] == "open_chat"
             await asyncio.to_thread(allow, "boss", "page.live", False)
             await asyncio.sleep(0.4)  # the stream's own re-check, without a new beat from the admin
             seen = len(admin.of("activity"))
-            await send(asha, "asha-tab-1", page="/feed", hidden=True)
-            await admin.until(lambda: any(p["hidden"] for p in admin.of("presence")[-1]["people"]))
-            assert len(admin.of("activity")) == seen and not admin.ended
-            assert (await send(boss, "boss-tab-1", watch=True))["watched"] is False
+            await send(asha, "asha-tab-1", page="/feed", action="search")
+            await admin.until(lambda: any(a.get("page") == "/feed" or "people" in a for a in admin.of("activity")[seen - 1:]))
+            await asyncio.sleep(0.2)
+            assert not admin.ended and "search" not in json.dumps(admin.of("activity")[1:])
             await asyncio.to_thread(allow, "boss", "page.live", True)
             await asyncio.sleep(0.4)
             await send(boss, "boss-tab-1", watch=True)
-            await admin.until(lambda: len(admin.of("activity")) > seen)
-            assert "people" in admin.of("activity")[seen]  # the whole state again
+            await admin.until(lambda: "search" in json.dumps(admin.of("activity")))  # the whole state again
             await send(boss, "boss-tab-1", watch=False)
             await asyncio.sleep(0.2)
             seen = len(admin.of("activity"))
@@ -317,6 +355,7 @@ def test_page_live_alone_opens_no_story_data(login):
     {"client_id": "short"}, {"client_id": "x" * 65}, {"client_id": "has space 1"}, {"slug": "typed text"},
     {"chat_key": "x" * 201}, {"item_id": "7"}, {"mode": "edit"}, {"action": "typed"}, {"cursor": PATH * 21},
     {"cursor": [{"t": 5001, "x": 0, "y": 0}]}, {"cursor": [{"t": 0, "x": 1.1, "y": 0}]},
+    {"anchor": {"id": "typed text", "x": 0, "y": 0}}, {"anchor": {**ANCHOR, "x": 1.1}}, {"anchor": {**ANCHOR, "text": "a"}},
     {"cursor": [{"t": 0, "x": 0, "y": 0, "text": "a"}]}, {"screen": {**SCREEN, "regions": SCREEN["regions"] * 9}},
     {"screen": {**SCREEN, "title": "a"}}, {"screen": {**SCREEN, "regions": [{**SCREEN["regions"][0], "name": "Hello 1"}]}},
 ])
@@ -453,4 +492,4 @@ def test_the_owner_console_can_switch_page_live(owner, login):
     r = owner.put(f"/owner/people/{user_id}/overrides", json={"overrides": [{"permission": "page.live", "allowed": True}]})
     assert r.status_code == 200, r.text
     assert "/live" in asha.get("/me").json()["pages"]
-    assert beat(asha, "asha-tab-1", watch=True)["watched"] is True
+    beat(asha, "asha-tab-1", watch=True)
