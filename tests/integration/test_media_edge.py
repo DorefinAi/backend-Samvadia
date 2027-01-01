@@ -11,7 +11,7 @@ from app.config import get_settings
 from app.services import media_edge as M
 from tests.integration.test_desk_decisions import desk  # noqa: F401  (fixtures)
 from tests.integration.test_duplicates import _reporter
-from tests.integration.test_portal_arrival_save import TODAY, _close_and_upload, _state, folders  # noqa: F401
+from tests.integration.test_portal_arrival_save import MONTH, TODAY, _close_and_upload, _state, folders  # noqa: F401
 from tests.integration.test_portal_cloud import _items, _pull, cloud  # noqa: F401
 from tests.integration.test_portal_v2 import _shared
 
@@ -127,7 +127,7 @@ def test_a_file_reaches_the_storys_folder_and_only_then_leaves_cloudflare(desk, 
     state, slug, folder = _state(item_id)
     [(mstate, name, ref, ftp_path, _)] = _media(item_id)
     assert state == "on_ftp" and mstate == "on_ftp" and ref == f"r2:{UP1}"
-    assert ftp_path.startswith(f"/Vartamaan_DND/JAIPUR/DEC/{TODAY}/{slug}/")
+    assert ftp_path.startswith(f"/Vartamaan_DND/JAIPUR/{MONTH}/{TODAY}/{slug}/")
     on_disk = folders / ftp_path.lstrip("/")
     assert on_disk.read_bytes() == b"0123456789" * 1000
     assert edge.done == []  # confirmed on the next round, now that it is on the drive

@@ -12,6 +12,11 @@ from tests.integration.test_portal_v2 import _shared
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TODAY = datetime.now(IST).strftime("%d%m%y")
+MONTH = datetime.now(IST).strftime("%b").upper()  # the month folder of TODAY, in Jaipur's style (DEC, JAN ...)
+
+
+def _month(day) -> str:
+    return day.strftime("%b").upper()
 
 
 @pytest.fixture
@@ -21,7 +26,7 @@ def folders(tmp_path, monkeypatch):
     from app.models import Location
     s = get_settings()
     drive = tmp_path / "drive"
-    (drive / "JAIPUR" / "DEC" / TODAY).mkdir(parents=True)  # the district's own style: JAIPUR/DEC/<DDMMYY>
+    (drive / "JAIPUR" / MONTH / TODAY).mkdir(parents=True)  # the district's own style: JAIPUR/DEC/<DDMMYY>
     up = tmp_path / "SamvadiaFTP"
     for k, v in {"ftp_upload_on": "approve", "ftp_upload_dir": str(up), "ftp_write_root": "/Vartamaan_DND",
                  "ftp_base_dir": "/Vartamaan_DND", "ftp_host": "", "newsroom_drive_dir": str(drive)}.items():
@@ -61,8 +66,8 @@ def test_a_v2_story_is_saved_on_arrival_in_the_district_style_under_vartamaan_dn
     _close_and_upload(item.id)
     state, slug, folder = _state(item.id)
     assert state == "on_ftp", state  # no approve needed: saved on arrival
-    assert folder == f"/Vartamaan_DND/JAIPUR/DEC/{TODAY}/{slug}"
-    txt = folders / "Vartamaan_DND" / "JAIPUR" / "DEC" / TODAY / slug / f"{slug}.txt"
+    assert folder == f"/Vartamaan_DND/JAIPUR/{MONTH}/{TODAY}/{slug}"
+    txt = folders / "Vartamaan_DND" / "JAIPUR" / MONTH / TODAY / slug / f"{slug}.txt"
     assert txt.read_bytes().decode("utf-8-sig") == "चौमूं में टैंकर पलटा\n\nटैंकर पलट गया।\nदो घायल।\n"
 
 
@@ -156,7 +161,8 @@ def live_like(tmp_path, monkeypatch):
     from app.models import Location
     s = get_settings()
     drive = tmp_path / "A"
-    (drive / "JAIPUR" / "DEC" / (datetime.now(IST) - timedelta(days=1)).strftime("%d%m%y")).mkdir(parents=True)
+    yesterday = datetime.now(IST) - timedelta(days=1)
+    (drive / "JAIPUR" / _month(yesterday) / yesterday.strftime("%d%m%y")).mkdir(parents=True)
     for k, v in {"ftp_upload_on": "approve", "ftp_upload_dir": str(drive), "newsroom_drive_dir": str(drive),
                  "ftp_write_root": "/Vartamaan_DND", "ftp_base_dir": "/Vartamaan_DND", "ftp_host": "",
                  "portal_move_on_approve": True}.items():
@@ -196,16 +202,16 @@ def _stories(item_id):
 
 def test_approving_moves_the_whole_folder_to_the_districts_real_place_and_then_feeds(desk, cloud, live_like):  # noqa: F811
     item_id, slug, folder = _arrive(cloud, live_like)
-    assert folder.startswith("/Vartamaan_DND/JAIPUR/DEC/")
+    assert folder.startswith(f"/Vartamaan_DND/JAIPUR/{MONTH}/")
     r = desk.post(f"/desk/items/{item_id}/approve", json={})
     assert r.status_code == 200, r.text
     assert _stories(item_id) == ["waiting"] and _state(item_id)[0] == "uploading"  # not in the feed before the move
     _run_jobs()
     state, _, new = _state(item_id)
     day = folder.split("/")[4]
-    assert state == "on_ftp" and new == f"/JAIPUR/DEC/{day}/{slug}"
-    assert not (live_like / "Vartamaan_DND" / "JAIPUR" / "DEC" / day / slug).exists()
-    assert sorted(p.name for p in (live_like / "JAIPUR" / "DEC" / day / slug).iterdir()) == [f"{slug}.txt", "v.mp4"]
+    assert state == "on_ftp" and new == f"/JAIPUR/{MONTH}/{day}/{slug}"
+    assert not (live_like / "Vartamaan_DND" / "JAIPUR" / MONTH / day / slug).exists()
+    assert sorted(p.name for p in (live_like / "JAIPUR" / MONTH / day / slug).iterdir()) == [f"{slug}.txt", "v.mp4"]
     assert _stories(item_id) == ["ready"]  # the feed follows the move
 
 
@@ -220,7 +226,7 @@ def test_a_rejected_story_stays_in_vartamaan_dnd(desk, cloud, live_like):  # noq
 def test_a_name_clash_in_the_real_folder_keeps_both_files(desk, cloud, live_like):  # noqa: F811
     item_id, slug, folder = _arrive(cloud, live_like)
     day = folder.split("/")[4]
-    real = live_like / "JAIPUR" / "DEC" / day / slug
+    real = live_like / "JAIPUR" / MONTH / day / slug
     real.mkdir(parents=True)
     (real / "v.mp4").write_bytes(b"someone elses")
     desk.post(f"/desk/items/{item_id}/approve", json={})
@@ -267,7 +273,7 @@ def test_the_text_file_can_be_switched_off(desk, cloud, folders, monkeypatch):  
 def test_a_clash_that_differs_only_in_letter_case_never_overwrites(desk, cloud, live_like):  # noqa: F811
     item_id, slug, folder = _arrive(cloud, live_like)
     day = folder.split("/")[4]
-    real = live_like / "JAIPUR" / "DEC" / day / slug
+    real = live_like / "JAIPUR" / MONTH / day / slug
     real.mkdir(parents=True)
     (real / "V.MP4").write_bytes(b"someone elses")
     (real / f"{slug}.TXT").write_bytes(b"staff text")
@@ -301,7 +307,7 @@ def test_a_failed_move_can_be_retried_by_the_desk(desk, cloud, live_like, make_u
     r = _admin(make_user).post(f"/desk/items/{item_id}/retry-ftp")
     assert r.status_code == 200, r.text
     _run_jobs()
-    assert _state(item_id)[0] == "on_ftp" and _state(item_id)[2].startswith("/JAIPUR/DEC/") and _stories(item_id) == ["ready"]
+    assert _state(item_id)[0] == "on_ftp" and _state(item_id)[2].startswith(f"/JAIPUR/{MONTH}/") and _stories(item_id) == ["ready"]
 
 
 def test_a_move_still_not_done_after_an_hour_fails_visibly(desk, cloud, live_like):  # noqa: F811
@@ -338,7 +344,7 @@ def test_a_story_sharing_its_folder_with_an_undecided_one_moves_later(desk, clou
     with session_scope() as db:  # the 15-minute check is due
         db.execute(text("update jobs set run_after = now() where type = 'portal_move' and status = 'pending'"))
     _run_jobs()
-    assert _state(a_id)[2].startswith("/JAIPUR/DEC/") and _state(b_id)[2] == _state(a_id)[2]
+    assert _state(a_id)[2].startswith(f"/JAIPUR/{MONTH}/") and _state(b_id)[2] == _state(a_id)[2]
 
 
 def test_the_media_path_rewrite_treats_special_characters_literally():
