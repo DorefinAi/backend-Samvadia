@@ -165,6 +165,41 @@ def test_desk_cannot_use_the_users_api_on_itself(login):
     patch(desk, desk.get("/me").json()["user"]["id"], 403, password=NEW_PASSWORD)
 
 
+def test_name_username_and_email_can_be_edited(login, make_user):
+    boss = login("boss", "super_admin")
+    user_id = make_user("mohit", "assignment_desk")
+    mohit = login("mohit")
+    user = patch(boss, user_id, name=" Mohit Jain ", username="Mohit.J", email="M@X.in")["user"]
+    assert (user["name"], user["username"], user["email"]) == ("Mohit Jain", "mohit.j", "m@x.in")
+    assert mohit.get("/me").json()["user"]["username"] == "mohit.j"  # a new username signs nobody out
+    login("mohit", status=401)
+    login("mohit.j")
+    assert patch(boss, user_id, name="M Jain")["user"]["email"] == "m@x.in"  # what is not sent stays
+    assert patch(boss, user_id, email=None)["user"]["email"] is None
+
+
+def test_edits_are_checked_and_a_refused_one_changes_nothing(login, make_user):
+    boss = login("boss", "super_admin")
+    user_id = make_user("mohit", "assignment_desk")
+    make_user("taken", "assignment_desk")
+    make_user("gone", "assignment_desk", active=False)
+    assert "taken" in patch(boss, user_id, 409, name="New", username="TAKEN")["detail"]
+    assert "Restore it" in patch(boss, user_id, 409, username="gone")["detail"]
+    for bad in ({"name": "  "}, {"name": None}, {"username": "a b"}, {"username": "ab"}, {"email": "nope"}, {"email": "a@b.c" * 60}):
+        patch(boss, user_id, 422, **bad)
+    user = next(u for u in boss.get("/admin/users").json()["users"] if u["id"] == str(user_id))
+    assert (user["name"], user["username"]) == ("Mohit", "mohit")
+    patch(boss, user_id, username="MOHIT")  # their own
+
+
+def test_who_may_edit_details(login, make_user):
+    admin, desk = login("ritika", "admin"), login("mohit", "assignment_desk")
+    boss = make_user("boss", "super_admin")
+    patch(admin, boss, 403, username="mine")
+    patch(admin, admin.get("/me").json()["user"]["id"], name="Ritika S", username="ritika.s")
+    patch(desk, desk.get("/me").json()["user"]["id"], 403, name="Me")
+
+
 def test_list_shows_removed_logins(login, make_user):
     boss = login("boss", "super_admin")
     make_user("gone", "assignment_desk", active=False)
