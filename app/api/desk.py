@@ -8,7 +8,8 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -16,7 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, distinct, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -32,6 +33,7 @@ from app.models import (
     CATEGORIES, FOOTAGE_STATES, ITEM_KINDS, PRIORITIES, REVIEW_STATES, STORY_TYPES, ApproveReason, Audit, Decision,
     DecisionAction, DeskUpload, FeedLog, FetchRun, Item, Location, Media, RejectReason, Reporter, ReporterEmail, ReporterPhone, Story,
 )
+from app.opsstatus import IST_SHIFT
 from app.security import ANY_DESK_PAGE, ITEM_PAGES, Caller, load_caller, require
 from app.serialize import district_out, item_out, merged_from_of, places_of, quoted_of, reporter_out, story_out
 from app.services import district_suggest
@@ -2510,6 +2512,77 @@ def feed_now(caller: Caller = Depends(require("feed.view", ("page.feed",))), db:
             "count": len(current), "last_read_at": last_ok.isoformat() if last_ok else None,
             "stories": [{**story_out(story, collected), "headline": headline, "priority": priority, "in_feed": story.guid in listed}
                         for story, headline, priority, collected in rows]}
+
+
+FOLDERS_PAGE = 50
+_drive_look = threading.Lock()
+
+
+def _on_drive(folders: list[str]) -> dict[str, bool | None]:
+    """Whether each folder is on the newsroom drive now: where stories are saved today (the test folder in test mode) or
+    at its own place. None when the drive does not answer, or hangs on somebody else's look: one worker at most waits
+    for a share that is gone."""
+    if not _drive_look.acquire(timeout=2):
+        return dict.fromkeys(folders)
+    drive = get_settings().newsroom_drive_dir.strip()
+    try:
+        roots = {drive, ftp.upload_dir()} - {""} if drive else set()
+        if not roots or not Path(drive).is_dir():
+            return dict.fromkeys(folders)
+        out: dict[str, bool | None] = {}
+        for folder in folders:
+            parts = [p for p in folder.replace("\\", "/").split("/") if p]
+            safe = bool(parts) and not any(p in (".", "..") or ":" in p for p in parts)
+            out[folder] = safe and any(Path(root, *parts).is_dir() for root in roots)
+        return out
+    except (OSError, RuntimeError) as e:
+        log.warning("newsroom drive not readable: %s", type(e).__name__)
+        return dict.fromkeys(folders)
+    finally:
+        _drive_look.release()
+
+
+@router.get("/ftp/folders")
+def saved_folders(day: date | None = None, district: str | None = Query(None, max_length=8),
+                  q: str | None = Query(None, max_length=100), offset: int = Query(0, ge=0, le=100_000),
+                  caller: Caller = Depends(require("desk.view", ("page.ftp",))), db: Session = Depends(get_db)):
+    """The FTP folders page: every approved story that has a folder, of any day, newest first. days counts all of them
+    for the tree; the list is the day, district and words asked for, FOLDERS_PAGE at a time."""
+    saved = and_(Item.org_id == caller.user.org_id, Item.review_state == "approved", Item.ftp_folder.is_not(None))
+    ist_day = func.date(func.timezone("UTC", Item.received_at) + IST_SHIFT)
+    days: dict[str, dict] = {}
+    for d, code, name, n in db.execute(
+            select(ist_day, Item.district_code, Location.name, func.count()).outerjoin(Location, Location.code == Item.district_code)
+            .where(saved).group_by(ist_day, Item.district_code, Location.name).order_by(ist_day.desc(), Location.name)):
+        row = days.setdefault(d.isoformat(), {"date": d.isoformat(), "count": 0, "districts": []})
+        row["count"] += n
+        row["districts"].append({"code": code, "name": name, "count": n})
+    size = db.scalar(select(func.coalesce(func.sum(Media.size_bytes), 0)).join(Item, Item.id == Media.item_id)
+                     .where(saved, Media.state == "on_ftp"))
+    folder_count = db.scalar(select(func.count(distinct(func.lower(Item.ftp_folder)))).where(saved))
+    wanted = [saved]
+    if day:
+        wanted.append(ist_day == day)
+    if district:
+        wanted.append(Item.district_code == district)
+    if words := (q or "").strip():
+        like = "%" + words.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        wanted.append(or_(Item.slug.ilike(like), Item.headline.ilike(like)))
+    items = db.execute(select(Item, Location.name).outerjoin(Location, Location.code == Item.district_code).where(*wanted)
+                       .order_by(Item.received_at.desc(), Item.id).offset(offset).limit(FOLDERS_PAGE + 1)).all()
+    page = items[:FOLDERS_PAGE]
+    files: dict[uuid.UUID, list[dict]] = {}
+    for m in db.scalars(select(Media).where(Media.item_id.in_([i.id for i, _ in page]), Media.state == "on_ftp")
+                        .order_by(Media.received_at, Media.created_at)):
+        files.setdefault(m.item_id, []).append({"name": (m.ftp_path or m.file_name or "").rsplit("/", 1)[-1],
+                                                "content_type": m.content_type, "size_bytes": m.size_bytes})
+    out = [{"item_id": str(i.id), "slug": i.slug, "headline": i.headline, "priority": i.priority, "district_code": i.district_code,
+            "district": name, "folder": i.ftp_folder, "received_at": i.received_at.isoformat(),
+            "approved_at": i.reviewed_at.isoformat() if i.reviewed_at else None, "files": files.get(i.id, [])} for i, name in page]
+    db.rollback()  # no database connection is held while a slow drive answers
+    there = _on_drive([f["folder"] for f in out])
+    return {"days": list(days.values()), "total": sum(d["count"] for d in days.values()), "folder_count": folder_count or 0, "size_bytes": int(size or 0),
+            "folders": [{**f, "on_drive": there[f["folder"]]} for f in out], "more": len(items) > FOLDERS_PAGE}
 
 
 @router.get("/drive")
