@@ -1619,8 +1619,9 @@ def save_sender(body: SenderIn, caller: Caller = Depends(require("desk.review", 
         if item.intake_state != "collecting":
             duplicates.queue(db, item, delay=20)
         item.version += 1
+        # by_sender: one click on a sender, not a story somebody edited (app/api/people.py leaves these out)
         db.add(Audit(actor_id=caller.user.id, action="item.edit", target_type="item", target_id=str(item.id),
-                     before=edit_before, after=_edit_snapshot(item)))
+                     before=edit_before, after={**_edit_snapshot(item), "by_sender": True}))
         item_changed(db, item)
     db.commit()
     return {"reporter": reporter_out(reporter), "stories": len(waiting)}
